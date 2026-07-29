@@ -13,6 +13,23 @@ pub trait Chunker {
     fn bytes_into_chunk(&self) -> u64;
 }
 
+/// Lets a boxed trait object be used anywhere a concrete [`Chunker`] is expected
+/// (e.g. as the `C` in [`HashingChunker<H, C>`]), by forwarding each call through
+/// the box to the underlying chunker.
+impl Chunker for Box<dyn Chunker> {
+    fn next(&mut self, data: &[u8]) -> Vec<u64> {
+        (**self).next(data)
+    }
+
+    fn flush(&mut self) -> Option<u64> {
+        (**self).flush()
+    }
+
+    fn bytes_into_chunk(&self) -> u64 {
+        (**self).bytes_into_chunk()
+    }
+}
+
 /// Error returned by [`CdcConfig::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdcConfigError {

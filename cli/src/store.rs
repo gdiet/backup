@@ -11,8 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use cdc::{
-    BufferingHashingChunker, CdcChunker, CdcConfig, ChunkHasher, ChunkWithBytes, Chunker,
-    SingleChunkChunker,
+    BufferingHashingChunker, CdcConfig, ChunkHasher, ChunkWithBytes, Chunker, SingleChunkChunker,
 };
 use clap::Args;
 use rayon::ThreadPoolBuilder;
@@ -21,6 +20,11 @@ use rusqlite::Connection;
 use walkdir::WalkDir;
 
 use crate::chunk_store::{self, SpaceAllocator};
+
+/// Produces a fresh [`Chunker`] instance (one per file). Built once from the
+/// repository's `chunking` setting when a `store` run starts, then called by
+/// every worker thread for every file - see [`RunContext::chunker_factory`].
+type ChunkerFactory = Box<dyn Fn() -> Box<dyn Chunker> + Send + Sync>;
 
 /// Number of bytes read from a file at a time.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
@@ -75,45 +79,6 @@ impl ChunkHasher for Blake3Hasher {
     }
 }
 
-/// The chunker selected at runtime from the repository's `chunking` setting.
-///
-/// A small delegating enum instead of `Box<dyn Chunker>`, since there are only
-/// ever these two concrete chunker types and the choice is made once per run.
-enum RepoChunker {
-    Cdc(CdcChunker),
-    Single(SingleChunkChunker),
-}
-
-impl Chunker for RepoChunker {
-    fn next(&mut self, data: &[u8]) -> Vec<u64> {
-        match self {
-            RepoChunker::Cdc(c) => c.next(data),
-            RepoChunker::Single(c) => c.next(data),
-        }
-    }
-
-    fn flush(&mut self) -> Option<u64> {
-        match self {
-            RepoChunker::Cdc(c) => c.flush(),
-            RepoChunker::Single(c) => c.flush(),
-        }
-    }
-
-    fn bytes_into_chunk(&self) -> u64 {
-        match self {
-            RepoChunker::Cdc(c) => c.bytes_into_chunk(),
-            RepoChunker::Single(c) => c.bytes_into_chunk(),
-        }
-    }
-}
-
-fn make_chunker(cdc_config: &Option<CdcConfig>) -> RepoChunker {
-    match cdc_config {
-        Some(config) => RepoChunker::Cdc(config.chunker()),
-        None => RepoChunker::Single(SingleChunkChunker::default()),
-    }
-}
-
 /// Shared state for one `store` run, read by every worker thread and the writer
 /// thread. `abort`/`warnings` are also cloned out separately by [`run_store`] so
 /// their final values can be read after this whole context (and the [`Mutex`]
@@ -121,7 +86,7 @@ fn make_chunker(cdc_config: &Option<CdcConfig>) -> RepoChunker {
 /// lets the writer thread's `Receiver` see the channel disconnect and exit.
 struct RunContext {
     repository: db::Repository,
-    cdc_config: Option<CdcConfig>,
+    chunker_factory: ChunkerFactory,
     data_store: store::LongTermStore,
     /// Reserves store space for new chunks' bytes, reusing gaps left by past
     /// `reclaim-space` runs before falling back to appending - see
@@ -180,12 +145,15 @@ pub fn run_store(repo: &Path, args: BackupArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cdc_config = match repository.settings().chunking() {
-        db::Chunking::Cdc => Some(
-            CdcConfig::new(repository.settings().cdc_target_size_bits())
-                .expect("validated by RepositorySettings"),
-        ),
-        db::Chunking::None => None,
+    let chunker_factory: ChunkerFactory = match repository.settings().chunking() {
+        db::Chunking::Cdc => {
+            let config = CdcConfig::new(repository.settings().cdc_target_size_bits())
+                .expect("validated by RepositorySettings");
+            Box::new(move || Box::new(config.chunker()) as Box<dyn Chunker>)
+        }
+        db::Chunking::None => {
+            Box::new(|| Box::new(SingleChunkChunker::default()) as Box<dyn Chunker>)
+        }
     };
 
     // A single connection drives the up-front target resolution and directory
@@ -238,7 +206,7 @@ pub fn run_store(repo: &Path, args: BackupArgs) -> ExitCode {
 
     let ctx = Arc::new(RunContext {
         repository,
-        cdc_config,
+        chunker_factory,
         data_store,
         allocator,
         abort: Arc::clone(&abort),
@@ -536,10 +504,8 @@ fn read_and_chunk(
     ctx: &RunContext,
     mut file: File,
 ) -> Result<(Vec<db::ChunkRef>, [u8; HASH_LENGTH]), WorkerError> {
-    let mut chunker = BufferingHashingChunker::new(
-        Blake3Hasher(blake3::Hasher::new()),
-        make_chunker(&ctx.cdc_config),
-    );
+    let mut chunker =
+        BufferingHashingChunker::new(Blake3Hasher(blake3::Hasher::new()), (ctx.chunker_factory)());
     let mut content_hasher = blake3::Hasher::new();
     let mut chunk_refs = Vec::new();
     let mut buf = [0u8; READ_BUFFER_SIZE];
