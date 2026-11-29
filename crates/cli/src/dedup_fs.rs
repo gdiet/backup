@@ -98,7 +98,7 @@ impl DedupFs {
     /// back below.
     pub fn new(
         repo: db::Repository,
-        store: store::ByteStore,
+        store: Arc<store::ByteStore>,
         read_write: bool,
         repo_root: &Path,
         spill_dir: Option<PathBuf>,
@@ -132,7 +132,6 @@ impl DedupFs {
                 .map_err(io::Error::other)?;
         }
         let repo = Arc::new(repo);
-        let store = Arc::new(store);
         let failure_log = if read_write {
             Some(Arc::new(FailureLog::open(&db::meta_dir(repo_root))?))
         } else {
@@ -1130,7 +1129,7 @@ mod tests {
         let fs_repo = db::open_repository(&repo_root).unwrap();
         let verify_repo = db::open_repository(&repo_root).unwrap();
         let verify_store = store::ByteStore::new(db::data_dir(&repo_root), true);
-        let fs_store = store::ByteStore::new(db::data_dir(&repo_root), !read_write);
+        let fs_store = Arc::new(store::ByteStore::new(db::data_dir(&repo_root), !read_write));
         let fs = DedupFs::new(fs_repo, fs_store, read_write, &repo_root, None, tuning).unwrap();
         (fs, verify_repo, verify_store, repo_dir)
     }
@@ -1145,7 +1144,7 @@ mod tests {
         )
         .unwrap();
         let repo = db::open_repository(&repo_root).unwrap();
-        let store = store::ByteStore::new(db::data_dir(&repo_root), false);
+        let store = Arc::new(store::ByteStore::new(db::data_dir(&repo_root), false));
         let tuning = Tuning {
             ram_budget_gross_bytes: 1,
             ..default_tuning()
@@ -1174,7 +1173,7 @@ mod tests {
         )
         .unwrap();
         let repo = db::open_repository_read_only(&repo_root).unwrap();
-        let store = store::ByteStore::new(db::data_dir(&repo_root), true);
+        let store = Arc::new(store::ByteStore::new(db::data_dir(&repo_root), true));
         let tuning = Tuning {
             ram_budget_gross_bytes: 1,
             ..default_tuning()
@@ -2179,7 +2178,7 @@ mod tests {
         // DESIGN-MOUNT-009's systemic case (e.g. storage full) without actually needing to fill a
         // disk. `create`'s own empty-content settle never calls `store.write` at all (no chunks),
         // so it still succeeds even here - only a settle with real bytes hits this.
-        let fs_store = store::ByteStore::new(db::data_dir(&repo_root), true);
+        let fs_store = Arc::new(store::ByteStore::new(db::data_dir(&repo_root), true));
         let fs = DedupFs::new(fs_repo, fs_store, true, &repo_root, None, default_tuning()).unwrap();
 
         let handle = fs.create("/a.txt").unwrap();

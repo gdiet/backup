@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::dedup_fs::{DedupFs, Tuning};
 
@@ -199,10 +200,10 @@ fn try_run(
     if let Err(err) = mountfs::preflight() {
         return Err(format!("error: {err}"));
     }
-    let store = store::ByteStore::new(db::data_dir(repo_path), !read_write);
+    let store = Arc::new(store::ByteStore::new(db::data_dir(repo_path), !read_write));
     let fs = DedupFs::new(
         repo,
-        store,
+        Arc::clone(&store),
         read_write,
         repo_path,
         spill_dir.map(Path::to_path_buf),
@@ -223,10 +224,16 @@ fn try_run(
     if let Some(summary) = zero_fill_report.and_then(|report| report.summary()) {
         eprintln!("{summary}");
     }
-    if let Err(err) = mount_result {
-        return Err(format!("mount failed: {err}"));
+    let mount_result = mount_result.map_err(|err| format!("mount failed: {err}"));
+    if !read_write {
+        return mount_result;
     }
-    Ok(())
+    // Both backends drop the filesystem, and with it the settle pool, which joins its workers,
+    // before `mountfs::mount` returns. Every write into the store has therefore returned, and the
+    // sync makes all of them durable (DESIGN-STORE-008 in `docs/design/byte-store.md`).
+    // A successful mount has no message of its own.
+    crate::session_sync::finish_session(mount_result.map(|()| String::new()), store.sync())
+        .map(|_| ())
 }
 
 fn best_effort_consequence(read_write: bool) -> String {
