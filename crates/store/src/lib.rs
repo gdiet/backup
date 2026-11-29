@@ -1,7 +1,7 @@
 //! A flat, position-addressed byte store (DESIGN-STORE-001/002 in
-//! `docs/design/byte-store.md`): reads, writes, and truncates raw bytes at a given position,
-//! with no knowledge of chunks, content identity, or deduplication - callers own deciding what
-//! to write and which positions are free to write into.
+//! `docs/design/byte-store.md`): reads, writes, truncates, and on request flushes raw bytes at a
+//! given position, with no knowledge of chunks, content identity, or deduplication - callers own
+//! deciding what to write and which positions are free to write into.
 //!
 //! Backing files are fixed-size and named by a formula matching Scala's own store exactly (see
 //! the design doc above), so an existing Scala repository's `data/` directory can be reused
@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const FILE_SIZE: u64 = 100_000_000;
 
@@ -94,10 +95,35 @@ pub enum ReadIntegrity {
     Incomplete { missing_or_short: Vec<PathBuf> },
 }
 
+/// How many data files with unflushed writes the store tracks before a write into a further file
+/// flushes the least recently written one (DESIGN-STORE-008 in `docs/design/byte-store.md`).
+const DIRTY_FILE_CAPACITY: usize = 5;
+
+const LIST_LOCK: &str = "the list lock is only poisoned if a thread panicked while holding it, \
+                         and no code holding it can panic";
+const FLUSH_LOCK: &str = "the flush lock is only poisoned if a thread panicked while holding it, \
+                          and no code holding it can panic";
+
+/// The first flush failure, kept so that every later [`ByteStore::sync`] fails as well.
+/// [`io::Error`] is not `Clone`, so its kind and message are kept instead.
+struct FlushFailure {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+type FlushFn = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+
 /// See the module documentation.
 pub struct ByteStore {
     data_dir: PathBuf,
     read_only: bool,
+    /// The list lock: data files with unflushed writes, the most recently written first. Held
+    /// only for short list operations, never during a flush.
+    dirty: Mutex<VecDeque<PathBuf>>,
+    /// The flush lock, held by everyone who flushes, from before a file leaves `dirty` until its
+    /// flush has finished. Always taken before the list lock, never while holding it.
+    flush_state: Mutex<Option<FlushFailure>>,
+    flush_file: FlushFn,
 }
 
 impl ByteStore {
@@ -106,16 +132,27 @@ impl ByteStore {
     /// [`ByteStore::truncate_to`] both fail with [`io::ErrorKind::PermissionDenied`] rather than
     /// touching anything on disk.
     pub fn new(data_dir: impl AsRef<Path>, read_only: bool) -> Self {
+        Self::with_flush_fn(data_dir, read_only, Box::new(flush_data_file))
+    }
+
+    /// Like [`ByteStore::new`], with `flush_file` in place of the real flush of a data file.
+    fn with_flush_fn(data_dir: impl AsRef<Path>, read_only: bool, flush_file: FlushFn) -> Self {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
             read_only,
+            dirty: Mutex::new(VecDeque::with_capacity(DIRTY_FILE_CAPACITY)),
+            flush_state: Mutex::new(None),
+            flush_file,
         }
     }
 
     /// Writes `data` starting at `position`, creating backing files/directories as needed.
     ///
     /// Every backing file or directory this call creates has its parent directory flushed to
-    /// the storage device before the call returns. The written bytes themselves are not flushed.
+    /// the storage device before the call returns. The written bytes become durable through
+    /// [`ByteStore::sync`]. A write into a data file that would make more than 5 files with
+    /// unflushed writes first flushes the least recently written one, and a failure of that
+    /// flush is the error of this call.
     pub fn write(&self, position: u64, mut data: &[u8]) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::new(
@@ -130,10 +167,84 @@ impl ByteStore {
             let mut file = open_for_write(&path)?;
             file.seek(SeekFrom::Start(offset_in_file))?;
             file.write_all(&data[..n])?;
+            self.note_written(&path)?;
             data = &data[n..];
             position += n as u64;
         }
         Ok(())
+    }
+
+    /// Makes every [`ByteStore::write`] call that returned before this call durable
+    /// (DESIGN-STORE-008 in `docs/design/byte-store.md`). Fails if any flush of this store has
+    /// failed, now or earlier: a failed flush is never retried, because on Linux a failed `fsync`
+    /// can drop the dirty pages, so a retry may report success for data that is lost.
+    pub fn sync(&self) -> io::Result<()> {
+        let mut flush_state = self.flush_state.lock().expect(FLUSH_LOCK);
+        // One statement, so that the list guard is dropped here, before any flush.
+        let files = std::mem::take(&mut *self.dirty.lock().expect(LIST_LOCK));
+        for file in &files {
+            self.flush_one(file, &mut flush_state)?;
+        }
+        match &*flush_state {
+            Some(failure) => Err(io::Error::new(
+                failure.kind,
+                format!("an earlier flush failed: {}", failure.message),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Records that `path` received a write, and flushes the least recently written file if the
+    /// list is full.
+    fn note_written(&self, path: &Path) -> io::Result<()> {
+        {
+            let mut dirty = self.dirty.lock().expect(LIST_LOCK);
+            if move_to_front(&mut dirty, path) {
+                return Ok(());
+            }
+            if dirty.len() < DIRTY_FILE_CAPACITY {
+                dirty.push_front(path.to_path_buf());
+                return Ok(());
+            }
+        }
+        // The list guard is dropped at the end of the block above. The flush lock is always
+        // taken first, so taking it while holding the list lock could deadlock with `sync`.
+        let mut flush_state = self.flush_state.lock().expect(FLUSH_LOCK);
+        let evicted = {
+            let mut dirty = self.dirty.lock().expect(LIST_LOCK);
+            // Check again: a `sync` or another eviction may have changed the list while this
+            // thread waited for the flush lock.
+            if move_to_front(&mut dirty, path) {
+                None
+            } else {
+                let evicted = if dirty.len() >= DIRTY_FILE_CAPACITY {
+                    dirty.pop_back()
+                } else {
+                    None
+                };
+                dirty.push_front(path.to_path_buf());
+                evicted
+            }
+        };
+        match evicted {
+            Some(file) => self.flush_one(&file, &mut flush_state),
+            None => Ok(()),
+        }
+    }
+
+    /// Flushes `path`. The caller holds the flush lock, whose content `flush_state` is. Records
+    /// the first failure there.
+    fn flush_one(&self, path: &Path, flush_state: &mut Option<FlushFailure>) -> io::Result<()> {
+        (self.flush_file)(path).map_err(|err| {
+            let message = format!("flushing {}: {err}", path.display());
+            if flush_state.is_none() {
+                *flush_state = Some(FlushFailure {
+                    kind: err.kind(),
+                    message: message.clone(),
+                });
+            }
+            io::Error::new(err.kind(), message)
+        })
     }
 
     /// Reads `buf.len()` bytes starting at `position`. A missing or too-short backing file is
@@ -290,6 +401,33 @@ fn open_for_write(path: &Path) -> io::Result<File> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             OpenOptions::new().write(true).open(path)
         }
+        Err(e) => Err(e),
+    }
+}
+
+/// Moves `path` to the front of `dirty` if it is listed, and reports whether it was.
+fn move_to_front(dirty: &mut VecDeque<PathBuf>, path: &Path) -> bool {
+    match dirty.iter().position(|listed| listed == path) {
+        Some(index) => {
+            let listed = dirty
+                .remove(index)
+                .expect("index was just found by position");
+            dirty.push_front(listed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Flushes the contents of the data file at `path` to the storage device. A flush acts on the
+/// whole file, not only on the handle that wrote, so a new handle is enough. Write access is
+/// required, because `FlushFileBuffers` on Windows refuses a handle without it. `sync_data`
+/// suffices, because it also flushes a changed file length. A file that no longer exists holds
+/// no data to make durable.
+fn flush_data_file(path: &Path) -> io::Result<()> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.sync_data(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -706,5 +844,225 @@ mod tests {
                 assert_eq!(buf, [i as u8]);
             }
         }
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    /// The start position of data file `k`.
+    fn pos(k: u64) -> u64 {
+        k * FILE_SIZE
+    }
+
+    /// The index of the data file at `path`, as `pos` counts it.
+    fn file_index(path: &Path) -> u64 {
+        numeric_name(path).expect("a data file name is a number") / FILE_SIZE
+    }
+
+    fn store_with_flush(
+        flush: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, ByteStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ByteStore::with_flush_fn(dir.path(), false, Box::new(flush));
+        (dir, store)
+    }
+
+    /// A store that records the index of every file it flushes, in flush order, instead of
+    /// flushing it.
+    fn recording_store() -> (tempfile::TempDir, ByteStore, Arc<Mutex<Vec<u64>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_in_store = Arc::clone(&log);
+        let (dir, store) = store_with_flush(move |path| {
+            log_in_store.lock().unwrap().push(file_index(path));
+            Ok(())
+        });
+        (dir, store, log)
+    }
+
+    fn sorted(log: &Mutex<Vec<u64>>) -> Vec<u64> {
+        let mut files = log.lock().unwrap().clone();
+        files.sort_unstable();
+        files
+    }
+
+    #[test]
+    fn sync_without_writes_succeeds_also_when_read_only() {
+        let (_dir, store, log) = recording_store();
+        store.sync().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        ByteStore::new(dir.path(), true).sync().unwrap();
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_flushes_each_written_file_once() {
+        let (_dir, store, log) = recording_store();
+        store.write(pos(0), b"a").unwrap();
+        store.write(pos(1), b"b").unwrap();
+        store.write(pos(1) + 10, b"c").unwrap();
+        store.write(pos(2), b"d").unwrap();
+        store.sync().unwrap();
+        assert_eq!(sorted(&log), vec![0, 1, 2]);
+        store.sync().unwrap();
+        assert_eq!(sorted(&log), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_sixth_file_flushes_the_least_recently_written_one() {
+        let (_dir, store, log) = recording_store();
+        for k in 0..=4 {
+            store.write(pos(k), b"x").unwrap();
+        }
+        assert!(log.lock().unwrap().is_empty());
+        store.write(pos(1), b"y").unwrap();
+        store.write(pos(5), b"x").unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![0]);
+        store.write(pos(6), b"x").unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![0, 2]);
+    }
+
+    #[test]
+    fn a_write_spanning_a_file_boundary_lists_both_files() {
+        let (_dir, store, log) = recording_store();
+        store.write(pos(1) - 10, &[7u8; 20]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(sorted(&log), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_failed_flush_fails_this_and_every_later_sync() {
+        let failing = Arc::new(AtomicBool::new(true));
+        let failing_in_store = Arc::clone(&failing);
+        let (_dir, store) = store_with_flush(move |path| {
+            if file_index(path) == 0 && failing_in_store.load(Ordering::SeqCst) {
+                Err(io::Error::other("injected flush failure"))
+            } else {
+                Ok(())
+            }
+        });
+        store.write(pos(0), b"a").unwrap();
+        assert!(store.sync().is_err());
+        failing.store(false, Ordering::SeqCst);
+        store.write(pos(1), b"b").unwrap();
+        assert!(store.sync().is_err());
+    }
+
+    #[test]
+    fn a_failed_eviction_flush_fails_that_write_and_later_syncs() {
+        let (_dir, store) = store_with_flush(|path| {
+            if file_index(path) == 0 {
+                Err(io::Error::other("injected flush failure"))
+            } else {
+                Ok(())
+            }
+        });
+        for k in 0..=4 {
+            store.write(pos(k), b"x").unwrap();
+        }
+        assert!(store.write(pos(5), b"x").is_err());
+        assert!(store.sync().is_err());
+    }
+
+    /// A store whose flush of file 0 reports on the returned receiver that it started, then
+    /// blocks until the returned sender sends or is dropped. Other files flush at once.
+    fn store_blocking_on_file_0() -> (
+        tempfile::TempDir,
+        Arc<ByteStore>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let (dir, store) = store_with_flush(move |path| {
+            if file_index(path) == 0 {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Ok(())
+        });
+        (dir, Arc::new(store), started_rx, release_tx)
+    }
+
+    #[test]
+    fn sync_waits_for_an_eviction_flush_in_progress() {
+        let (_dir, store, started, release) = store_blocking_on_file_0();
+        let writer = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || (0..=5).try_for_each(|k| store.write(pos(k), b"x")))
+        };
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (synced_tx, synced) = mpsc::channel();
+        let syncer = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || synced_tx.send(store.sync()).unwrap())
+        };
+        assert!(
+            synced.recv_timeout(Duration::from_millis(300)).is_err(),
+            "sync() returned while the eviction flush of file 0 was still running"
+        );
+
+        release.send(()).unwrap();
+        synced
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap().unwrap();
+        syncer.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_waiting_to_evict_does_not_hold_the_list_lock() {
+        let (_dir, store, started, release) = store_blocking_on_file_0();
+        // Evicts file 0 and blocks in its flush, holding the flush lock. The list is then
+        // files 1 to 5, which is full.
+        let first_evictor = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || (0..=5).try_for_each(|k| store.write(pos(k), b"x")))
+        };
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Has to evict as well, so it waits for the flush lock.
+        let second_evictor = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || store.write(pos(6), b"x"))
+        };
+        thread::sleep(Duration::from_millis(100));
+
+        // File 3 is in the list, so this write needs only the list lock.
+        let (written_tx, written) = mpsc::channel();
+        let listed_writer = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || written_tx.send(store.write(pos(3), b"y")).unwrap())
+        };
+        written
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a write to a listed file waited although only flushes were in progress")
+            .unwrap();
+
+        release.send(()).unwrap();
+        first_evictor.join().unwrap().unwrap();
+        second_evictor.join().unwrap().unwrap();
+        listed_writer.join().unwrap();
+        store.sync().unwrap();
+    }
+
+    #[test]
+    fn sync_with_the_real_flush_succeeds() {
+        let (_dir, store) = store();
+        store.write(pos(0), b"a").unwrap();
+        store.write(pos(1), b"b").unwrap();
+        store.sync().unwrap();
+    }
+
+    #[test]
+    fn sync_after_truncate_removed_a_listed_file_succeeds() {
+        let (_dir, store) = store();
+        store.write(pos(0), b"a").unwrap();
+        store.write(pos(1), b"b").unwrap();
+        store.truncate_to(pos(1)).unwrap();
+        store.sync().unwrap();
     }
 }
