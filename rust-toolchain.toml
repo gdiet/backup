@@ -1,0 +1,5 @@
+# The exact toolchain every machine and agent builds this project with. Pinned so that new clippy
+# lints, which `cargo clippy -- -D warnings` turns into errors, only arrive when this file changes.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

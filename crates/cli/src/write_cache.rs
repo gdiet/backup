@@ -42,7 +42,7 @@ impl MemoryBudget {
         let mut granted = 0u64;
         let _ = self
             .available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
                 let share = avail.saturating_sub(handle_used) / 2;
                 granted = share.min(requested);
                 Some(avail - granted)
