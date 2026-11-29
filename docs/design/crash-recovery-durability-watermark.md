@@ -11,36 +11,9 @@ parts below work together. They let the software know which data might be affect
 event, let the user check it, and always leave a clean metadata backup to fall back on. None of
 them is decided yet.
 
-New directory entries are already made durable immediately, see DESIGN-STORE-007 in
-[`byte-store.md`](byte-store.md). The parts below are about file contents.
-
-## Not yet decided: store sync of file contents
-
-Status: idea
-
-`ByteStore::write` never flushes file contents. The store keeps a short list of data files with
-unflushed writes, and gains a `sync()` call.
-
-- **Contract of `sync()`:** every `write` call that returned before `sync()` was called is durable
-  when `sync()` returns.
-- **Bounded list:** the list holds at most a few files, for example 3. When a write would add a
-  further file, the store flushes the least recently written one first. Writes mostly go to the
-  newest data file, plus the next one at a file boundary and an older one when a gap is reused. A
-  file that drops out of the list is one the writer has left, so its flush costs once.
-- **The list alone guarantees nothing.** The newest data file stays at the head of the list while
-  writes continue, so it is never flushed by eviction. The guarantee comes from `sync()`. A byte
-  threshold ("flush when X MB are unflushed") is a possible addition that would bound the loss
-  without any `sync()` call. Not weighed yet.
-- **Threads:** the store is shared between threads, so the list sits behind a mutex. A file is
-  added to the list only after its write returned. The list is taken under the lock, and the
-  flushes run after the lock is released, because a flush can take tens of milliseconds on a hard
-  disk. A write that finishes during a flush adds its file again. A flush acts on the whole file,
-  not only on the handle that wrote, so reopening by path is enough.
-- **Errors:** a failed flush is reported, never retried. On Linux, a failed `fsync` can drop the
-  dirty pages, so a retry may report success for data that is gone.
-- **Cost:** a flush per 100 MB data file is negligible. The cost depends on how often callers call
-  `sync()`. REQ-RELIABILITY-002 allows about 10%. To be measured on the USB hard disk and the USB
-  stick before deciding on an interval.
+New directory entries are made durable immediately (DESIGN-STORE-007), and the store flushes file
+contents on request with `sync()` (DESIGN-STORE-008), both in [`byte-store.md`](byte-store.md).
+Every write session ends with a `sync()`. The parts below build on that call.
 
 ## Not yet decided: durability watermark
 

@@ -248,8 +248,8 @@ Status: implemented
 
 When `ByteStore::write` creates a directory or a data file, it flushes the parent directory of the
 new entry before it returns. This covers the data directory if it is missing, each new `dir1` and
-`dir2`, and each new data file. It does not cover the contents of data files. Whether and when the
-written bytes themselves are flushed is a separate decision.
+`dir2`, and each new data file. It does not cover the contents of data files. Those are flushed on
+request, see DESIGN-STORE-008.
 
 ### Why
 
@@ -311,6 +311,126 @@ cost arises once per new data file, that is once per 100 MB of stored content, p
 Detecting the file system and skipping the flush on NTFS was rejected. It needs more code and adds
 a way to get the detection wrong. It saves about 1 ms per new 100 MB data file. In addition, no
 documentation guarantees that NTFS makes a new directory entry durable without the flush.
+
+## DESIGN-STORE-008: File contents are flushed on request
+Status: decided
+
+`ByteStore` gains a `sync()` call. Every `write` call that returned before `sync()` was called is
+durable when `sync()` returns. `write` itself still does not promise durability of the bytes it
+wrote. Each write session ends with a `sync()` call: an ingest after all files are stored, and a
+read-write mount after it is unmounted and all pending writes are stored. Intermediate syncs during
+a session belong to the sync points in
+[`crash-recovery-durability-watermark.md`](crash-recovery-durability-watermark.md) and are not part
+of this decision.
+
+### Why
+
+A power loss or the removal of the storage device can lose bytes that the operating system has not
+yet written, while the metadata already refers to them. A sync at the end of a session means that
+a finished ingest or a clean unmount leaves all stored bytes on the device. It is also the building
+block that the durability watermark and the sync points need: they raise the watermark only after
+a `sync()` has returned.
+
+### A short list of files with unflushed writes
+
+The store keeps a list of at most 5 data files that received writes since they were last flushed.
+The most recently written file is at the front. When a write would add a sixth file, the store
+first flushes the file at the end of the list and removes it. `sync()` flushes every file in the
+list. A flush acts on the whole file, not only on the handle that wrote, so the store reopens the
+file by its path to flush it. Both `fsync` on Linux and `FlushFileBuffers` on Windows are documented
+to write all modified data of the file.
+
+The length of 5 follows from the allocator. Ingest and mount both store their bytes through the
+same allocator, which fills gaps in ascending order and then appends at the end. The store
+therefore sees the same pattern from both, regardless of how many files a user writes at the same
+time:
+
+- **Appending:** the chunks that parallel workers write at the same time lie next to each other.
+  They touch one data file, and two for a short time at a file boundary.
+- **Filling gaps:** the writes move forward through older data files. A chunk can be split across
+  gaps in two different files. A file that the writes have left is not written again in the same
+  session.
+
+A length of 1 is too small. At every file boundary, parallel workers write into two files at the
+same time and would push each other out of the list, so one file would be flushed several times.
+
+The upper bound comes from the planned sync points. Up to 256 MB of new data between two sync
+points touch 3, sometimes 4 data files of 100 MB. A flush caused by a sixth file runs in the worker
+thread that writes. It usually waits for the device, because a file that was just left still has
+its last writes in the cache. A flush in `sync()` does not stop the workers. With a length of at
+least the number of files between two sync points, appending never pushes a file out of the list,
+and only `sync()` flushes. A length of 5 adds a margin for chunks split across gaps. Until the sync
+points exist, the list mainly makes sure that a file the writes have left is flushed once during
+the session, so the final `sync()` stays short.
+
+The list itself guarantees nothing. The newest data file stays at the front while writes continue,
+so it is never pushed out. The guarantee comes from `sync()`.
+
+### Concurrent flushes
+
+The store is shared between threads. A flush caused by a sixth file can run while `sync()` runs, and
+two `sync()` calls can run at the same time. Without care, `sync()` can return too early: a worker
+removes file A from the list and starts flushing it, `sync()` takes the remaining list and returns,
+and A is not yet durable. A second `sync()` can likewise find an empty list while the first one is
+still flushing.
+
+Two locks prevent this:
+
+- **The list lock** protects the list. It is held only for short list operations, never during a
+  flush. A write that does not push a file out of the list takes only this lock and never waits for
+  a flush.
+- **The flush lock** is held by everyone who flushes, from before a file leaves the list until its
+  flush has finished. `sync()` takes it before it takes the list. A file can therefore only leave
+  the list while its flush is covered by the flush lock, and a later `sync()` waits until that
+  flush has finished. Two `sync()` calls run one after the other.
+
+The flush lock is always taken before the list lock, never the other way round, so the two cannot
+deadlock. A write that finishes while `sync()` flushes adds its file to the now empty list again.
+That write returned after `sync()` was called, so this `sync()` does not have to cover it, and the
+next one does.
+
+### Errors
+
+A failed flush is reported, never retried. On Linux, a failed `fsync` can drop the dirty pages, so
+a retry may report success for data that is lost. The store also remembers the failure. From then
+on, every `sync()` fails, even if its own flushes succeed. Otherwise a later `sync()` would report
+success after the earlier failure had lost data. A failed flush of a file pushed out of the list is
+the error of the `write` call that pushed it out.
+
+An ingest that stops with an error still calls `sync()` for what it has already written, and
+reports a failed `sync()` in addition to the first error.
+
+### Not covered
+
+- `truncate_to` does not make the removal of files or the shortening of a file durable. No write
+  session calls it.
+- The store does not count unflushed bytes or measure time since the first unflushed write. The
+  sync points decide when a sync is due, and they need state the store does not have, such as the
+  chunk ids still being written.
+
+### Alternative considered and rejected: an unbounded set, flushed only by `sync()`
+
+Simpler, but until the sync points exist, the set grows over the whole session. An ingest of 2 TB
+touches about 20,000 data files, and the final `sync()` would flush all of them at once, which can
+keep `dfs ingest` waiting for a long time at the end.
+
+### Alternative considered and rejected: flushing through cached write handles
+
+Keeping write handles open would allow flushing through them and would save the open in every
+`write`. It is a separate change with its own questions, such as how open handles on Windows
+interact with `truncate_to`, and caching write handles was already rejected for `write` alone (see
+DESIGN-STORE-004).
+
+### Alternative considered and rejected: one lock for the list and the flushes
+
+Holding the list lock during a flush would make the concurrency trivially correct. Every `write`
+would then wait while any flush runs, which can take tens of milliseconds on a hard disk.
+
+### Alternative considered and rejected: a list length per caller
+
+Ingest and mount produce the same write pattern in the store, so a separate length for each caller
+has no basis. A mount reaches the time and idle rules of the sync points more often than the amount
+rule, and therefore touches fewer data files between two syncs, not more.
 
 ## DESIGN-STORE-003: Where allocation and reclaim logic lives
 Status: decided
