@@ -203,10 +203,10 @@ without releasing it (a crash, a hard kill) - the only way such a lock is ever c
 DESIGN-MAINTENANCE-002's acquisition refuses outright on a merely-present lock file rather than
 attempting to tell a stale one apart from an active one itself.
 
-`dfs unlock PATH` opens the repository's existing lock file (doing nothing if none is present) and
-attempts `flock` on it, non-blocking, exactly as an ordinary acquisition would. If that succeeds,
-nothing currently holds it - genuinely stale - so the command deletes the file (while still holding
-the `flock` it just took, immediately before releasing it, same ordering rationale as
+`dfs unlock --repository PATH` opens the repository's existing lock file (doing nothing if none is
+present) and attempts `flock` on it, non-blocking, exactly as an ordinary acquisition would. If that
+succeeds, nothing currently holds it - genuinely stale - so the command deletes the file (while
+still holding the `flock` it just took, immediately before releasing it, same ordering rationale as
 DESIGN-MAINTENANCE-002's own release path) and reports the previous holder's diagnostic marker, if
 one could be read, for the operator's own record. If `flock` fails because it is still held, the
 command leaves the file untouched and reports the current holder's marker instead, refusing to

@@ -64,7 +64,7 @@ for ($i = 1; $i -le $fileCount; $i++) {
     [System.IO.File]::WriteAllBytes((Join-Path $sourceRoot "f$i.bin"), $template)
 }
 
-& $dfsExe create-repo $repoRoot
+& $dfsExe create-repo --repository $repoRoot
 if ($LASTEXITCODE -ne 0) { throw "dfs create-repo failed" }
 
 $start = Get-Date

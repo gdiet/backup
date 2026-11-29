@@ -42,7 +42,7 @@ fn fixture_with_lost_data() -> Fixture {
     fs::create_dir(&source).unwrap();
     fs::create_dir(&mount_point).unwrap();
     fs::write(source.join("a.txt"), CONTENT).unwrap();
-    run_ok(dfs().arg("create-repo").arg(&repo));
+    run_ok(dfs().arg("create-repo").arg("--repository").arg(&repo));
     run_ok(
         dfs()
             .arg("ingest")

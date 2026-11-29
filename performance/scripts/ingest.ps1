@@ -76,7 +76,7 @@ New-Item -ItemType Directory -Force -Path $RepoBase | Out-Null
 for ($run = 1; $run -le $Runs; $run++) {
     $repo = Join-Path $RepoBase "repo-$run"
     if (Test-Path $repo) { Remove-Item -Recurse -Force $repo }
-    $null = & $dfsExe create-repo $repo
+    $null = & $dfsExe create-repo --repository $repo
     if ($LASTEXITCODE -ne 0) { throw "dfs create-repo failed" }
 
     $start = Get-Date

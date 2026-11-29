@@ -21,3 +21,15 @@ Options to decide between:
 
 Recommendation of the session that found it: option 2, because "every command takes
 `--repository`" is the easiest rule to remember.
+
+## Decision (2026-11-29, the developer)
+
+Option 2: every command takes `--repository <path>`, including `create-repo` and `unlock`. The
+positional `[PATH]` goes away.
+
+## Done (2026-11-29)
+
+`create-repo` and `unlock` take `--repository <path>`, and a positional path is refused. Updated the
+Docker entrypoint, the performance scripts, the integration test, the manual, `README.md`,
+DESIGN-MAINTENANCE-003 and REQ-CLI-006. Historical measurement records under `performance/` keep
+the command lines they were run with.

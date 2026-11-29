@@ -27,7 +27,7 @@ stat_field() { awk -v f="$1" '{print $f}' "/sys/block/$dm/stat"; }
 for run in $(seq 1 "$runs"); do
   repo="$state/mnt/repo-$run"
   rm -rf "$repo"
-  "$dfs" create-repo "$repo" > /dev/null
+  "$dfs" create-repo --repository "$repo" > /dev/null
   sync
   w0=$(stat_field 5); s0=$(stat_field 7)
   t0=$(date +%s.%N)

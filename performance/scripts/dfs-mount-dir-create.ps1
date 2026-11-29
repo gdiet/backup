@@ -40,7 +40,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $dfsExe = Resolve-Path (Join-Path $PSScriptRoot "..\..\target\release\dfs.exe")
 
 if (-not (Test-Path $repoRoot)) {
-    & $dfsExe create-repo $repoRoot
+    & $dfsExe create-repo --repository $repoRoot
     if ($LASTEXITCODE -ne 0) { throw "dfs create-repo failed" }
 }
 

@@ -40,7 +40,7 @@ fix_ownership() {
 # on first start. Without it, a missing repository is an error from `dfs mount` below.
 # shellcheck disable=SC2086
 if [ -n "${CREATE_REPO_ARGS+set}" ] && [ ! -d "$REPO/meta" ]; then
-    dfs create-repo $CREATE_REPO_ARGS "$REPO"
+    dfs create-repo $CREATE_REPO_ARGS --repository "$REPO"
 fi
 fix_ownership
 

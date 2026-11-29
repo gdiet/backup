@@ -46,7 +46,7 @@ cargo build --release -p cli --manifest-path "$repo_root_dir/Cargo.toml"
 dfs_exe="$repo_root_dir/target/release/dfs"
 
 if [ ! -d "$repo_root" ]; then
-  "$dfs_exe" create-repo "$repo_root"
+  "$dfs_exe" create-repo --repository "$repo_root"
 fi
 
 # A leftover $mount_path from a previous run that crashed or was killed uncleanly could be either

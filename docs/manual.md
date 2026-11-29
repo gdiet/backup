@@ -8,14 +8,14 @@ workflows that connect them.
 
 ## Getting started
 
-The examples use `repo` as the repository path. Most commands take it as `--repository <path>`.
-`create-repo` and `unlock` take it as an argument instead. Where no path is given, the repository is
-the `dedupfs-repository` directory next to the `dfs` executable.
+The examples use `repo` as the repository path. Every command takes it as `--repository <path>`.
+Where no path is given, the repository is the `dedupfs-repository` directory next to the `dfs`
+executable.
 
 ### Create a repository
 
 ```
-dfs create-repo repo
+dfs create-repo --repository repo
 ```
 
 The chunking granularity is fixed when the repository is created. `--cdc-target-size-bits` sets it
@@ -104,7 +104,7 @@ soft-deleted entry immediately. A purged entry cannot be recovered.
 - `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata.
 - `dfs db-restore <backup-file>` replaces the metadata with such a backup.
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
-- `dfs unlock [path]` clears a write lock that a crashed process left behind. It never removes a
+- `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
   lock that is still held.
 
 ## Potentially dangerous options

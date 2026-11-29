@@ -119,7 +119,8 @@ enum Commands {
     CreateRepo {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.
-        path: Option<PathBuf>,
+        #[arg(long)]
+        repository: Option<PathBuf>,
         #[command(flatten)]
         chunking: ChunkingArgs,
     },
@@ -156,8 +157,6 @@ enum Commands {
     Mount {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.
-        // A flag, not a positional like create-repo's `path`: clap does not allow an optional
-        // positional ahead of a required one, and MOUNTPOINT below must stay required.
         #[arg(long)]
         repository: Option<PathBuf>,
         /// Directory to mount at. On Linux, this directory must already exist - fuse3 refuses to
@@ -329,7 +328,8 @@ enum Commands {
     Unlock {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.
-        path: Option<PathBuf>,
+        #[arg(long)]
+        repository: Option<PathBuf>,
     },
     // REQ-STORAGE-004.
     /// Bulk-purges every soft-deleted entry that has stayed soft-deleted for at least a
@@ -495,9 +495,12 @@ fn main() {
     let time_millis = now_millis();
 
     match cli.command {
-        Commands::CreateRepo { path, chunking } => {
+        Commands::CreateRepo {
+            repository,
+            chunking,
+        } => {
             let cdc_target_size_bits = resolve_cdc_target_size_bits(chunking.cdc_target_size_bits);
-            let (path, default_path_used) = resolve_repo_path(path);
+            let (path, default_path_used) = resolve_repo_path(repository);
             create_repo::run(&path, cdc_target_size_bits, default_path_used);
             // Only reached once create_repo::run has actually succeeded (it exits the process on
             // failure) - meta/ does not exist yet beforehand, unlike every other command below.
@@ -665,8 +668,8 @@ fn main() {
                 time_display(utc.utc),
             );
         }
-        Commands::Unlock { path } => {
-            let (path, default_path_used) = resolve_repo_path(path);
+        Commands::Unlock { repository } => {
+            let (path, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
             unlock::run(&path, default_path_used);
         }
@@ -737,5 +740,26 @@ mod tests {
     #[test]
     fn resolve_cdc_target_size_bits_respects_an_explicit_target_size() {
         assert_eq!(resolve_cdc_target_size_bits(Some(22)), 22);
+    }
+
+    #[test]
+    fn create_repo_and_unlock_take_the_repository_path_as_an_option() {
+        for command in ["create-repo", "unlock"] {
+            let cli = Cli::try_parse_from(["dfs", command, "--repository", "some/repo"]).unwrap();
+            let repository = match cli.command {
+                Commands::CreateRepo { repository, .. } | Commands::Unlock { repository } => {
+                    repository
+                }
+                _ => panic!("{command} parsed as another command"),
+            };
+            assert_eq!(repository, Some(PathBuf::from("some/repo")));
+        }
+    }
+
+    #[test]
+    fn create_repo_and_unlock_refuse_a_positional_repository_path() {
+        for command in ["create-repo", "unlock"] {
+            assert!(Cli::try_parse_from(["dfs", command, "some/repo"]).is_err());
+        }
     }
 }

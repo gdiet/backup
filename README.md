@@ -36,9 +36,9 @@ carries its own manual.
   WSL↔Windows bridge, DedupFS operations can fail. Technical detail:
   [`docs/design/metadata-storage.md`](docs/design/metadata-storage.md) and
   [`docs/design/repository-locking.md`](docs/design/repository-locking.md).
-- **A crash or forced kill can leave a repository locked**: run `dfs unlock PATH` to check for and
-  clear a stale write lock left behind by a process that did not exit cleanly - it reports who
-  held it, and never touches a lock that is genuinely still held.
+- **A crash or forced kill can leave a repository locked**: run `dfs unlock --repository PATH` to
+  check for and clear a stale write lock left behind by a process that did not exit cleanly - it
+  reports who held it, and never touches a lock that is genuinely still held.
 
 ## System Requirements
 
