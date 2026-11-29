@@ -138,7 +138,8 @@ enum Commands {
         #[arg(long)]
         reference: Option<String>,
         /// Skip the likeness check that --reference actually corresponds to the sources being
-        /// ingested, and use it regardless.
+        /// ingested, and use it regardless. A source file can then be stored with unrelated
+        /// content that only matches by name, size and modification time.
         #[arg(long, requires = "reference")]
         force_reference: bool,
         /// One or more directories or files to import, followed by the target repository path.
@@ -170,10 +171,9 @@ enum Commands {
         read_write: bool,
         // REQ-MOUNT-007.
         /// Additionally shows `[purge-deleted]` at the mount root (alongside the always-present
-        /// `[show-deleted]`) and allows permanently purging an entry from inside either view
-        /// (deleting it there, rather than only recovering it by moving it out). Meaningless
-        /// without `--read-write` - nothing mutating is ever allowed on a read-only mount
-        /// regardless of this flag.
+        /// `[show-deleted]`). Deleting an entry inside `[purge-deleted]` removes it permanently.
+        /// Meaningless without `--read-write` - nothing mutating is ever allowed on a read-only
+        /// mount regardless of this flag.
         #[arg(long)]
         purge: bool,
         // REQ-MOUNT-012.
@@ -516,6 +516,9 @@ fn main() {
             let (repository, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
             let (sources, target) = paths.split_at(paths.len() - 1);
+            if force_reference {
+                dangerous_option::warn("--force-reference", ingest::FORCE_REFERENCE_CONSEQUENCE);
+            }
             ingest::run(
                 &repository,
                 default_path_used,

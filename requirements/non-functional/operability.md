@@ -132,3 +132,26 @@ regardless of where it is read, e.g. comparing timestamps taken on two machines 
 timezones. Excluding REQ-TREE-009's own addressing follows directly from it: a name pasted from
 one command's output into another only reaches the entry it named if reconstructing it does not
 silently depend on which display preference happened to generate it.
+
+### REQ-OPERABILITY-009: Potentially dangerous options are announced at start
+Status: agreed
+Importance: should
+
+An option is potentially dangerous when it can damage or remove data unnoticed or irreversibly,
+beyond what the name of the command or of the option already announces. When such an option is
+given explicitly and takes effect, the command prints one warning line to stderr at start, before
+the operation that the option affects begins. The line names the option, states its consequence in
+one sentence, and points to the section "Potentially dangerous options" of the manual. An option
+left at its default never causes the warning, and neither does an option that is refused as having
+no effect (REQ-OPERABILITY-007). The warning cannot be switched off, and the command runs as asked.
+
+The potentially dangerous options are `--best-effort` (`dfs mount`, `dfs restore`),
+`--assume-read-only-medium` (every command that has it), `dfs mount --purge`, and
+`dfs ingest --force-reference`. The manual describes each of them in detail, and the `--help` text
+of each states its consequence in one sentence.
+
+Rationale: an explicit opt-in is a deliberate decision, and the warning confirms which consequence
+was chosen. A single line on stderr costs almost nothing and does not disturb scripts that read
+stdout. The criterion excludes options whose consequence is already their purpose, such as
+`dfs del --purge` or `dfs restore --overwrite`. A warning that only repeats what the user just asked
+for would be noise, and noise teaches users to skip warnings.

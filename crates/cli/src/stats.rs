@@ -25,10 +25,7 @@ fn try_run(
 ) -> Result<String, String> {
     // DESIGN-METADATA-013: validates an explicit --assume-read-only-medium against what actually
     // happens, rather than trusting it blindly - see the called function's own doc comment.
-    let repo = match db::open_repository_read_only_with_medium_assertion(
-        repo_path,
-        assume_read_only_medium,
-    ) {
+    let repo = match crate::dangerous_option::open_read_only(repo_path, assume_read_only_medium) {
         Ok(repo) => repo,
         Err(db::Error::NoRepositoryHere(_)) if default_path_used => {
             return Err(format!(

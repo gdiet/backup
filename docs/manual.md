@@ -109,8 +109,10 @@ soft-deleted entry immediately. A purged entry cannot be recovered.
 
 ## Potentially dangerous options
 
-Each of these options can make a command do something that is hard or impossible to undo. A command
-prints a one-line warning at start when one of them is given. `--help` lists every option.
+Each of these options can damage or remove data unnoticed or irreversibly, beyond what the name of
+the command or of the option already says. When one of them is given, the command prints a
+one-line warning at start that names the consequence and points back to this section. The command
+then runs as asked. `--help` lists every option.
 
 ### `--best-effort` (`dfs mount`, `dfs restore`)
 
@@ -131,3 +133,35 @@ remaining data is wanted, for example an image.
 - The command warns once for each data file that turns out to be missing or short, and once for each
   kind of read error. A mount prints a summary when it ends.
 
+
+### `--assume-read-only-medium` (`dfs mount`, `dfs restore`, `dfs list`, `dfs find`, `dfs stats`, `dfs db-backup`)
+
+A repository on a medium that cannot be written to, for example a write-protected disk or a
+read-only network share, cannot be opened the normal way. With `--assume-read-only-medium`, the
+command opens it anyway, under the assumption that nothing changes it while the command runs.
+
+- If another process modifies the repository during that time, the result is undefined and can
+  include data corruption.
+- The option is refused where it has no effect: on a medium that can be written to, and together
+  with `dfs mount --read-write`. It warns only when it actually took effect.
+
+### `--purge` (`dfs mount`)
+
+With `--read-write --purge`, the mount root also shows `[purge-deleted]`, next to `[show-deleted]`.
+It holds the same soft-deleted entries. Deleting an entry inside `[purge-deleted]` removes it
+permanently. What a file manager or `rm -r` deletes there cannot be undone, and a purged entry
+cannot be recovered. Inside `[show-deleted]`, a delete is refused even with `--purge`.
+
+### `--force-reference` (`dfs ingest`)
+
+`--reference` is checked against the sources before it is used: it has to look like an earlier
+ingest of the same sources. `--force-reference` skips that check. A source file that matches a file
+under the reference by name, size and modification time is then stored with that file's content,
+without being read. If the reference belongs to other sources, such a file is silently stored with
+the wrong content.
+
+### `dfs reclaim` without `--min-age-days`
+
+Not an option, but worth knowing: the default `--min-age-days 0` purges every soft-deleted entry
+at once, permanently (see "Reclaim space" above). A default never prints the warning, so pass
+`--min-age-days` explicitly when soft-deleted entries should stay recoverable for a while.

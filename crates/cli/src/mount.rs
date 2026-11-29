@@ -123,10 +123,7 @@ fn try_run(
     let open_result = if read_write {
         db::open_repository(repo_path)
     } else {
-        db::open_repository_read_only_with_medium_assertion(
-            repo_path,
-            open_options.assume_read_only_medium,
-        )
+        crate::dangerous_option::open_read_only(repo_path, open_options.assume_read_only_medium)
     };
     let repo = match open_result {
         Ok(repo) => repo,
@@ -200,6 +197,8 @@ fn try_run(
     if let Err(err) = mountfs::preflight() {
         return Err(format!("error: {err}"));
     }
+    let warnings =
+        dangerous_option_warnings(read_write, tuning.allow_purge, zero_fill_report.is_some());
     let store = Arc::new(store::ByteStore::new(db::data_dir(repo_path), !read_write));
     let fs = DedupFs::new(
         repo,
@@ -210,8 +209,8 @@ fn try_run(
         tuning,
     )
     .map_err(|err| format!("error: {err}"))?;
-    if zero_fill_report.is_some() {
-        crate::dangerous_option::warn("--best-effort", &best_effort_consequence(read_write));
+    for (option, consequence) in &warnings {
+        crate::dangerous_option::warn(option, consequence);
     }
     let mount_result = match debug_log_file {
         Some(log) => mountfs::mount(
@@ -234,6 +233,27 @@ fn try_run(
     // A successful mount has no message of its own.
     crate::session_sync::finish_session(mount_result.map(|()| String::new()), store.sync())
         .map(|_| ())
+}
+
+/// The REQ-OPERABILITY-009 warnings for the potentially dangerous options this mount was given, as
+/// pairs of option and consequence, in the order they are printed. `--assume-read-only-medium` is
+/// not among them: it warns when the repository opens, see [`crate::dangerous_option::open_read_only`].
+fn dangerous_option_warnings(
+    read_write: bool,
+    allow_purge: bool,
+    best_effort: bool,
+) -> Vec<(&'static str, String)> {
+    let mut warnings = Vec::new();
+    if allow_purge {
+        warnings.push((
+            "--purge",
+            "deleting an entry inside [purge-deleted] removes it permanently".to_string(),
+        ));
+    }
+    if best_effort {
+        warnings.push(("--best-effort", best_effort_consequence(read_write)));
+    }
+    warnings
 }
 
 fn best_effort_consequence(read_write: bool) -> String {
@@ -276,6 +296,23 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::ram_budget;
+
+    fn warned_options(warnings: Vec<(&'static str, String)>) -> Vec<&'static str> {
+        warnings.into_iter().map(|(option, _)| option).collect()
+    }
+
+    #[test]
+    fn dangerous_option_warnings_name_each_given_dangerous_option() {
+        assert!(dangerous_option_warnings(true, false, false).is_empty());
+        assert_eq!(
+            warned_options(dangerous_option_warnings(true, true, true)),
+            ["--purge", "--best-effort"]
+        );
+        assert_eq!(
+            warned_options(dangerous_option_warnings(false, false, true)),
+            ["--best-effort"]
+        );
+    }
 
     #[test]
     fn best_effort_warning_adds_the_saving_consequence_only_with_read_write() {

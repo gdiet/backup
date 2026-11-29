@@ -22,6 +22,12 @@ use crate::session_sync;
 use crate::settle::{self, SettleError};
 use crate::target_path;
 
+/// The consequence of `--force-reference` (REQ-OPERABILITY-009).
+pub const FORCE_REFERENCE_CONSEQUENCE: &str = "a source file that matches a file under the \
+                                               reference by name, size and modification time is \
+                                               stored with that file's content without being read, \
+                                               even if the reference belongs to other sources";
+
 /// Shared, read-only state every ingest worker thread needs - DESIGN-INGEST-001's own analogue of
 /// `crate::settle_pool::JobPool`'s `Context`.
 struct PoolCtx {
