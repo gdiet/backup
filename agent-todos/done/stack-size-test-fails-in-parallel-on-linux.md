@@ -22,3 +22,17 @@ size.
 To decide: whether the test should assert `actual >= requested` on Linux, or run in a separate
 process, or whether the stack-reservation accounting in `ram_budget` must account for reused
 larger stacks.
+
+## Decision (2026-11-29, the developer)
+
+After a quick probe confirms the glibc stack-cache cause, the test measures in a separate child
+process, where no cached stack exists, and keeps the exact assertion.
+
+## Done (2026-11-29, Windows desktop session on julius, verified through WSL2 Debian)
+
+A probe confirmed the cause: after a thread with an 8 MiB stack ended, a new thread that requested
+3.5 MiB got that cached 8 MiB stack. The test now re-runs itself in a fresh child process that runs
+only this test, and keeps the exact assertion. It passed in three full `cargo test -p cli` runs on
+WSL2 that failed before, and on Windows. A deliberately wrong assertion in the child makes the test
+fail, so the child's result does reach the parent. The `ram_budget` accounting needs no change: a
+reused larger stack is memory that is already reserved, not additional memory.

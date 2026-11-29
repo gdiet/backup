@@ -221,9 +221,38 @@ mod tests {
     /// of 64 KiB (Windows' own `VirtualAlloc` reservation granularity) so the real, OS-reported
     /// size can be asserted exactly, without also asserting anything about platform-specific
     /// rounding behavior that has nothing to do with what this test actually checks.
+    ///
+    /// The measurement runs in a fresh child process that runs only this test. glibc keeps the
+    /// stacks of finished threads in a cache and gives a new thread a cached stack that is larger
+    /// than requested. Other tests in the same process spawn threads with 8 MiB stacks, so in a
+    /// full test run the requested 3.5 MiB would come back as 8 MiB.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn stack_size_wins_over_the_default_and_rust_min_stack() {
+        const CHILD_ENV: &str = "DFS_STACK_SIZE_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let module = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, rest)| rest);
+            let test_name =
+                format!("{module}::stack_size_wins_over_the_default_and_rust_min_stack");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--test-threads=1", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "the child process failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "the child process did not run the test:\n{stdout}"
+            );
+            return;
+        }
         let requested_bytes: usize = 3 * 1024 * 1024 + 512 * 1024;
         let handle = std::thread::Builder::new()
             .stack_size(requested_bytes)
