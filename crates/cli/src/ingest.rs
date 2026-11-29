@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 
 use crate::ignore_rules::{self, BackupIgnore, EffectiveRules};
 use crate::ram_budget::{self, DispatchPool};
+use crate::session_sync;
 use crate::settle::{self, SettleError};
 use crate::target_path;
 
@@ -236,7 +237,7 @@ fn try_run(
         worker_count,
         PoolCtx {
             repo: Arc::clone(&repo),
-            store,
+            store: Arc::clone(&store),
             cdc_target_size_bits,
         },
     );
@@ -244,6 +245,23 @@ fn try_run(
         repo: Arc::clone(&repo),
         pool,
     };
+    // The pool must be gone before the final sync, so that every write its workers made has
+    // returned (DESIGN-STORE-008 in `docs/design/byte-store.md`). `ingest_all` takes `ctx` by
+    // value, so the pool is dropped, which joins its workers, when it returns, also on an error.
+    let result = ingest_all(ctx, sources, target, reference, force_reference);
+    session_sync::finish_session(result, store.sync())
+}
+
+/// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it
+/// returns.
+fn ingest_all(
+    ctx: Ctx,
+    sources: &[String],
+    target: &str,
+    reference: Option<&str>,
+    force_reference: bool,
+) -> Result<String, String> {
+    let repo = Arc::clone(&ctx.repo);
 
     // REQ-INGEST-007's own "current date/time at run start" - captured once, so every
     // placeholder across the whole target path resolves against the same moment.

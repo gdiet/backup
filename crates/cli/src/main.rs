@@ -23,6 +23,7 @@ mod reclaim;
 mod repo_path;
 mod restore;
 mod scala_import;
+mod session_sync;
 mod settle;
 mod settle_pool;
 mod stats;
