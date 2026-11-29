@@ -111,9 +111,12 @@ pub fn load_script_text(path: &Path) -> Result<String, ImportError> {
     let mut archive = zip::ZipArchive::new(File::open(path)?)?;
     let sql_index = (0..archive.len())
         .find(|&i| {
-            archive
-                .by_index(i)
-                .is_ok_and(|entry| entry.name().to_ascii_lowercase().ends_with(".sql"))
+            // An entry that cannot be read, or whose name cannot be decoded, is not the script.
+            archive.by_index(i).is_ok_and(|entry| {
+                entry
+                    .name()
+                    .is_ok_and(|name| name.to_ascii_lowercase().ends_with(".sql"))
+            })
         })
         .ok_or(ImportError::NoScriptInZip)?;
     let mut text = String::new();

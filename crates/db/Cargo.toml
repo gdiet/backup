@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 fd-lock = "4.0.4"
 gethostname = "1.1.0"
-lru = "0.18.3"
+lru = "0.19.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rusqlite_migration = "2.9.0"
 

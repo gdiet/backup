@@ -18,7 +18,7 @@ mountfs = { path = "../mountfs" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 store = { version = "0.0.1", path = "../store" }
 time = { version = "0.3.55", features = ["local-offset", "std"] }
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 libc = "0.2.189"
