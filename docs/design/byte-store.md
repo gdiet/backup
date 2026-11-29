@@ -313,7 +313,7 @@ a way to get the detection wrong. It saves about 1 ms per new 100 MB data file. 
 documentation guarantees that NTFS makes a new directory entry durable without the flush.
 
 ## DESIGN-STORE-008: File contents are flushed on request
-Status: decided
+Status: implemented
 
 `ByteStore` gains a `sync()` call. Every `write` call that returned before `sync()` was called is
 durable when `sync()` returns. `write` itself still does not promise durability of the bytes it
@@ -337,8 +337,12 @@ The store keeps a list of at most 5 data files that received writes since they w
 The most recently written file is at the front. When a write would add a sixth file, the store
 first flushes the file at the end of the list and removes it. `sync()` flushes every file in the
 list. A flush acts on the whole file, not only on the handle that wrote, so the store reopens the
-file by its path to flush it. Both `fsync` on Linux and `FlushFileBuffers` on Windows are documented
-to write all modified data of the file.
+file by its path to flush it. Both `fsync` on Linux and `FlushFileBuffers` on Windows are
+documented to write all modified data of the file. A measurement agrees on NTFS and ext4. After
+100 MB were written through one handle and that handle was closed, a flush through a new handle
+took 50 to 140 ms on the development machine's internal SSD (NTFS) and about 300 ms on ext4 under
+WSL2. A flush with nothing left to write took below 20 ms on both, so the slower flush did write
+the earlier data.
 
 The length of 5 follows from the allocator. Ingest and mount both store their bytes through the
 same allocator, which fills gaps in ascending order and then appends at the end. The store
