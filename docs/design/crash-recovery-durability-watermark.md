@@ -196,3 +196,12 @@ draft requirements REQ-RELIABILITY-003 to REQ-RELIABILITY-006.
   because the restored watermark belongs to the restored state. Any mechanism that uses chunk ids as
   a measure of time across backups, as REQ-MAINTENANCE-010 might suggest, has to take this into
   account.
+- **The uniqueness of `(length, hash)` blocks storing an intact copy.** `chunks` and `contents`
+  both carry `UNIQUE (length, hash)`. A damaged chunk or content that keeps its row, as
+  REQ-INTEGRITY-004 requires for data that stays readable, still holds its `(length, hash)` slot. A
+  new, intact copy of the same bytes then cannot be inserted. Damaged rows therefore have to leave
+  the uniqueness constraint, for example through a damage marker and a partial unique index.
+  Re-hashing a damaged chunk to the hash of its current bytes was considered and rejected. It
+  bakes a possibly transient read error into the metadata. Its new hash can also collide with an
+  existing chunk, for example when the damage zeroed the bytes. And the reuse it would allow, of
+  exactly the damaged bytes, has no practical value.

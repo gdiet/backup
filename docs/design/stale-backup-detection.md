@@ -151,3 +151,17 @@ A fine-grained record has to be durable before the bytes it describes are overwr
 power loss can lose the record while the overwrite survives. This is the same ordering problem as
 the one described for freed space in
 [`crash-recovery-durability-watermark.md`](crash-recovery-durability-watermark.md).
+
+Two properties apply to any mechanism here, whether a counter or a record of reused ranges:
+
+- **The danger starts with the first overwrite, not with the reclaim.** A reclaim or purge only
+  makes ranges eligible for reuse. A backup becomes unsafe only once bytes it references are
+  written again. Writes at the end of the store are reuse too, if the end was lowered by a purge of
+  the last chunks. "Reuse" therefore means a write below the highest position ever written, which
+  has to be tracked as a value that never decreases.
+- **The record belongs to the physical store, not to a metadata state.** A restore replaces the
+  metadata with an older state. If the record of overwrites lived only in the metadata, the restore
+  would roll it back, and backups that are already invalid would look valid again. The restore
+  therefore has to keep the newer record, or the record has to live next to the store, outside the
+  database. Outside the database, it also survives the loss of the metadata, which is the
+  situation in which a restore is most needed.

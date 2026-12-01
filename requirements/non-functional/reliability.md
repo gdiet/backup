@@ -81,26 +81,29 @@ hours on a large repository and would in practice be skipped. A check that is bo
 of recent writes is cheap enough to run every time, and running it automatically before the next
 write means that it cannot be forgotten.
 
-### REQ-RELIABILITY-005: Damaged data is never reused by deduplication
+### REQ-RELIABILITY-005: Files with damaged recent data are replaced by placeholders
 Status: draft
 Importance: must
 
-After an abrupt termination or a failed write, stored data whose bytes may not match their
-metadata is never reused by deduplication for new content. This holds for chunks and for whole-file
-content, and it holds from the moment the damage may have occurred until the recovery check of
-REQ-RELIABILITY-004 has dealt with it. New content that equals such data is stored again, intact.
+The recovery check of REQ-RELIABILITY-004 deals with every file that references damaged recently
+written data before the next write session starts. By default, such a file is soft-deleted and a
+zero-byte placeholder with the original's modification time takes its place, in the way
+REQ-INTEGRITY-002 in [`../functional/integrity.md`](../functional/integrity.md) describes for
+missing data. The soft-deleted original stays readable as far as its data is intact. A setting can
+keep such files in the tree unchanged instead.
 
-The recovery check reports every file that references damaged data, by its repository path. Such a
-file may stay in the tree as it is, or be soft-deleted in the way REQ-INTEGRITY-002 in
-[`../functional/integrity.md`](../functional/integrity.md) describes for missing data. Damaged data
-found by the recovery check is the expected trace of an abrupt termination, so a hash mismatch found
-there may be remediated in the same way as missing data.
+The repository keeps a lasting record of every file the recovery check found, with its repository
+path and what was done to it. The user can list this record at any later time.
 
-Rationale: deduplication links new content to data that is already stored, without reading that
-data again. A damaged chunk that stays available for deduplication would silently damage every
-later file that contains the same bytes, possibly long after the event that caused the damage. A
-damaged file that stays in the tree affects only that file, which the user knows about from the
-report.
+Rationale: damage among recently written data is the expected trace of an abrupt termination. It is
+not an unexplained defect that needs investigation first, unlike a hash mismatch in older data
+(REQ-INTEGRITY-002). A placeholder makes the loss visible in the tree. Because the placeholder has a
+different size than the original, the next ingest that uses an earlier ingest as a reference
+(REQ-INGEST-003 in [`../functional/ingest.md`](../functional/ingest.md)) reads the source file
+again. A regular backup run therefore repairs the file without any extra step. A damaged file kept
+unchanged would keep its size and modification time, so such an ingest would take it over unread
+into every later backup. The recovery check usually runs unattended, before a mount or an ingest,
+so its findings have to stay available after its output has scrolled away.
 
 ### REQ-RELIABILITY-006: A full storage device is handled like an abrupt termination
 Status: draft
@@ -114,5 +117,5 @@ it needs instead of running, and the repository stays possibly damaged.
 
 Rationale: a full removable device is a common event during a large backup. Treating it with the
 same mechanism as an abrupt termination avoids a second, separately tested recovery path.
-REQ-RELIABILITY-005 already protects deduplication in this case. This requirement adds the clean
-recovery afterwards.
+REQ-INTEGRITY-004 in [`../functional/integrity.md`](../functional/integrity.md) already protects
+deduplication in this case. This requirement adds the clean recovery afterwards.

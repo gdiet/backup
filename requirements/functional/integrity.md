@@ -48,3 +48,26 @@ genuinely unused. Short of either extreme, it would force a purge operation to v
 itself before trusting anything it deletes, turning what should be a cheap, already-known lookup
 into a slow, full-repository scan every time it runs. All three are unacceptable when users are
 trusting the system to keep their data safe.
+
+### REQ-INTEGRITY-004: Damaged data is never reused by deduplication
+Status: draft
+Importance: must
+
+Stored data whose bytes may not match their metadata is never reused by deduplication for new
+content. This covers data that a check found damaged, whether the recovery check of
+REQ-RELIABILITY-004 in [`../non-functional/reliability.md`](../non-functional/reliability.md) or the
+verification of REQ-INTEGRITY-001. It also covers recently written data after an abrupt termination
+or a failed write, from the moment the damage may have occurred until the recovery check has dealt
+with it. It holds for chunks and for whole-file content. New content that equals the original data
+is stored again, intact.
+
+Data that the verification of REQ-INTEGRITY-001 found damaged stays readable. The files that
+reference it stay in the tree as they are, unless the user remediates them.
+
+Rationale: deduplication links new content to data that is already stored, without reading that
+data again. A damaged chunk that stays available for deduplication would silently damage every
+later file that contains the same bytes, possibly long after the event that caused the damage.
+Damage in older data, such as a bit error on the storage medium or a write by another tool, often
+affects only a small part of a file. Keeping such a file readable lets the user recover as much of
+it as possible. Excluding the damaged data from deduplication is what keeps the damage from
+spreading.
