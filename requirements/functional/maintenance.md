@@ -109,3 +109,43 @@ should be recoverable without an operator having to manually delete a file insid
 and hope they judged correctly that nothing is actually still using it - a dedicated command can at
 least verify that mechanically before acting, and puts the final judgment call where it belongs:
 with the operator, not with unattended, automatic behavior.
+
+### REQ-MAINTENANCE-009: A metadata backup is known to be valid or invalid before it is restored
+Status: draft
+Importance: must
+
+For every metadata backup, the user can find out whether restoring it is safe. The answer is one of
+three:
+
+- **valid**: no stored data that the backup references has been overwritten since the backup was
+  taken.
+- **invalid**: some stored data that the backup references may have been overwritten since then.
+  The answer names the affected files, by their paths in the backup.
+- **unknown**: the repository cannot tell, for example because its current metadata is damaged or
+  missing.
+
+A backup is never reported as valid while referenced data may have been overwritten. The answer is
+available as a check on its own, without restoring anything. A restore (REQ-MAINTENANCE-002) gives
+the same answer before it replaces anything. The answer also says whether the backup was taken from
+a clean repository (REQ-RELIABILITY-003 in
+[`../non-functional/reliability.md`](../non-functional/reliability.md)).
+
+Rationale: a metadata backup is most useful right after something went wrong, when the user wants
+to fall back to an earlier state as a precaution. In that situation, restoring a backup that
+silently resolves some files to overwritten bytes does more harm than not restoring at all. The
+user needs a clear answer before deciding, not a general warning that applies to every older
+backup.
+
+### REQ-MAINTENANCE-010: The validity check rarely rejects a valid backup
+Status: draft
+Importance: should
+
+The check of REQ-MAINTENANCE-009 reports a backup as invalid only when stored data that the backup
+references was actually overwritten, or in rare, explained cases where it cannot tell. Reclaiming or
+purging data alone does not make a backup invalid, as long as the freed space has not been reused.
+Writing new data does not make a backup invalid as long as it does not reuse space that the backup
+references.
+
+Rationale: a check that declares every backup older than the last purge invalid would be right in
+the dangerous case, but it would also reject most backups that are still perfectly usable. A user
+who sees false alarms regularly learns to ignore them, which defeats the purpose of the check.

@@ -130,3 +130,24 @@ entire duration.
 This gets a `DESIGN-...` ID once an approach is actually decided, per this directory's own
 [`README.md`](README.md) ID scheme ("assign IDs only once a decision is actually settled") - not
 before.
+
+## The rejected fine-grained alternative needs a second look
+
+The draft requirement REQ-MAINTENANCE-010 in
+[`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md) asks
+that a backup is reported as invalid only when data it references was actually overwritten. That is
+the fine-grained tracking that "Reclamation is the natural arming point" above rejects. The
+rejection rests on two assumptions that do not hold for the draft:
+
+- **False positives are cheap.** The draft requirement treats them as a real cost, because a user
+  who sees frequent false alarms learns to ignore them.
+- **Fine-grained tracking couples the write path to the backups.** It does not have to. The
+  allocator can record which freed ranges it hands out again, together with a monotonic sequence
+  number, without knowing anything about backups. The validity check of REQ-MAINTENANCE-009 then
+  compares a backup's extents with the ranges reused after the backup was taken. That comparison
+  needs the current metadata, which is why REQ-MAINTENANCE-009 has the answer "unknown".
+
+A fine-grained record has to be durable before the bytes it describes are overwritten. Otherwise a
+power loss can lose the record while the overwrite survives. This is the same ordering problem as
+the one described for freed space in
+[`crash-recovery-durability-watermark.md`](crash-recovery-durability-watermark.md).

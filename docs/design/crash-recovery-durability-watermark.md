@@ -148,3 +148,51 @@ every such chunk again and compares their BLAKE3 hash with the stored hash.
 - Where automatic backups are stored, and the retention numbers.
 - How the store's `sync()` and the watermark commit interact with SQLite's own durability settings.
   The order "sync the store, then commit the watermark" is the only hard rule found so far.
+
+## Gaps the design has to close
+
+These gaps come from comparing the parts above with the current write path. Each one either breaks
+the guarantee of REQ-RELIABILITY-004 ("everything below the watermark is undamaged") or one of the
+draft requirements REQ-RELIABILITY-003 to REQ-RELIABILITY-006.
+
+- **A failed chunk write leaves a chunk that deduplication keeps finding.** The settle step commits
+  the chunk row in its own transaction (`Repository::reserve_and_insert_chunk`) and then writes the
+  bytes (`write_ranges` in `crates/cli/src/settle.rs`). If the write fails, for example on a full
+  device, the row stays. `content::find_chunk` does not filter it, and nothing deletes a chunk that
+  no content references. Every later chunk with the same bytes links to it. A later successful sync
+  would also raise the watermark above it. The watermark rule therefore has to treat a chunk whose
+  write failed like a chunk still in flight, or the failed chunk has to be removed before the
+  watermark passes it.
+- **A chunk can be found while its bytes are still being written.** Another settle worker can find
+  the committed row and link to it before the first worker has written the bytes. This is harmless
+  only while the first write eventually succeeds.
+- **Unchecked data is available to deduplication.** Between an abrupt termination and the recovery
+  check, chunks above the watermark and contents that use them can be found by `find_chunk` and
+  `find_or_create_content`. REQ-RELIABILITY-005 requires that they cannot. Running the recovery check
+  before every write session covers this only if no write session can start without it.
+- **Freed space can be overwritten before the freeing commit is durable.** With
+  `synchronous = NORMAL`, a commit becomes durable at the next WAL checkpoint, not at commit time.
+  If a session that freed space (a purge) is killed, its commit may only be in the operating
+  system's cache. The next session builds its free space from that state, writes new bytes into
+  the freed ranges and syncs them. A power loss then rolls the metadata back to before the purge,
+  and the old chunks are live again with overwritten bytes. These chunks lie below the watermark,
+  so the recovery check does not see them. A checkpoint before the free space is built closes this:
+  with `synchronous = NORMAL`, a checkpoint syncs the WAL and the database file.
+- **A clean point needs more than a store sync.** In a mount, written files may still wait in the
+  write cache, which lives in memory or in a temporary spill file. A clean point therefore needs an
+  empty settle queue, then `sync()`, then the watermark commit, then a checkpoint that makes that
+  commit itself durable.
+- **The order of chunk rows and bytes is decided twice, differently.** This document accepts that a
+  chunk row is committed before its bytes and handles it with the in-flight rule.
+  [`../../agent-todos/ingest-group-commit-after-n-operations.md`](../../agent-todos/ingest-group-commit-after-n-operations.md)
+  requires that a chunk row never becomes durable before its bytes. One of the two has to be chosen
+  for both ingest and mount.
+- **The cost of the recovery check is dominated by reading, not hashing.** 256 MB hash in well
+  under a second, but reading them from the USB hard disk takes about 2.5 s. The sync point rule
+  should be sized by the read speed of the slowest supported device.
+- **Restoring a backup also restores the chunk id counter.** With `AUTOINCREMENT`, the counter
+  lives in `sqlite_sequence`, which is part of every backup. After a restore, new chunks get ids
+  that chunks of the discarded newer state already had. The watermark comparison is not affected,
+  because the restored watermark belongs to the restored state. Any mechanism that uses chunk ids as
+  a measure of time across backups, as REQ-MAINTENANCE-010 might suggest, has to take this into
+  account.
