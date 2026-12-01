@@ -34,6 +34,8 @@ struct PoolCtx {
     repo: Arc<db::Repository>,
     store: Arc<store::ByteStore>,
     cdc_target_size_bits: u32,
+    // SPIKE: see `crate::spike_group_commit`.
+    group: Option<Arc<crate::spike_group_commit::GroupCommit>>,
 }
 
 /// One file ready to be read, chunked, and settled.
@@ -88,7 +90,7 @@ impl FileJobPool {
                             let Ok(job) = job else {
                                 return;
                             };
-                            let result = ingest_file_job(
+                            let mut result = ingest_file_job(
                                 &ctx,
                                 &job.source_path,
                                 &job.metadata,
@@ -96,6 +98,13 @@ impl FileJobPool {
                                 &job.name,
                                 job.reference.as_deref(),
                             );
+                            // SPIKE: see `crate::spike_group_commit`.
+                            if let (Ok(_), Some(group)) = (&result, &ctx.group)
+                                && let Err(err) =
+                                    group.after_file(&ctx.repo, &ctx.store, job.metadata.len())
+                            {
+                                result = Err(err);
+                            }
                             // The receiving end (FileJobHandle) may already have been dropped if a
                             // caller only ever waits on a subset of submitted jobs - not the case
                             // today (every submit is eventually waited on), but not this worker's
@@ -239,12 +248,18 @@ fn try_run(
     let store = store::ByteStore::new(db::data_dir(repo_path), false);
     let repo = Arc::new(repo);
     let store = Arc::new(store);
+    // SPIKE: see `crate::spike_group_commit`.
+    let group = crate::spike_group_commit::GroupCommit::from_env().map(Arc::new);
+    if let Some(group) = &group {
+        group.begin(&repo)?;
+    }
     let pool = FileJobPool::new(
         worker_count,
         PoolCtx {
             repo: Arc::clone(&repo),
             store: Arc::clone(&store),
             cdc_target_size_bits,
+            group: group.clone(),
         },
     );
     let ctx = Ctx {
@@ -255,7 +270,14 @@ fn try_run(
     // returned (DESIGN-STORE-008 in `docs/design/byte-store.md`). `ingest_all` takes `ctx` by
     // value, so the pool is dropped, which joins its workers, when it returns, also on an error.
     let result = ingest_all(ctx, sources, target, reference, force_reference);
-    session_sync::finish_session(result, store.sync())
+    let sync_result = store.sync();
+    // SPIKE: the last group is committed only after the final sync.
+    if let Some(group) = &group
+        && sync_result.is_ok()
+    {
+        group.finish(&repo)?;
+    }
+    session_sync::finish_session(result, sync_result)
 }
 
 /// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it

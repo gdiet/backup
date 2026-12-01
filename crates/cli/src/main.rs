@@ -26,6 +26,7 @@ mod scala_import;
 mod session_sync;
 mod settle;
 mod settle_pool;
+mod spike_group_commit;
 mod stats;
 mod target_path;
 mod time_format;
