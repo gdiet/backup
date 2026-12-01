@@ -8,11 +8,26 @@ Building from source, running tests, and crate layout. For what the application 
 | Crate | Description |
 |---|---|
 | `cdc` | Content-defined chunking library (rolling-fingerprint based); no I/O, pure bytes-in/chunk-boundaries-out |
+| `db` | SQLite-backed repository metadata: the file/directory tree, the deduplication index and the repository settings |
+| `store` | Flat, position-addressed byte store for chunk data, with no knowledge of chunks or deduplication |
 | `mountfs` | Cross-platform repository mounting (Linux `libfuse3` / Windows WinFSP) behind a single trait |
 | `cli` | The `dfs` binary - the command-line tool itself |
+| `perf-gen` | Seeded pseudo-random content generator for the scripts under `performance/scripts/` |
 
-None of these currently depend on each other - `cli` does not yet call into `mountfs` or `cdc`
-(no subcommands beyond `--help`/`--version` exist yet).
+`cli` depends on `cdc`, `db`, `store` and `mountfs`. The other crates do not depend on each other.
+
+## Before the first release
+
+Some conventions hold only until the first release. Each of them has to be ended deliberately when
+the first release is prepared:
+
+- **The `v1` schema migration is edited in place.** From the first release on, every schema change
+  is a new migration. See "Pre-release: a single, freely rewritten `v1` migration" in
+  [`design/metadata-storage.md`](design/metadata-storage.md).
+- **Every row of the feature comparison is in a deliberate state.** This is the release gate for
+  [`../migration/feature-comparison.md`](../migration/feature-comparison.md).
+- **The Scala migration command is temporary.** [`../migration/from-scala.md`](../migration/from-scala.md)
+  describes in which releases it ships.
 
 ## Prerequisites
 

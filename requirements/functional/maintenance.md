@@ -149,3 +149,20 @@ references.
 Rationale: a check that declares every backup older than the last purge invalid would be right in
 the dangerous case, but it would also reject most backups that are still perfectly usable. A user
 who sees false alarms regularly learns to ignore them, which defeats the purpose of the check.
+
+### REQ-MAINTENANCE-011: A partly invalid backup can still be restored
+Status: draft
+Importance: should
+
+A restore (REQ-MAINTENANCE-002) accepts a maximum number of affected files. A backup that
+REQ-MAINTENANCE-009 reports as invalid is restored if no more files than that maximum are affected.
+Each affected file is replaced by a zero-byte placeholder, in the same way and with the same lasting
+record as REQ-RELIABILITY-005 in
+[`../non-functional/reliability.md`](../non-functional/reliability.md) describes. If more files are
+affected, the restore is refused and reports the actual number. The maximum is zero unless the user
+gives another value. A backup whose validity is unknown is restored only on an explicit request.
+
+Rationale: a backup is usually only partly affected by later overwrites, often only a few files out
+of many. Refusing it as a whole would throw away the rest, which is still usable. A maximum chosen
+by the user keeps that decision with the user, and the reported number tells the user what a higher
+maximum would cost.
