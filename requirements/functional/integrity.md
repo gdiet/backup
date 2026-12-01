@@ -49,12 +49,14 @@ itself before trusting anything it deletes, turning what should be a cheap, alre
 into a slow, full-repository scan every time it runs. All three are unacceptable when users are
 trusting the system to keep their data safe.
 
-### REQ-INTEGRITY-004: Damaged data is never reused by deduplication
+### REQ-INTEGRITY-004: Damaged data is never reused for new content
 Status: draft
 Importance: must
 
-Stored data whose bytes may not match their metadata is never reused by deduplication for new
-content. This covers data that a check found damaged, whether the recovery check of
+Stored data whose bytes may not match their metadata is never reused for new content. This holds
+for deduplication and for an ingest that links a file to the content of a matching file in a
+reference without reading it (REQ-INGEST-003 in [`ingest.md`](ingest.md)). Such a file is read
+again instead. This covers data that a check found damaged, whether the recovery check of
 REQ-RELIABILITY-004 in [`../non-functional/reliability.md`](../non-functional/reliability.md) or the
 verification of REQ-INTEGRITY-001. It also covers recently written data after an abrupt termination
 or a failed write, from the moment the damage may have occurred until the recovery check has dealt

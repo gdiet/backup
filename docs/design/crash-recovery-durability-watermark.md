@@ -205,3 +205,8 @@ draft requirements REQ-RELIABILITY-003 to REQ-RELIABILITY-006.
   bakes a possibly transient read error into the metadata. Its new hash can also collide with an
   existing chunk, for example when the damage zeroed the bytes. And the reuse it would allow, of
   exactly the damaged bytes, has no practical value.
+- **A reference ingest bypasses the deduplication lookup.** An ingest with a reference
+  (REQ-INGEST-003) takes the `content_id` of a matching reference entry directly
+  (`crates/cli/src/ingest.rs`), without `find_chunk` or `find_or_create_content`. Excluding damaged
+  data from those two lookups is therefore not enough for REQ-INTEGRITY-004. The reference match
+  has to skip damaged content and read the source file again.
