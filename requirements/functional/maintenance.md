@@ -146,9 +146,14 @@ purging data alone does not make a backup invalid, as long as the freed space ha
 Writing new data does not make a backup invalid as long as it does not reuse space that the backup
 references.
 
+This precision holds for every backup that is at most six months old. The period can be changed.
+An older backup may get the answer "unknown" instead.
+
 Rationale: a check that declares every backup older than the last purge invalid would be right in
 the dangerous case, but it would also reject most backups that are still perfectly usable. A user
-who sees false alarms regularly learns to ignore them, which defeats the purpose of the check.
+who sees false alarms regularly learns to ignore them, which defeats the purpose of the check. A
+precise answer needs a record of past overwrites, and that record has to stay small. A backup that
+is used as a precaution after a problematic operation is rarely older than a few months.
 
 ### REQ-MAINTENANCE-011: A partly invalid backup can still be restored
 Status: draft

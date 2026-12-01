@@ -165,3 +165,20 @@ Two properties apply to any mechanism here, whether a counter or a record of reu
   therefore has to keep the newer record, or the record has to live next to the store, outside the
   database. Outside the database, it also survives the loss of the metadata, which is the
   situation in which a restore is most needed.
+
+### The record keeps a horizon instead of growing forever
+
+An entry with sequence number n only matters for backups taken before n. For every later backup it
+describes an overwrite that happened before the backup and is irrelevant. The record therefore
+keeps a horizon H and drops every entry with a number up to H. A backup taken at H or later still
+gets an exact answer. A backup taken before H gets the answer "unknown" of REQ-MAINTENANCE-009.
+
+- **By age, by default:** H moves so that the record covers the last six months, the period of
+  REQ-MAINTENANCE-010. The period can be changed. This needs a time stamp per sequence number, one
+  per session or per reserved block, which is negligible.
+- **By size, as a safety net:** if the record exceeds an upper limit, H rises until it fits
+  again. This only happens after unusually large purges, and the software reports it.
+
+An alternative of merging neighbouring entries and keeping the higher number was considered and
+rejected. It makes the answers for backups between the two numbers imprecise. The horizon keeps
+every answer within it exact and only limits how old a backup can be.
