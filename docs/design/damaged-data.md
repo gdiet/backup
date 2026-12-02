@@ -107,7 +107,7 @@ original keeps them, and the damage events name it. The setting would also have 
 the damage it is about has happened, when nothing helps the user to choose.
 
 ## DESIGN-INTEGRITY-003: A reference ingest skips damaged content
-Status: decided
+Status: implemented
 
 An ingest with a reference takes the content of a matching reference entry directly, without
 reading the source file and without a deduplication lookup. It therefore checks whether that

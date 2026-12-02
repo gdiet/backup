@@ -562,7 +562,8 @@ fn ingest_dir(
 
 /// Imports one source file, run on a [`FileJobPool`] worker thread. Reuses a matching `reference`
 /// entry's already-settled content without reading this file again if its name, size, and
-/// modification time all match (REQ-INGEST-003); otherwise reads, chunks, and hashes it via
+/// modification time all match (REQ-INGEST-003) and the content is not marked damaged
+/// (DESIGN-INTEGRITY-003); otherwise reads, chunks, and hashes it via
 /// [`settle::settle`], the same engine a mounted write's own background settle job uses.
 fn ingest_file_job(
     ctx: &PoolCtx,
@@ -583,24 +584,34 @@ fn ingest_file_job(
         }
     };
 
-    if let Some(reference_entry) = reference.and_then(|children| children.get(name))
-        && reference_entry.kind == db::EntryKind::File
-        && reference_entry.size == size
-        && reference_entry.time_millis == mtime_millis
-    {
-        let content_id = reference_entry
-            .content_id
-            .expect("a file entry always has a content_id (chk_tree_entries_kind_content_id)");
-        return match ctx
-            .repo
-            .settle_file(target_parent_id, name, mtime_millis, content_id)
+    let reference_content_id = match reference.and_then(|children| children.get(name)) {
+        Some(reference_entry)
+            if reference_entry.kind == db::EntryKind::File
+                && reference_entry.size == size
+                && reference_entry.time_millis == mtime_millis =>
         {
-            Ok(_) => Ok(Outcome {
-                imported: 1,
-                warnings: Vec::new(),
-            }),
-            Err(err) => Err(format!("{}: {err}", source_path.display())),
-        };
+            reference_entry.content_id
+        }
+        _ => None,
+    };
+    if let Some(content_id) = reference_content_id {
+        // DESIGN-INTEGRITY-003: damaged content is never reused; the source is read instead.
+        let damaged = ctx
+            .repo
+            .is_content_damaged(content_id)
+            .map_err(|err| format!("{}: {err}", source_path.display()))?;
+        if !damaged {
+            return match ctx
+                .repo
+                .settle_file(target_parent_id, name, mtime_millis, content_id)
+            {
+                Ok(_) => Ok(Outcome {
+                    imported: 1,
+                    warnings: Vec::new(),
+                }),
+                Err(err) => Err(format!("{}: {err}", source_path.display())),
+            };
+        }
     }
 
     let mut file = match fs::File::open(source_path) {
@@ -1310,6 +1321,73 @@ mod tests {
             Some(reference_content_id),
             "a size/mtime match must link the reference's content id directly"
         );
+    }
+
+    #[test]
+    fn a_reference_with_damaged_content_is_not_reused() {
+        // DESIGN-INTEGRITY-003: a matching reference entry whose content is marked damaged must
+        // not be linked; the source file is read again instead.
+        let (repo, repo_dir, source_root) = setup();
+        let repo_root = repo_dir.path().join("repo");
+        let store = store::ByteStore::new(db::data_dir(&repo_root), false);
+        let (chunk_id, ranges) = crate::test_support::test_chunk(&repo, 3, &[1u8; 20]).unwrap();
+        store.write(ranges[0].0, b"REF").unwrap();
+        let reference_content_id = repo
+            .find_or_create_content(3, &[2u8; 20], &[chunk_id])
+            .unwrap();
+        repo.settle_file(0, "a.txt", 1_650_000_000_000, reference_content_id)
+            .unwrap();
+        let reference_dir_id = repo.mkdir(0, "reference", 1_650_000_000_000).unwrap();
+        repo.settle_file(
+            reference_dir_id,
+            "a.txt",
+            1_650_000_000_000,
+            reference_content_id,
+        )
+        .unwrap();
+        repo.mkdir(0, "target", 1_650_000_000_000).unwrap();
+        // The verification keeps the entries in the tree, so no placeholder content is needed.
+        repo.record_damage(
+            &[chunk_id],
+            db::DamageCheck::Verification,
+            1_660_000_000_000,
+            reference_content_id,
+        )
+        .unwrap();
+        drop(repo);
+        drop(store);
+
+        let file_path = source_root.path().join("a.txt");
+        fs::write(&file_path, b"NEW").unwrap();
+        set_mtime(&file_path, 1_650_000_000_000);
+
+        try_run(
+            &repo_root,
+            false,
+            &[file_path.display().to_string()],
+            "/target",
+            Some("/reference"),
+            false,
+            default_ram_budget(),
+        )
+        .expect("must succeed");
+
+        let repo = db::open_repository_read_only(&repo_root).unwrap();
+        let content_id = repo
+            .resolve_path("/target/a.txt")
+            .unwrap()
+            .and_then(|entry| entry.content_id)
+            .expect("the file was ingested");
+        assert_ne!(content_id, reference_content_id);
+        assert!(!repo.is_content_damaged(content_id).unwrap());
+        let store = store::ByteStore::new(db::data_dir(&repo_root), true);
+        let mut bytes = Vec::new();
+        for (start, stop) in repo.resolve_extents(content_id).unwrap() {
+            let mut buf = vec![0u8; (stop - start) as usize];
+            store.read(start, &mut buf).unwrap();
+            bytes.extend(buf);
+        }
+        assert_eq!(bytes, b"NEW");
     }
 
     #[test]
