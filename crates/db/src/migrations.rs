@@ -69,12 +69,13 @@ CREATE TABLE contents (
   length    INTEGER NOT NULL,
   -- BLAKE3 over the chunk sequence's (length, hash) pairs, not the file's raw bytes directly,
   -- truncated to 20 bytes - see DESIGN-METADATA-007 (Hash computation) in
-  -- metadata-schema-with-contents-table.md.
+  -- metadata-schema-with-contents-table.md. 28 bytes for damaged content: the original hash,
+  -- then the row's own id (DESIGN-INTEGRITY-001 in damaged-data.md).
   hash      BLOB    NOT NULL,
   ref_count INTEGER NOT NULL DEFAULT 0,
   UNIQUE (length, hash),
   CONSTRAINT chk_contents_ref_count CHECK (ref_count >= 0),
-  CONSTRAINT chk_contents_hash_length CHECK (length(hash) = 20)
+  CONSTRAINT chk_contents_hash_length CHECK (length(hash) IN (20, 28))
 );
 
 CREATE TABLE content_chunks (
@@ -92,12 +93,14 @@ CREATE TABLE chunks (
   id        INTEGER PRIMARY KEY,
   length    INTEGER NOT NULL,
   -- BLAKE3 of the chunk's raw bytes, truncated to 20 bytes (same width as contents.hash - see
-  -- "Hash width" in metadata-schema-with-contents-table.md's "Magic values").
+  -- "Hash width" in metadata-schema-with-contents-table.md's "Magic values"). 28 bytes for a
+  -- damaged chunk: the original hash, then the row's own id (DESIGN-INTEGRITY-001 in
+  -- damaged-data.md).
   hash      BLOB    NOT NULL,
   ref_count INTEGER NOT NULL DEFAULT 0,
   UNIQUE (length, hash),
   CONSTRAINT chk_chunks_ref_count CHECK (ref_count >= 0),
-  CONSTRAINT chk_chunks_hash_length CHECK (length(hash) = 20)
+  CONSTRAINT chk_chunks_hash_length CHECK (length(hash) IN (20, 28))
 );
 
 CREATE TABLE chunk_extents (
@@ -109,6 +112,22 @@ CREATE TABLE chunk_extents (
   CONSTRAINT chk_chunk_extents_range CHECK (stop > start)
 );
 CREATE INDEX chunk_extents_start_idx ON chunk_extents(start);
+
+-- Every finding of damaged data and what was done about it (DESIGN-INTEGRITY-002 in
+-- damaged-data.md). A record, not a reference: path is the entry's repository path at the time of
+-- the finding, and content_id has no foreign key, because the content may be reclaimed later.
+CREATE TABLE damage_events (
+  id         INTEGER PRIMARY KEY,
+  -- Unix epoch milliseconds.
+  time       INTEGER NOT NULL,
+  -- DamageCheck: which check found the damage.
+  found_by   INTEGER NOT NULL,
+  -- DamageAction: what was done with the entry.
+  action     INTEGER NOT NULL,
+  -- NULL if no entry used the content.
+  path       TEXT,
+  content_id INTEGER
+);
 
 -- Chunk-level ref-counting.
 CREATE TRIGGER content_chunks_ref_count_ins AFTER INSERT ON content_chunks BEGIN

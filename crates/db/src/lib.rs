@@ -2164,6 +2164,41 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_hash_width_is_accepted_and_any_other_is_refused() {
+        // DESIGN-INTEGRITY-001: 20 bytes for an intact row, 28 for a damaged one.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).expect("init must succeed");
+        let repo = open_repository(&repo_root).expect("open must succeed");
+
+        for table in ["chunks", "contents"] {
+            repo.with_connection(|conn, _cache| {
+                conn.execute(
+                    &format!("INSERT INTO {table} (id, length, hash) VALUES (1, 3, ?1)"),
+                    [vec![7u8; 28]],
+                )?;
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("a 28-byte hash must be accepted in {table}: {err}"));
+
+            let err = repo
+                .with_connection(|conn, _cache| {
+                    conn.execute(
+                        &format!("INSERT INTO {table} (id, length, hash) VALUES (2, 3, ?1)"),
+                        [vec![7u8; 21]],
+                    )?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::Sqlite(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)),
+                "a 21-byte hash must be refused in {table}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn deleting_a_content_row_cascades_to_content_chunks_and_chunk_ref_counts() {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = dir.path().join("repo");

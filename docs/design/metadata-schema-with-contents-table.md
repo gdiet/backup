@@ -286,7 +286,10 @@ more than constraint/trigger evaluation does.
   - path-building code would then need to strip it back out again wherever paths are constructed,
   for no reduction in how special the root actually is.
 - **Hash width**: 20 bytes (160 bits), truncated from BLAKE3's full 256-bit output - see
-  `metadata-storage.md` DESIGN-METADATA-004 for the collision-probability reasoning.
+  `metadata-storage.md` DESIGN-METADATA-004 for the collision-probability reasoning. A damaged
+  chunk or content carries 28 bytes instead: the original hash, then its own row id
+  (DESIGN-INTEGRITY-001 in [`damaged-data.md`](damaged-data.md)). A lookup always passes 20 bytes
+  and never matches it.
 - **`KIND_DIR = 0`, `KIND_FILE = 1`**: `tree_entries.kind`'s encoding.
 
 The root entry's actual seed `INSERT` is the last statement in `migrations.rs`'s `V1` migration
@@ -338,6 +341,8 @@ erDiagram
 `time`/`deleted_at` omitted from the diagram - present in the schema above, not relevant to the
 content-sharing structure this diagram is about. `repository_settings` omitted entirely for the
 same reason: a standalone, unreferenced settings row, not part of the content-sharing graph.
+`damage_events` (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)) is omitted for the
+same reason: its `content_id` is a record without a foreign key, not part of that graph.
 
 ## Future extension: symbolic links (not currently planned)
 
