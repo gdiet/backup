@@ -2,8 +2,8 @@
 //! plain, append-only file in `meta/`, plus the read-only degradation flag a `crates/store` I/O
 //! failure sets - the mount session's single record of a [`crate::settle_pool::JobPool`] job that
 //! did not end in [`crate::pending_files::GenerationSlot::mark_settled`], and (via
-//! [`FailureLog::report_connection_dead_once`]) of the shared `db::Repository` connection itself
-//! becoming unusable, whether that was found by a background job or a synchronous FUSE call.
+//! [`FailureLog::report_database_error_once`]) of a database error not specific to one call,
+//! whether that was found by a background job or a synchronous FUSE call.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -25,8 +25,8 @@ pub struct Failure<'a> {
     /// Whether this failure should also degrade the session's future write-intent opens to
     /// read-only ([`crate::settle_pool::JobError::write_degrades_session`]) - narrower than
     /// `systemic`: a systemic `db::Error` is reported via
-    /// [`FailureLog::report_connection_dead_once`] instead, since it kills reads too, not only
-    /// writes.
+    /// [`FailureLog::report_database_error_once`] instead, since it can affect reads too, not
+    /// only writes.
     pub degrades_writes: bool,
     pub message: String,
 }
@@ -34,7 +34,7 @@ pub struct Failure<'a> {
 pub struct FailureLog {
     file: Mutex<File>,
     degraded: AtomicBool,
-    connection_dead: AtomicBool,
+    database_error: AtomicBool,
     writes_stopped: AtomicBool,
 }
 
@@ -51,7 +51,7 @@ impl FailureLog {
         Ok(Self {
             file: Mutex::new(file),
             degraded: AtomicBool::new(false),
-            connection_dead: AtomicBool::new(false),
+            database_error: AtomicBool::new(false),
             writes_stopped: AtomicBool::new(false),
         })
     }
@@ -85,28 +85,29 @@ impl FailureLog {
         }
     }
 
-    /// Reports, at most once per session, that the shared `db::Repository` connection itself has
-    /// become unusable (`db::Error::Poisoned` and the like) - distinct from [`Self::record`]'s
-    /// per-job outcome: every future call through that connection, read or write, background job
-    /// or synchronous FUSE call alike, already independently returns its own `EIO` on its own
-    /// merits, so there is nothing left to gate here (unlike [`Self::record`]'s
+    /// Reports, at most once per session, a database error that is not specific to one call
+    /// (`crate::settle_pool::is_systemic_db_error`): a poisoned connection lock, which fails every
+    /// further call, or an I/O or SQLite error, which may. Distinct from [`Self::record`]'s per-job
+    /// outcome: every future call through the connection, read or write, background job or
+    /// synchronous FUSE call alike, independently returns its own `EIO` if it fails, so there is
+    /// nothing left to gate here (unlike [`Self::record`]'s
     /// `degrades_writes`) - only one actionable line, the first time, telling the operator what
     /// happened and that the process needs restarting. `swap` (not a plain `is_degraded`-style
     /// load-then-store) is what makes "at most once" hold under concurrent callers: only the
     /// caller that actually flips the flag from `false` to `true` writes the line.
-    pub fn report_connection_dead_once(&self, time_millis: i64, message: &str) {
-        if self.connection_dead.swap(true, Ordering::AcqRel) {
+    pub fn report_database_error_once(&self, time_millis: i64, message: &str) {
+        if self.database_error.swap(true, Ordering::AcqRel) {
             return;
         }
         let line = format!(
-            "{time_millis} connection dead: {message} - every further call this session will \
-             fail; unmount and restart the process\n"
+            "{time_millis} database error: {message} - further calls this session may fail as \
+             well; unmount and restart the process\n"
         );
         if let Ok(mut file) = self.file.lock() {
             let _ = file.write_all(line.as_bytes());
         }
         eprintln!(
-            "dfs: connection dead: {message} - every further call this session will fail; \
+            "dfs: database error: {message} - further calls this session may fail as well; \
              unmount and restart the process"
         );
     }
@@ -114,7 +115,7 @@ impl FailureLog {
     /// Reports, at most once per session, that the session stopped writing because a group could
     /// not be made durable (DESIGN-DURABILITY-006 in `docs/design/durable-group-commit.md`).
     /// Degrades the session ([`Self::is_degraded`]), since every later change fails. Reads keep
-    /// working, unlike in [`Self::report_connection_dead_once`].
+    /// working, unlike in [`Self::report_database_error_once`].
     pub fn report_writes_stopped_once(&self, time_millis: i64, message: &str) {
         self.degraded.store(true, Ordering::Release);
         if self.writes_stopped.swap(true, Ordering::AcqRel) {
@@ -187,9 +188,9 @@ mod tests {
 
     #[test]
     fn recording_a_systemic_but_non_write_degrading_failure_does_not_degrade() {
-        // The `db::Error`-connection-dead case: systemic (not this job's fault), but reported via
-        // `report_connection_dead_once` instead of the write-degradation flag - see that method's
-        // own doc comment for why (it kills reads too, not only writes).
+        // The systemic `db::Error` case: systemic (not this job's fault), but reported via
+        // `report_database_error_once` instead of the write-degradation flag - see that method's
+        // own doc comment for why (it can affect reads too, not only writes).
         let dir = tempfile::tempdir().unwrap();
         let log = FailureLog::open(dir.path()).unwrap();
         log.record(Failure {
@@ -245,22 +246,22 @@ mod tests {
     }
 
     #[test]
-    fn report_connection_dead_once_appends_a_line_but_does_not_degrade_writes() {
+    fn report_database_error_once_appends_a_line_but_does_not_degrade_writes() {
         let dir = tempfile::tempdir().unwrap();
         let log = FailureLog::open(dir.path()).unwrap();
-        log.report_connection_dead_once(100, "an internal repository lock was poisoned");
+        log.report_database_error_once(100, "an internal repository lock was poisoned");
         assert!(!log.is_degraded());
         let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert!(contents.contains("connection dead"));
+        assert!(contents.contains("database error"));
         assert!(contents.contains("an internal repository lock was poisoned"));
     }
 
     #[test]
-    fn report_connection_dead_once_only_logs_the_first_occurrence() {
+    fn report_database_error_once_only_logs_the_first_occurrence() {
         let dir = tempfile::tempdir().unwrap();
         let log = FailureLog::open(dir.path()).unwrap();
-        log.report_connection_dead_once(100, "first");
-        log.report_connection_dead_once(200, "second");
+        log.report_database_error_once(100, "first");
+        log.report_database_error_once(200, "second");
         let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(contents.lines().count(), 1);
         assert!(contents.contains("first"));

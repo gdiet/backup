@@ -985,6 +985,36 @@ mod tests {
     }
 
     #[test]
+    fn ingest_aborts_with_the_cause_once_the_write_session_stopped() {
+        let (repo, repo_dir, source_root) = setup();
+        let repo_root = repo_dir.path().join("repo");
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "earlier", 1).unwrap();
+        // What the group commit thread meets when the device fails a flush.
+        let _ = repo.end_group(|| Err(io::Error::other("device gone")));
+        let file_path = source_root.path().join("a.txt");
+        fs::write(&file_path, b"hello world").unwrap();
+        let repo = Arc::new(repo);
+        let ctx = Ctx {
+            repo: Arc::clone(&repo),
+            pool: FileJobPool::new(
+                1,
+                PoolCtx {
+                    repo: Arc::clone(&repo),
+                    store: Arc::new(store::ByteStore::new(db::data_dir(&repo_root), false)),
+                    cdc_target_size_bits: 20,
+                },
+            ),
+        };
+
+        let err = ingest_all(ctx, &[file_path.display().to_string()], "/", None, false)
+            .expect_err("a stopped session must abort the run");
+        assert!(err.contains("device gone"), "got: {err}");
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    #[test]
     fn try_run_imports_a_single_file_preserving_bytes_and_mtime() {
         let (repo, repo_dir, source_root) = setup();
         drop(repo);

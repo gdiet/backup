@@ -164,11 +164,14 @@ pub enum Error {
     /// The sync before a group commit failed (DESIGN-DURABILITY-006), so the group was rolled
     /// back.
     GroupSyncFailed(std::io::Error),
-    /// An earlier failure rolled back a group of this write session, which therefore writes
-    /// nothing more. Carries the message of that first failure.
+    /// A failure rolled back a group of this write session, which therefore writes
+    /// nothing more. Carries the message of that failure, also for every later change.
     WriteSessionFailed(String),
     /// SQLite rolled back the open group on its own, after an error such as `SQLITE_FULL`.
     GroupLost,
+    /// The operation commits on its own or needs the connection outside a transaction, so it is
+    /// refused while the write session commits in groups (`Repository::begin_groups`).
+    InGroupMode,
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
@@ -310,13 +313,17 @@ impl std::fmt::Display for Error {
             ),
             Error::WriteSessionFailed(cause) => write!(
                 f,
-                "this write session stopped writing, and its changes since the last commit were \
-                 discarded, because of an earlier failure: {cause}"
+                "this write session stopped writing and discarded its changes since the last \
+                 commit, because of this failure: {cause}"
             ),
             Error::GroupLost => write!(
                 f,
                 "the database discarded the open group of changes on its own; nothing more is \
                  written"
+            ),
+            Error::InGroupMode => write!(
+                f,
+                "this operation is not possible while a write session commits its changes in groups"
             ),
             Error::Io(err) => write!(f, "{err}"),
             Error::Sqlite(err) => write!(f, "{err}"),
@@ -424,9 +431,11 @@ fn run_in_group<T>(
         Ok(result)
     })();
     if conn.is_autocommit() {
-        let err = result.err().unwrap_or(Error::GroupLost);
-        lose_group(group, err.to_string());
-        return Err(err);
+        // The caller learns that the session stopped, with the failure that caused it, so it
+        // does not mistake the failure for one of this change alone.
+        let cause = result.err().unwrap_or(Error::GroupLost).to_string();
+        lose_group(group, cause.clone());
+        return Err(Error::WriteSessionFailed(cause));
     }
     if result.is_ok()
         && let Some(open) = group.open.as_mut()
@@ -563,6 +572,16 @@ impl Repository {
         }
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
         locked.group.get_or_insert_with(group::GroupState::default);
+        Ok(())
+    }
+
+    /// Fails with [`Error::InGroupMode`] once [`Self::begin_groups`] was called. For operations
+    /// that commit on their own or need the connection outside a transaction.
+    fn refuse_in_group_mode(&self) -> Result<(), Error> {
+        let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        if locked.group.is_some() {
+            return Err(Error::InGroupMode);
+        }
         Ok(())
     }
 
@@ -717,6 +736,7 @@ impl Repository {
     /// concurrent mutating operation (REQ-MAINTENANCE-004), and works whether this `Repository`
     /// was itself opened read-only or read-write.
     pub fn backup_metadata(&self, target_path: &Path) -> Result<(), Error> {
+        self.refuse_in_group_mode()?;
         let target = target_path
             .to_str()
             .ok_or_else(|| Error::PathNotUtf8(target_path.to_path_buf()))?;
@@ -738,6 +758,7 @@ impl Repository {
         if self.read_only {
             return Err(Error::ReadOnlyRepository);
         }
+        self.refuse_in_group_mode()?;
         self.with_connection(|conn, _cache| {
             let before_bytes = database_size_bytes(conn)?;
             conn.execute_batch("PRAGMA incremental_vacuum;")?;
@@ -925,6 +946,14 @@ impl Repository {
             return Err(Error::ReadOnlyRepository);
         }
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        // A stopped session writes nothing more (DESIGN-DURABILITY-006), not even chunk bytes.
+        if let Some(err) = locked
+            .group
+            .as_ref()
+            .and_then(group::GroupState::stopped_error)
+        {
+            return Err(err);
+        }
         let Locked {
             conn, free_space, ..
         } = &mut *locked;
@@ -953,6 +982,10 @@ impl Repository {
             .as_ref()
             .is_some_and(|group| group.closing && !group.is_failed())
         {
+            #[cfg(test)]
+            if let Some(group) = locked.group.as_mut() {
+                group.insert_waits += 1;
+            }
             locked = self
                 .group_changed
                 .wait(locked)
@@ -1005,6 +1038,9 @@ impl Repository {
             return Err(Error::ReadOnlyRepository);
         }
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        if locked.group.is_some() {
+            return Err(Error::InGroupMode);
+        }
         locked.conn.execute_batch("BEGIN")?;
         locked.batch_ops = 0;
         Ok(())
@@ -2682,8 +2718,14 @@ mod group_tests {
         repo.mkdir(0, "a", 1).unwrap();
         repo.end_group(|| {
             let repo = Arc::clone(&repo);
-            let mkdir = std::thread::spawn(move || repo.mkdir(0, "b", 1));
-            mkdir.join().unwrap().unwrap();
+            let (result_tx, result_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = result_tx.send(repo.mkdir(0, "b", 1));
+            });
+            result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the change waited for the closing group")
+                .unwrap();
             Ok(())
         })
         .unwrap();
@@ -2695,17 +2737,40 @@ mod group_tests {
         let (_dir, repo, _other) = grouped_repo();
         repo.mkdir(0, "a", 1).unwrap();
         let ranges = repo.reserve_chunk_space(10).unwrap();
-        let mut inserter = None;
+        let (result_tx, result_rx) = mpsc::channel();
         let _ = repo.end_group(|| {
-            let repo = Arc::clone(&repo);
-            inserter = Some(std::thread::spawn(move || {
-                repo.insert_chunk(10, HASH, &ranges)
-            }));
-            std::thread::sleep(Duration::from_millis(100));
+            let inserting = Arc::clone(&repo);
+            std::thread::spawn(move || {
+                let _ = result_tx.send(inserting.insert_chunk(10, HASH, &ranges));
+            });
+            wait_until_an_insert_waits(&repo);
             Err(std::io::Error::other("device gone"))
         });
-        let err = inserter.unwrap().join().unwrap().unwrap_err();
+        let err = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the waiting insert was not woken")
+            .unwrap_err();
         assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+    }
+
+    /// Returns once a chunk insert waits for the closing group. Panics after 2 s.
+    fn wait_until_an_insert_waits(repo: &Repository) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waits = repo
+                .locked
+                .lock()
+                .unwrap()
+                .group
+                .as_ref()
+                .unwrap()
+                .insert_waits;
+            if waits > 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no insert started waiting");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -2723,6 +2788,23 @@ mod group_tests {
         assert!(matches!(err, Error::GroupLost), "got: {err:?}");
         let err = repo.mkdir(0, "c", 1).unwrap_err();
         assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn a_change_whose_failure_loses_the_group_stops_the_session_with_that_cause() {
+        let (_dir, repo, _other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let err = repo
+            .with_transaction(|conn, _cache| {
+                // What SQLite does on its own after some errors, such as SQLITE_FULL.
+                conn.execute_batch("ROLLBACK")?;
+                Err::<(), _>(Error::Io(std::io::Error::other("disk full")))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::WriteSessionFailed(cause) if cause.contains("disk full")),
+            "got: {err:?}"
+        );
     }
 }
 
@@ -2753,6 +2835,44 @@ mod group_failure_tests {
             repo.group_due(std::time::Instant::now(), &GroupBounds::DEFAULT),
             Err(Error::WriteSessionFailed(_))
         ));
+    }
+
+    #[test]
+    fn a_stopped_session_reserves_no_chunk_space() {
+        let (_dir, repo) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let _ = repo.end_group(|| Err(std::io::Error::other("device gone")));
+        let err = repo.reserve_chunk_space(100).unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn operations_that_bypass_groups_are_refused_in_group_mode() {
+        let (dir, repo) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let backup = dir.path().join("backup.sqlite3");
+        assert!(matches!(
+            repo.backup_metadata(&backup),
+            Err(Error::InGroupMode)
+        ));
+        assert!(!backup.exists());
+        assert!(matches!(repo.compact(), Err(Error::InGroupMode)));
+        assert!(matches!(
+            repo.migration_begin_batch(),
+            Err(Error::InGroupMode)
+        ));
+        // The open group is unaffected and still commits.
+        repo.end_group(|| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn no_open_group_is_never_due() {
+        let (_dir, repo) = grouped_repo();
+        let much_later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        assert!(!repo.group_due(much_later, &GroupBounds::DEFAULT).unwrap());
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        assert!(!repo.group_due(much_later, &GroupBounds::DEFAULT).unwrap());
     }
 
     #[test]

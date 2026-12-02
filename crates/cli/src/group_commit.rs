@@ -19,11 +19,15 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) type FailureHook = Box<dyn Fn(&db::Error) + Send>;
 
 /// The running group committer of one write session.
+///
+/// Dropping it without [`Self::finish`], for example on an early return, stops the thread and
+/// commits nothing more. The open group is then rolled back when the repository closes.
 pub(crate) struct GroupCommitter {
     repo: Arc<db::Repository>,
     sync: SyncFn,
     stop: Arc<(Mutex<bool>, Condvar)>,
-    thread: JoinHandle<Result<(), db::Error>>,
+    /// `None` once the thread was stopped and joined.
+    thread: Option<JoinHandle<Result<(), db::Error>>>,
 }
 
 impl GroupCommitter {
@@ -64,26 +68,41 @@ impl GroupCommitter {
             repo,
             sync,
             stop,
-            thread,
+            thread: Some(thread),
         })
     }
 
     /// Stops the thread, then ends the last group. Returns the first failure: the thread's, or
     /// that of the last group end.
-    pub(crate) fn finish(self) -> Result<(), db::Error> {
-        {
-            let (stopped, condvar) = &*self.stop;
-            *stopped.lock().map_err(|_| db::Error::Poisoned)? = true;
-            condvar.notify_all();
-        }
+    pub(crate) fn finish(mut self) -> Result<(), db::Error> {
         // Joining waits for a group end the thread is running, so the final one below never
         // overlaps it.
-        match self.thread.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(panic) => std::panic::resume_unwind(panic),
+        match self.stop_thread() {
+            Some(Ok(Ok(()))) | None => {}
+            Some(Ok(Err(err))) => return Err(err),
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
         }
         self.repo.end_group(|| (self.sync)())
+    }
+
+    /// Sets the stop flag and joins the thread. `None` if it was already joined.
+    fn stop_thread(&mut self) -> Option<std::thread::Result<Result<(), db::Error>>> {
+        let thread = self.thread.take()?;
+        let (stopped, condvar) = &*self.stop;
+        // The flag is a plain bool, so a poisoned lock still holds a usable value.
+        *stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        condvar.notify_all();
+        Some(thread.join())
+    }
+}
+
+impl Drop for GroupCommitter {
+    fn drop(&mut self) {
+        // Without `finish`, the session ended early. Its error is reported elsewhere, and so is a
+        // panic of the thread, by the panic hook. Neither is raised again here.
+        let _ = self.stop_thread();
     }
 }
 
@@ -120,6 +139,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Instant;
 
     use super::*;
@@ -198,16 +218,18 @@ mod tests {
     }
 
     #[test]
-    fn finish_waits_for_a_running_group_end() {
+    fn finish_during_a_running_group_end_returns_after_it_and_commits_everything() {
         let (_dir, repo_root, repo) = repo();
-        let started = Arc::new((Mutex::new(false), Condvar::new()));
-        let signal = Arc::clone(&started);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        // The first sync blocks until the test releases it.
         let sync: SyncFn = Arc::new(move || {
-            let (flag, condvar) = &*signal;
-            let first = !std::mem::replace(&mut *flag.lock().unwrap(), true);
-            condvar.notify_all();
-            if first {
-                std::thread::sleep(Duration::from_millis(300));
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
             }
             Ok(())
         });
@@ -218,18 +240,34 @@ mod tests {
         )
         .unwrap();
         repo.mkdir(0, "a", 1).unwrap();
-        {
-            let (flag, condvar) = &*started;
-            let guard = flag.lock().unwrap();
-            let (_guard, timeout) = condvar
-                .wait_timeout_while(guard, Duration::from_secs(2), |started| !*started)
-                .unwrap();
-            assert!(!timeout.timed_out(), "the thread never started a group end");
-        }
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the thread never started a group end");
+        // A metadata change enters the closing group.
         repo.mkdir(0, "b", 1).unwrap();
-        committer.finish().unwrap();
+
+        let (finished_tx, finished_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = finished_tx.send(committer.finish());
+        });
+        assert!(
+            finished_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "finish returned while the group end was still running"
+        );
+        release_tx.send(()).unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("finish did not return after the group end")
+            .unwrap();
         assert!(committed(&repo_root, "a"));
         assert!(committed(&repo_root, "b"));
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "b was part of the closing group"
+        );
     }
 
     #[test]
@@ -250,6 +288,23 @@ mod tests {
             .expect("the failure was not reported before finish");
         assert!(reported.contains("device gone"), "got: {reported}");
         assert!(committer.finish().is_err());
+    }
+
+    #[test]
+    fn dropping_the_committer_stops_its_thread_without_committing() {
+        let (_dir, repo_root, repo) = repo();
+        let (sync, count) = counting_sync();
+        let committer =
+            GroupCommitter::start(Arc::clone(&repo), sync, db::GroupBounds::DEFAULT).unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        drop(committer);
+        assert_eq!(
+            Arc::strong_count(&repo),
+            1,
+            "the thread still holds the repository"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(!committed(&repo_root, "a"));
     }
 
     #[test]

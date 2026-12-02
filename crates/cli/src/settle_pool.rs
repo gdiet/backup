@@ -57,10 +57,10 @@ impl JobError {
     /// Whether this failure's underlying cause would just as certainly doom every other queued
     /// or future job, not only this one - DESIGN-MOUNT-009's systemic/isolated split
     /// (`docs/design/mount-write-path.md`). True for either of [`Self::write_degrades_session`]
-    /// or [`Self::kills_connection`]; this project's own typed logic errors, tied to this one
+    /// or [`Self::systemic_db_error`]; this project's own typed logic errors, tied to this one
     /// settle attempt's specific file/parent/name, are isolated instead.
     pub fn is_systemic(&self) -> bool {
-        self.write_degrades_session() || self.kills_connection().is_some()
+        self.write_degrades_session() || self.systemic_db_error().is_some()
     }
 
     /// Whether this failure degrades the whole session's future write-intent opens to read-only
@@ -69,7 +69,7 @@ impl JobError {
     /// not external input, so either failing is equally a backend problem. Deliberately narrower
     /// than [`Self::is_systemic`]: such a failure leaves the metadata connection - and therefore
     /// every read - unaffected, so read-only degradation is an accurate signal here. A systemic
-    /// `db::Error` ([`Self::kills_connection`]) does not set this, since it is not that shape of
+    /// `db::Error` ([`Self::systemic_db_error`]) does not set this, since it is not that shape of
     /// failure at all.
     ///
     /// A write session that stopped writing after a failed group (DESIGN-DURABILITY-006 in
@@ -86,14 +86,14 @@ impl JobError {
         }
     }
 
-    /// The underlying [`db::Error`], if this failure means the single shared `Repository`
-    /// connection itself has become unusable (`is_systemic_db_error`) - e.g. a poisoned
-    /// connection mutex, which stays poisoned forever. Unlike [`Self::write_degrades_session`],
-    /// this affects every future call through that connection equally, reads included, not just
-    /// writes - so it is not the read-only-degradation case; DESIGN-MOUNT-009's actual response is
-    /// a one-time [`crate::failure_log::FailureLog::report_connection_dead_once`] instead, not a
-    /// flag that would make future write-intent opens the only ones refused.
-    pub fn kills_connection(&self) -> Option<&db::Error> {
+    /// The underlying [`db::Error`], if this failure is a database error not specific to this job
+    /// (`is_systemic_db_error`) - e.g. a poisoned connection mutex, which stays poisoned forever.
+    /// Unlike [`Self::write_degrades_session`], this can affect every future call through that
+    /// connection, reads included, not just writes - so it is not the read-only-degradation case;
+    /// DESIGN-MOUNT-009's actual response is a one-time
+    /// [`crate::failure_log::FailureLog::report_database_error_once`] instead, not a flag that
+    /// would make future write-intent opens the only ones refused.
+    pub fn systemic_db_error(&self) -> Option<&db::Error> {
         let err = match self {
             JobError::Settle(crate::settle::SettleError::Db(err)) | JobError::Commit(err) => err,
             JobError::Settle(
@@ -104,8 +104,9 @@ impl JobError {
     }
 }
 
-/// Whether `err` means the single shared `Repository` connection itself has become unusable -
-/// every future call through it, read or write alike, is doomed the same way, not only this one.
+/// Whether `err` is a database error not specific to one call: a poisoned connection mutex,
+/// which fails every future call through the connection, or an I/O, SQLite, or migration error,
+/// which may. Read and write calls alike can be affected.
 /// Shared with [`crate::dedup_fs`]'s synchronous FUSE calls, which hit the same connection through
 /// the same `db::Error` variants (DESIGN-MOUNT-009).
 pub(crate) fn is_systemic_db_error(err: &db::Error) -> bool {
@@ -393,7 +394,7 @@ mod tests {
         for failure in failures {
             assert!(failure.is_systemic(), "{failure}");
             assert!(failure.write_degrades_session(), "{failure}");
-            assert!(failure.kills_connection().is_none(), "{failure}");
+            assert!(failure.systemic_db_error().is_none(), "{failure}");
         }
     }
 

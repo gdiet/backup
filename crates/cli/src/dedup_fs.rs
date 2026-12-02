@@ -6,10 +6,10 @@
 //! `release` hands a fully-released generation off to [`crate::settle_pool::JobPool`]'s background
 //! settle job - never blocking the releasing call itself (DESIGN-MOUNT-006). A job that fails is
 //! recorded in [`crate::failure_log::FailureLog`] (DESIGN-MOUNT-009), degrading the session's
-//! future write-intent opens to read-only on a `crates/store` I/O failure specifically; a failure
-//! of the shared metadata connection itself, from either a background job or a synchronous call
-//! (`to_errno_reporting`), is reported once instead of degrading a flag, since it
-//! affects every future call equally, reads included.
+//! future write-intent opens to read-only on a `crates/store` I/O failure or a stopped write
+//! session; any other database error not specific to one call, from either a background job or a
+//! synchronous call (`to_errno_reporting`), is reported once instead of degrading a flag, since it
+//! can affect reads too.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -146,8 +146,8 @@ impl DedupFs {
             MissingDataPolicy::for_report(tuning.zero_fill_report.as_ref(), ReadOrigin::Saving),
             move |job: &SettleJob, err| {
                 if let Some(log) = &failure_log_for_pool {
-                    if let Some(db_err) = err.kills_connection() {
-                        log.report_connection_dead_once(now_millis(), &db_err.to_string());
+                    if let Some(db_err) = err.systemic_db_error() {
+                        log.report_database_error_once(now_millis(), &db_err.to_string());
                     }
                     log.record(Failure {
                         parent_id: job.parent_id,
@@ -240,6 +240,8 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::GroupSyncFailed(_)
         | db::Error::WriteSessionFailed(_)
         | db::Error::GroupLost
+        // Never reaches here: `DedupFs` calls none of the operations refused in group mode.
+        | db::Error::InGroupMode
         | db::Error::Io(_)
         | db::Error::Sqlite(_)
         | db::Error::Migration(_) => Errno::EIO,
@@ -439,13 +441,12 @@ impl DedupFs {
         }
     }
 
-    /// [`to_errno`], plus DESIGN-MOUNT-009's one-time report if `err` means the shared
-    /// `db::Repository` connection itself has become unusable
-    /// (`crate::settle_pool::is_systemic_db_error`) - every call reaches this the same way a
-    /// background job's [`db::Error`] does, so both sides of DESIGN-MOUNT-009 go through the same
-    /// classification. Deliberately still returns [`to_errno`]'s ordinary mapping (`EIO` for every
+    /// [`to_errno`], plus DESIGN-MOUNT-009's one-time report if `err` is a database error not
+    /// specific to one call (`crate::settle_pool::is_systemic_db_error`) - every call reaches this
+    /// the same way a background job's [`db::Error`] does, so both sides of DESIGN-MOUNT-009 go
+    /// through the same classification. Deliberately still returns [`to_errno`]'s ordinary mapping (`EIO` for every
     /// variant this classifies as systemic) rather than `EROFS`: unlike a `crates/store` failure,
-    /// this affects every future call through the connection equally, reads included, so there is
+    /// this can affect every future call through the connection, reads included, so there is
     /// nothing to gate - only to report once.
     ///
     /// If `err` means the session stopped writing after a failed group
@@ -454,7 +455,7 @@ impl DedupFs {
     fn to_errno_reporting(&self, err: db::Error) -> Errno {
         if let Some(log) = &self.failure_log {
             if crate::settle_pool::is_systemic_db_error(&err) {
-                log.report_connection_dead_once(now_millis(), &err.to_string());
+                log.report_database_error_once(now_millis(), &err.to_string());
             } else if crate::settle_pool::stops_writes(&err) {
                 log.report_writes_stopped_once(now_millis(), &err.to_string());
             }
@@ -2250,7 +2251,7 @@ mod tests {
         let log_path = db::meta_dir(&repo_root).join("write-failures.log");
         let log = std::fs::read_to_string(&log_path).expect("the failure log file must exist");
         assert_eq!(log.lines().count(), 1, "log contents: {log}");
-        assert!(log.contains("connection dead"), "log contents: {log}");
+        assert!(log.contains("database error"), "log contents: {log}");
 
         // A second occurrence still maps to the same errno, but must not add a second line.
         let errno_again = fs.to_errno_reporting(db::Error::Poisoned);

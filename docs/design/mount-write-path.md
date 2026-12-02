@@ -187,11 +187,16 @@ means for the rest of the session - not every systemic failure is the same shape
   mounting again - there is no automatic retry, and no attempt to tell a transient systemic blip
   (e.g. a network mount reconnecting on its own) apart from a permanent one; both are treated the
   same way and left to the operator to diagnose.
-- A failure of the single shared `db::Repository` connection itself (a poisoned connection mutex
-  and the like) is not that shape of problem: every future call through that one connection is
-  doomed equally, reads included, not just writes. The read-only-degradation response above would
-  be misleading here, since it implies the mount is still readable. Read-only degradation therefore
-  does not apply to this case at all; instead, the first such occurrence in a session - from a
+- A write session that stopped writing because a group could not be made durable
+  (DESIGN-DURABILITY-006 in [`durable-group-commit.md`](durable-group-commit.md)) is the same shape
+  of problem: every later change fails, and reads keep working. It degrades the session to
+  read-only in the same way, with one log line and a matching stderr notice. This holds whichever
+  part found the failure: the group commit thread, a background job, or a synchronous FUSE call.
+- A database error not specific to one call is not that shape of problem. A poisoned connection
+  mutex fails every future call through that one connection, reads included. An I/O or SQLite
+  error may do the same. The read-only-degradation response above would be misleading here, since
+  it implies the mount is still readable. Read-only degradation therefore does not apply to this
+  case at all; instead, the first such occurrence in a session - from a
   background job or a synchronous FUSE call (`mkdir`/`rmdir`/`rename`/`unlink`/`utimens`/a path
   lookup) alike, both funnel through the same classification - gets one additional, explicit log
   line plus a matching stderr notice, so an operator with the console visible sees directly that
@@ -199,14 +204,15 @@ means for the rest of the session - not every systemic failure is the same shape
   results and go looking for why. A synchronous call still returns its own ordinary `errno` for the
   one call that hit the failure - there is no better FUSE-layer response to a failure that already
   happened - and every further call, from either source, keeps returning its own `EIO`
-  independently on its own merits, with nothing further logged: there is nothing left to gate,
-  since the connection was already what was broken.
+  independently on its own merits if it fails, with nothing further logged: there is nothing to
+  gate, since it is not known which further calls will fail.
 
-`io::ErrorKind` (`StorageFull`, and I/O errors generally) from `crates/store` is what marks a
-failure as the first, write-degrading kind above; a `db::Error` variant tied to the shared
-connection itself (an I/O, SQLite, or migration failure reported by `crates/db`, or a poisoned
-connection mutex) marks it as the second, connection-dead kind - both are still logged with the
-same "systemic" category text as before, distinguished only by which response they trigger.
+`io::ErrorKind` (`StorageFull`, and I/O errors generally) from `crates/store`, and a `db::Error`
+that says the write session stopped, mark a failure as one of the write-degrading kinds above. Any
+other `db::Error` not specific to one call (an I/O, SQLite, or migration failure reported by
+`crates/db`, or a poisoned connection mutex) marks it as the last, database-error kind. All of them
+are logged with the same "systemic" category text, distinguished only by which response they
+trigger.
 
 ### Alternative considered and rejected: attempting transient/permanent detection for systemic failures
 

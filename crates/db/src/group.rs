@@ -34,6 +34,10 @@ pub(crate) struct GroupState {
     pub(crate) closing: bool,
     /// The first cause, once a group could not be made durable. The session writes nothing more.
     pub(crate) failure: Option<String>,
+    /// How often a chunk insert started waiting for a closing group. Lets tests act only once an
+    /// insert is really waiting.
+    #[cfg(test)]
+    pub(crate) insert_waits: usize,
 }
 
 /// An open group: one transaction that holds every change since the last commit.
