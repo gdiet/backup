@@ -5,8 +5,19 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/index");
+    // git reports where HEAD and the index live. In a git worktree, `.git` is a file that points
+    // elsewhere, so a fixed `../../.git/HEAD` would not exist, and cargo treats a missing path as
+    // changed on every build. Without git, there is nothing to watch except this script itself.
+    match (
+        run_git(&["rev-parse", "--git-path", "HEAD"]),
+        run_git(&["rev-parse", "--git-path", "index"]),
+    ) {
+        (Some(head), Some(index)) => {
+            println!("cargo:rerun-if-changed={head}");
+            println!("cargo:rerun-if-changed={index}");
+        }
+        _ => println!("cargo:rerun-if-changed=build.rs"),
+    }
 
     let (date, hash) = git_info().unwrap_or_else(|| (fallback_date(), "unknown".to_string()));
 
