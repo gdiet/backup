@@ -31,8 +31,8 @@ that schema, not a restatement of it.
 
 ## Why `tree_entries.id` is `AUTOINCREMENT`
 
-Unlike every other table's `id` except `chunks.id` (see below), `tree_entries.id` uses `INTEGER PRIMARY KEY AUTOINCREMENT` rather
-than a bare `INTEGER PRIMARY KEY` (SQLite rowid alias). Without `AUTOINCREMENT`, SQLite picks a new
+Unlike every other table's `id` except `chunks.id` (see below), `tree_entries.id` uses
+`INTEGER PRIMARY KEY AUTOINCREMENT` rather than a bare `INTEGER PRIMARY KEY` (SQLite rowid alias). Without `AUTOINCREMENT`, SQLite picks a new
 rowid as "current max + 1" - if a row holding the table's current maximum id is ever hard-deleted (a
 purge) before any later row is inserted, the next insert can reuse that same id. `tree_entries.id`
 specifically needs to stay a stable, never-reused identity for a deleted entry, since it can remain

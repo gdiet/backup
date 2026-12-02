@@ -67,9 +67,9 @@ were freed but not yet reused.
 Without a path, `stats` reports on the whole repository. It then also gives the repository age, the
 chunking target size, the number of stored chunks and chunk extents, the end of the stored data and
 the unused space below it, the size of the metadata database, the number of soft-deleted entries,
-and whether a write session is open (see "After an abrupt end" below). With a path, it reports only on that directory's subtree. Content that the subtree shares
-with files outside of it counts as physical storage of the subtree as well, so the ratio of a path
-describes the path alone.
+and whether a write session is open (see "After an abrupt end" below). With a path, it reports
+only on that directory's subtree. Content that the subtree shares with files outside of it counts
+as physical storage of the subtree as well, so the ratio of a path describes the path alone.
 
 ### Mount the repository
 
