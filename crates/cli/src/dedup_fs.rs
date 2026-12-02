@@ -217,6 +217,8 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::NoSuchContent(_)
         // Never actually reaches here: no mount callback calls `record_damage`.
         | db::Error::NotTheEmptyContent(_)
+        // Never actually reaches here: no mount callback calls `reclaim`.
+        | db::Error::ReclaimStopped { .. }
         | db::Error::WalUnavailable(_)
         // Never actually reaches here: `mount::try_run` opens the repository (read-only or
         // read-write) and acquires the write lock once, before a `DedupFs` exists at all - these
