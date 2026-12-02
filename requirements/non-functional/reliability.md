@@ -86,24 +86,24 @@ Status: draft
 Importance: must
 
 The recovery check of REQ-RELIABILITY-004 deals with every file that references damaged recently
-written data before the next write session starts. By default, such a file is soft-deleted and a
-zero-byte placeholder with the original's modification time takes its place, in the way
+written data before the next write session starts. Such a file is soft-deleted and a zero-byte
+placeholder with the original's modification time takes its place, in the way
 REQ-INTEGRITY-002 in [`../functional/integrity.md`](../functional/integrity.md) describes for
-missing data. The soft-deleted original stays readable as far as its data is intact. A setting can
-keep such files in the tree unchanged instead.
+missing data. The soft-deleted original stays readable as far as its data is intact.
 
 The repository keeps a lasting record of every file the recovery check found, with its repository
 path and what was done to it. The user can list this record at any later time.
 
 Rationale: damage among recently written data is the expected trace of an abrupt termination. It is
 not an unexplained defect that needs investigation first, unlike a hash mismatch in older data
-(REQ-INTEGRITY-002). A placeholder makes the loss visible in the tree. Because the placeholder has a
-different size than the original, the next ingest that uses an earlier ingest as a reference
-(REQ-INGEST-003 in [`../functional/ingest.md`](../functional/ingest.md)) reads the source file
-again. A regular backup run therefore repairs the file without any extra step. A damaged file kept
-unchanged would keep its size and modification time, so such an ingest would take it over unread
-into every later backup. The recovery check usually runs unattended, before a mount or an ingest,
-so its findings have to stay available after its output has scrolled away.
+(REQ-INTEGRITY-002). A placeholder makes the loss visible in the tree. A damaged file that stays in
+place looks intact, and reading or restoring it returns damaged bytes without any notice. The
+soft-deleted original still keeps whatever is intact, for a user who needs it. Because the
+placeholder has a different size than the original, the next ingest that uses an earlier ingest as
+a reference (REQ-INGEST-003 in [`../functional/ingest.md`](../functional/ingest.md)) reads the
+source file again. A regular backup run therefore repairs the file without any extra step. The
+recovery check usually runs unattended, before a mount or an ingest, so its findings have to stay
+available after its output has scrolled away.
 
 ### REQ-RELIABILITY-006: A full storage device is handled like an abrupt termination
 Status: draft

@@ -72,14 +72,12 @@ unique either.
 Status: decided
 
 When the recovery check finds damaged chunks, it marks them and the contents that use them as in
-DESIGN-INTEGRITY-001. For every live file whose content is marked, by default:
+DESIGN-INTEGRITY-001. For every live file whose content is marked:
 
 1. The file's tree entry is soft-deleted (REQ-TREE-002 in
    [`../../requirements/functional/tree.md`](../../requirements/functional/tree.md)). The
    soft-deleted original keeps its content and stays readable as far as its data is intact.
 2. A new entry with the same name and modification time takes its place, with the empty content.
-
-A repository setting can keep such files in the tree unchanged instead.
 
 The placeholder has a different size than the original. An ingest that uses an earlier ingest as a
 reference (REQ-INGEST-003) therefore reads the source file again, and a regular backup run repairs
@@ -91,6 +89,14 @@ replaces it together with the tree it describes.
 
 The verification of REQ-INTEGRITY-001 marks damaged data in the same way, but leaves the files in
 the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table.
+
+### Alternative considered and rejected: a setting that keeps such files unchanged
+
+A repository setting would keep a file with damaged recent data in the tree instead of replacing it
+by a placeholder. The file would then look intact, and reading or restoring it would return damaged
+bytes without any notice. The intact parts stay available without the setting: the soft-deleted
+original keeps them, and the damage events name it. The setting would also have to be chosen before
+the damage it is about has happened, when nothing helps the user to choose.
 
 ## DESIGN-INTEGRITY-003: A reference ingest skips damaged content
 Status: decided
