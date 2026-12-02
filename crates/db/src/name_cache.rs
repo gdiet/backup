@@ -166,6 +166,11 @@ impl NameCache {
         }
         self.entries.pop(&parent_id);
     }
+
+    /// Drops every cached list - used after a rollback, which may have removed any of them.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 #[cfg(test)]

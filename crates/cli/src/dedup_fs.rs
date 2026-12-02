@@ -235,6 +235,11 @@ fn to_errno(err: db::Error) -> Errno {
         // `restore_metadata` (REQ-MAINTENANCE-001/002 are CLI-only, not exposed through the mount).
         | db::Error::InvalidBackup(_)
         | db::Error::PathNotUtf8(_)
+        // A group of this session could not be made durable (DESIGN-DURABILITY-006): every later
+        // change fails.
+        | db::Error::GroupSyncFailed(_)
+        | db::Error::WriteSessionFailed
+        | db::Error::GroupLost
         | db::Error::Io(_)
         | db::Error::Sqlite(_)
         | db::Error::Migration(_) => Errno::EIO,

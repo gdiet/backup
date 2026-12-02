@@ -12,6 +12,7 @@
 mod allocation;
 mod connection;
 mod content;
+mod group;
 mod lock;
 mod migration;
 mod migrations;
@@ -22,11 +23,13 @@ mod tree;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags, params};
 
 pub use content::ChunkLocation;
+pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
 pub use settings::RepositorySettings;
 pub use stats::{RepositoryStats, Stats};
@@ -158,6 +161,14 @@ pub enum Error {
     /// The free space was first needed inside an open transaction, where the checkpoint that must
     /// precede it cannot run. A write session loads it before its first change.
     FreeSpaceNotLoaded,
+    /// The sync before a group commit failed (DESIGN-DURABILITY-006), so the group was rolled
+    /// back.
+    GroupSyncFailed(std::io::Error),
+    /// An earlier failure rolled back a group of this write session, which therefore writes
+    /// nothing more.
+    WriteSessionFailed,
+    /// SQLite rolled back the open group on its own, after an error such as `SQLITE_FULL`.
+    GroupLost,
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
@@ -293,6 +304,19 @@ impl std::fmt::Display for Error {
                 "internal error: the free space must be loaded before the first change of a \
                  write session"
             ),
+            Error::GroupSyncFailed(err) => write!(
+                f,
+                "could not flush stored data to the storage device: {err}"
+            ),
+            Error::WriteSessionFailed => write!(
+                f,
+                "an earlier failure stopped this write session; nothing more is written"
+            ),
+            Error::GroupLost => write!(
+                f,
+                "the database discarded the open group of changes on its own; nothing more is \
+                 written"
+            ),
             Error::Io(err) => write!(f, "{err}"),
             Error::Sqlite(err) => write!(f, "{err}"),
             Error::Migration(err) => write!(f, "{err}"),
@@ -336,16 +360,26 @@ struct Locked {
     /// How many write operations have run inside the currently open migration batch (see
     /// [`Repository::migration_begin_batch`]) - temporary, migration tool only.
     batch_ops: u64,
+    /// `Some` once [`Repository::begin_groups`] switched this repository to commit in groups.
+    group: Option<group::GroupState>,
 }
 
 /// Runs `f` inside an explicit transaction, committed only if `f` returns `Ok`. Inside a migration
 /// batch ([`Repository::migration_begin_batch`]) an inner savepoint is used instead, which keeps
 /// this one operation all-or-nothing without ending the enclosing batch.
+///
+/// In group mode (`group` is `Some`), `f` always runs in a savepoint inside the open group, which
+/// is begun here if no change was made since the last commit (DESIGN-DURABILITY-001). Nothing is
+/// committed here: [`Repository::end_group`] does that.
 fn run_in_transaction<T>(
     conn: &mut Connection,
     batch_ops: &mut u64,
+    group: Option<&mut group::GroupState>,
     f: impl FnOnce(&Connection) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    if let Some(group) = group {
+        return run_in_group(conn, group, f);
+    }
     if conn.is_autocommit() {
         let tx = conn.transaction()?;
         let result = f(&tx)?;
@@ -357,6 +391,54 @@ fn run_in_transaction<T>(
     savepoint.commit()?;
     *batch_ops += 1;
     Ok(result)
+}
+
+/// The group-mode branch of [`run_in_transaction`].
+fn run_in_group<T>(
+    conn: &mut Connection,
+    group: &mut group::GroupState,
+    f: impl FnOnce(&Connection) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if group.failed {
+        return Err(Error::WriteSessionFailed);
+    }
+    match group.open {
+        // SQLite ends the whole transaction on its own after some errors (SQLITE_FULL,
+        // SQLITE_IOERR and others), not only the failing statement. Opening a new group here would
+        // silently drop every earlier change of the lost one.
+        Some(_) if conn.is_autocommit() => {
+            lose_group(group);
+            return Err(Error::GroupLost);
+        }
+        Some(_) => {}
+        None => {
+            conn.execute_batch("BEGIN")?;
+            group.open = Some(group::OpenGroup::new(Instant::now()));
+        }
+    }
+    let result = (|| {
+        let savepoint = conn.savepoint()?;
+        let result = f(&savepoint)?;
+        savepoint.commit()?;
+        Ok(result)
+    })();
+    if conn.is_autocommit() {
+        lose_group(group);
+        return Err(result.err().unwrap_or(Error::GroupLost));
+    }
+    if result.is_ok()
+        && let Some(open) = group.open.as_mut()
+    {
+        open.last_change = Instant::now();
+    }
+    result
+}
+
+/// Marks the session failed after its open group was rolled back. The caller empties the name
+/// cache, which may hold entries that the rollback removed.
+fn lose_group(group: &mut group::GroupState) {
+    group.open = None;
+    group.failed = true;
 }
 
 /// Returns the byte store's free space (DESIGN-STORE-006), building it first if it does not exist
@@ -394,6 +476,9 @@ pub struct Repository {
     settings: RepositorySettings,
     locked: Mutex<Locked>,
     read_only: bool,
+    /// Notified whenever a group stops closing (DESIGN-DURABILITY-003), so that chunk inserts
+    /// waiting in [`Self::insert_chunk`] continue.
+    group_changed: Condvar,
 }
 
 impl Repository {
@@ -443,13 +528,124 @@ impl Repository {
             return Err(Error::ReadOnlyRepository);
         }
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        Self::run_locked(&mut locked, f)
+    }
+
+    /// The part of [`Self::with_transaction`] after the lock is taken.
+    fn run_locked<T>(
+        locked: &mut MutexGuard<'_, Locked>,
+        f: impl FnOnce(&Connection, &mut name_cache::NameCache) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let Locked {
             conn,
             name_cache,
             batch_ops,
+            group,
+            ..
+        } = &mut **locked;
+        let failed_before = group.as_ref().is_some_and(|group| group.failed);
+        let result = run_in_transaction(conn, batch_ops, group.as_mut(), |tx| f(tx, name_cache));
+        if !failed_before && group.as_ref().is_some_and(|group| group.failed) {
+            // The open group was rolled back; the cache may name entries that no longer exist.
+            name_cache.clear();
+        }
+        result
+    }
+
+    /// Switches this repository to commit in groups (DESIGN-DURABILITY-001): from now on, every
+    /// change enters the open group, and only [`Self::end_group`] commits. Dropping the repository
+    /// with an open group rolls that group back.
+    pub fn begin_groups(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnlyRepository);
+        }
+        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        locked.group.get_or_insert_with(group::GroupState::default);
+        Ok(())
+    }
+
+    /// Whether the open group reached one of `bounds` at `now` (DESIGN-DURABILITY-002). `false`
+    /// without an open group, while the group is closing, and outside group mode.
+    pub fn group_due(&self, now: Instant, bounds: &GroupBounds) -> Result<bool, Error> {
+        let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        Ok(locked.group.as_ref().is_some_and(|group| {
+            !group.closing
+                && !group.failed
+                && group.open.is_some_and(|open| open.is_due(now, bounds))
+        }))
+    }
+
+    /// Ends the open group: calls `sync`, which must make every chunk byte written so far durable,
+    /// and then commits (DESIGN-DURABILITY-001). The connection lock is not held while `sync` runs,
+    /// so other changes continue meanwhile, except chunk inserts, which wait for the commit
+    /// (DESIGN-DURABILITY-003). Without an open group, returns at once without calling `sync`.
+    ///
+    /// If `sync` or the commit fails, the group is rolled back, and every later change of this
+    /// session fails with [`Error::WriteSessionFailed`].
+    pub fn end_group(&self, sync: impl FnOnce() -> std::io::Result<()>) -> Result<(), Error> {
+        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        while locked.group.as_ref().is_some_and(|group| group.closing) {
+            locked = self
+                .group_changed
+                .wait(locked)
+                .map_err(|_| Error::Poisoned)?;
+        }
+        {
+            let Locked { conn, group, .. } = &mut *locked;
+            let Some(group) = group.as_mut() else {
+                return Ok(());
+            };
+            if group.failed {
+                return Err(Error::WriteSessionFailed);
+            }
+            if group.open.is_none() {
+                return Ok(());
+            }
+            if conn.is_autocommit() {
+                lose_group(group);
+                locked.name_cache.clear();
+                return Err(Error::GroupLost);
+            }
+            group.closing = true;
+        }
+        drop(locked);
+
+        let sync_result = sync();
+
+        let Ok(mut locked) = self.locked.lock() else {
+            // Waiting inserts must not sleep forever; they find the lock poisoned as well.
+            self.group_changed.notify_all();
+            return Err(Error::Poisoned);
+        };
+        let Locked {
+            conn,
+            group,
+            name_cache,
             ..
         } = &mut *locked;
-        run_in_transaction(conn, batch_ops, |tx| f(tx, name_cache))
+        let group = group
+            .as_mut()
+            .expect("group mode is never switched off once begun");
+        let result = match sync_result {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(Error::from),
+            Err(err) => Err(Error::GroupSyncFailed(err)),
+        };
+        group.closing = false;
+        match &result {
+            Ok(()) => group.open = None,
+            Err(_) => {
+                if !conn.is_autocommit() {
+                    // A failed rollback leaves nothing better to do: the session stops anyway,
+                    // and dropping the connection rolls back what is still open.
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                lose_group(group);
+                name_cache.clear();
+            }
+        }
+        drop(locked);
+        self.group_changed.notify_all();
+        result
     }
 
     /// Builds the byte store's free-space list (DESIGN-STORE-006) now if it does not exist yet,
@@ -737,7 +933,30 @@ impl Repository {
         hash: &[u8],
         ranges: &[(u64, u64)],
     ) -> Result<i64, Error> {
-        self.with_transaction(|conn, _cache| content::insert_chunk(conn, length, hash, ranges))
+        if self.read_only {
+            return Err(Error::ReadOnlyRepository);
+        }
+        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        // While a group is closing, its sync covers only the bytes written before it began. A
+        // chunk row inserted now could describe bytes written after that, so it waits for the
+        // next group (DESIGN-DURABILITY-003).
+        while locked
+            .group
+            .as_ref()
+            .is_some_and(|group| group.closing && !group.failed)
+        {
+            locked = self
+                .group_changed
+                .wait(locked)
+                .map_err(|_| Error::Poisoned)?;
+        }
+        let id = Self::run_locked(&mut locked, |conn, _cache| {
+            content::insert_chunk(conn, length, hash, ranges)
+        })?;
+        if let Some(open) = locked.group.as_mut().and_then(|group| group.open.as_mut()) {
+            open.new_chunk_bytes += length as u64;
+        }
+        Ok(id)
     }
 
     /// Records a chunk not already known whose bytes already exist at `extents`, rather than
@@ -882,7 +1101,7 @@ impl Repository {
 
     /// Sets `id`'s own modification time (REQ-MOUNT-003's `utimens`).
     pub fn set_mtime(&self, id: i64, time_millis: i64) -> Result<(), Error> {
-        self.with_connection(|conn, _cache| tree::set_mtime(conn, id, time_millis))
+        self.with_transaction(|conn, _cache| tree::set_mtime(conn, id, time_millis))
     }
 
     /// Moves/renames the entry named `old_name` inside `old_parent_id` to `new_name` inside
@@ -1084,8 +1303,10 @@ pub fn open_repository_at(meta_dir: &Path) -> Result<Repository, Error> {
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
             free_space: None,
             batch_ops: 0,
+            group: None,
         }),
         read_only: false,
+        group_changed: Condvar::new(),
     })
 }
 
@@ -1122,8 +1343,10 @@ pub fn open_repository(repo_root: &Path) -> Result<Repository, Error> {
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
             free_space: None,
             batch_ops: 0,
+            group: None,
         }),
         read_only: false,
+        group_changed: Condvar::new(),
     })
 }
 
@@ -1233,8 +1456,10 @@ fn finish_read_only_open(repo_root: &Path, conn: Connection) -> Result<Repositor
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
             free_space: None,
             batch_ops: 0,
+            group: None,
         }),
         read_only: true,
+        group_changed: Condvar::new(),
     })
 }
 
@@ -2291,4 +2516,204 @@ pub(crate) fn test_chunk(
     let ranges = repo.reserve_chunk_space(length)?;
     let id = repo.insert_chunk(length, hash, &ranges)?;
     Ok((id, ranges))
+}
+
+#[cfg(test)]
+mod group_tests {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const HASH: &[u8] = &[0x11; 20];
+
+    /// A repository in group mode, and a second, plain connection that sees only what is committed.
+    fn grouped_repo() -> (tempfile::TempDir, Arc<Repository>, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        let other = Connection::open(repo_root.join(META_DIR).join(META_DB_FILE)).unwrap();
+        (dir, Arc::new(repo), other)
+    }
+
+    fn sees_entry(other: &Connection, name: &str) -> bool {
+        other
+            .query_row(
+                "SELECT count(*) FROM tree_entries WHERE parent_id = 0 AND name = ?1",
+                [name],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+
+    fn chunk_count(other: &Connection) -> i64 {
+        other
+            .query_row("SELECT count(*) FROM chunks", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn changes_in_a_group_are_invisible_to_other_connections_until_end_group() {
+        let (_dir, repo, other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        assert!(repo.resolve_path("/a").unwrap().is_some());
+        assert!(!sees_entry(&other, "a"));
+        repo.end_group(|| Ok(())).unwrap();
+        assert!(sees_entry(&other, "a"));
+    }
+
+    #[test]
+    fn end_group_calls_sync_before_commit() {
+        let (_dir, repo, other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let mut seen_during_sync = None;
+        repo.end_group(|| {
+            seen_during_sync = Some(sees_entry(&other, "a"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen_during_sync, Some(false));
+        assert!(sees_entry(&other, "a"));
+    }
+
+    #[test]
+    fn end_group_without_changes_does_not_call_sync() {
+        let (_dir, repo, _other) = grouped_repo();
+        assert!(
+            !repo
+                .group_due(
+                    Instant::now() + Duration::from_secs(3600),
+                    &GroupBounds::DEFAULT
+                )
+                .unwrap()
+        );
+        let mut called = false;
+        repo.end_group(|| {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!called);
+    }
+
+    #[test]
+    fn an_open_group_is_due_by_its_bounds() {
+        let (_dir, repo, _other) = grouped_repo();
+        let bounds = GroupBounds {
+            max_new_chunk_bytes: 100,
+            ..GroupBounds::DEFAULT
+        };
+        let ranges = repo.reserve_chunk_space(99).unwrap();
+        repo.insert_chunk(99, HASH, &ranges).unwrap();
+        assert!(!repo.group_due(Instant::now(), &bounds).unwrap());
+        let ranges = repo.reserve_chunk_space(1).unwrap();
+        repo.insert_chunk(1, &[0x22; 20], &ranges).unwrap();
+        assert!(repo.group_due(Instant::now(), &bounds).unwrap());
+        assert!(
+            repo.group_due(
+                Instant::now() + Duration::from_secs(5),
+                &GroupBounds::DEFAULT
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_failed_sync_rolls_the_group_back_and_refuses_later_writes() {
+        let (_dir, repo, other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let err = repo
+            .end_group(|| Err(std::io::Error::other("device gone")))
+            .unwrap_err();
+        assert!(matches!(err, Error::GroupSyncFailed(_)), "got: {err:?}");
+        assert!(!sees_entry(&other, "a"));
+        assert!(repo.resolve_path("/a").unwrap().is_none());
+        let err = repo.mkdir(0, "b", 1).unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+    }
+
+    #[test]
+    fn a_chunk_insert_waits_while_the_group_is_closing() {
+        let (_dir, repo, other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let ranges = repo.reserve_chunk_space(10).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut inserter = None;
+        repo.end_group(|| {
+            let repo = Arc::clone(&repo);
+            inserter = Some(std::thread::spawn(move || {
+                let result = repo.insert_chunk(10, HASH, &ranges);
+                done_tx.send(()).unwrap();
+                result
+            }));
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the insert must wait for the commit"
+            );
+            Ok(())
+        })
+        .unwrap();
+        inserter.unwrap().join().unwrap().unwrap();
+        assert_eq!(
+            chunk_count(&other),
+            0,
+            "the chunk belongs to the next group"
+        );
+        repo.end_group(|| Ok(())).unwrap();
+        assert_eq!(chunk_count(&other), 1);
+    }
+
+    #[test]
+    fn a_metadata_change_proceeds_while_the_group_is_closing() {
+        let (_dir, repo, other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| {
+            let repo = Arc::clone(&repo);
+            let mkdir = std::thread::spawn(move || repo.mkdir(0, "b", 1));
+            mkdir.join().unwrap().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(sees_entry(&other, "b"), "it entered the closing group");
+    }
+
+    #[test]
+    fn a_waiting_chunk_insert_wakes_with_an_error_when_the_sync_fails() {
+        let (_dir, repo, _other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let ranges = repo.reserve_chunk_space(10).unwrap();
+        let mut inserter = None;
+        let _ = repo.end_group(|| {
+            let repo = Arc::clone(&repo);
+            inserter = Some(std::thread::spawn(move || {
+                repo.insert_chunk(10, HASH, &ranges)
+            }));
+            std::thread::sleep(Duration::from_millis(100));
+            Err(std::io::Error::other("device gone"))
+        });
+        let err = inserter.unwrap().join().unwrap().unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+    }
+
+    #[test]
+    fn a_group_lost_by_sqlite_is_detected_instead_of_silently_restarted() {
+        let (_dir, repo, _other) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        // What SQLite does on its own after some errors, such as SQLITE_FULL.
+        repo.locked
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        let err = repo.mkdir(0, "b", 1).unwrap_err();
+        assert!(matches!(err, Error::GroupLost), "got: {err:?}");
+        let err = repo.mkdir(0, "c", 1).unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+    }
 }
