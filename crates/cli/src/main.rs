@@ -22,6 +22,7 @@ mod mount;
 mod pending_files;
 mod ram_budget;
 mod reclaim;
+mod recovery_check;
 mod repo_path;
 mod restore;
 mod scala_import;
@@ -330,6 +331,14 @@ enum Commands {
     /// Checks whether a repository's write lock is stale (nothing currently holds it) and clears
     /// it if so. Never removes an actively held lock.
     Unlock {
+        /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
+        /// executable.
+        #[arg(long)]
+        repository: Option<PathBuf>,
+    },
+    // DESIGN-DURABILITY-005 in docs/design/durable-group-commit.md.
+    /// Runs the recovery check that is due after a write session did not end regularly.
+    RecoveryCheck {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.
         #[arg(long)]
@@ -709,6 +718,11 @@ fn main() {
             let (path, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
             unlock::run(&path, default_path_used);
+        }
+        Commands::RecoveryCheck { repository } => {
+            let (path, default_path_used) = resolve_repo_path(repository);
+            usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
+            recovery_check::run(&path, default_path_used, time_millis);
         }
         Commands::Reclaim {
             repository,

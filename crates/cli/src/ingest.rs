@@ -205,6 +205,13 @@ fn try_run(
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`), same as a read-write mount session.
     let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    // No write session starts before a due recovery check has run, so nothing of this run can
+    // deduplicate against unchecked data (DESIGN-DURABILITY-005).
+    let check_report = crate::recovery_check::run_before_write_session(
+        &repo,
+        &store::ByteStore::new(db::data_dir(repo_path), true),
+        crate::dedup_fs::now_millis(),
+    )?;
     // Built now, while this run already holds the write lock (DESIGN-STORE-006): ingest reserves
     // space for almost every new chunk, so nothing is gained by waiting for the first one.
     repo.load_free_space()
@@ -268,7 +275,14 @@ fn try_run(
     // `ingest_all` takes `ctx` by value, so the pool is dropped, which joins its workers, when it
     // returns, also on an error.
     let result = ingest_all(ctx, sources, target, reference, force_reference);
-    session_sync::finish_session(result, committer.finish())
+    let result = session_sync::finish_session(result, committer.finish());
+    match check_report {
+        Some(report) => match result {
+            Ok(message) => Ok(format!("{report}\n{message}")),
+            Err(message) => Err(format!("{report}\n{message}")),
+        },
+        None => result,
+    }
 }
 
 /// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it
@@ -1023,6 +1037,46 @@ mod tests {
             .expect_err("a stopped session must abort the run");
         assert!(err.contains("device gone"), "got: {err}");
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn try_run_runs_a_due_recovery_check_before_importing() {
+        let (repo, repo_dir, source_root) = setup();
+        let repo_root = repo_dir.path().join("repo");
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        // A chunk row whose bytes never reached the store, as after a device that ignored a flush.
+        let (chunk_id, _ranges) = crate::test_support::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
+        let content_id = repo
+            .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
+            .unwrap();
+        repo.settle_file(0, "x.txt", 1_700_000_000_000, content_id)
+            .unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let file_path = source_root.path().join("a.txt");
+        fs::write(&file_path, b"hello world").unwrap();
+
+        let message = try_run(
+            &repo_root,
+            false,
+            &[file_path.display().to_string()],
+            "/",
+            None,
+            false,
+            default_ram_budget(),
+        )
+        .expect("must succeed");
+
+        assert!(
+            message.starts_with("the last write session did not end regularly; recovery check:"),
+            "got: {message}"
+        );
+        assert!(message.contains("/x.txt"), "got: {message}");
+        assert!(message.contains("imported 1 file"), "got: {message}");
+        let repo = db::open_repository_read_only(&repo_root).unwrap();
+        assert_eq!(repo.write_session_open().unwrap(), None);
+        assert_eq!(repo.resolve_path("/x.txt").unwrap().unwrap().size, 0);
     }
 
     #[test]

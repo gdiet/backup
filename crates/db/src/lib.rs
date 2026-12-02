@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags, params};
 
-pub use content::ChunkLocation;
+pub use content::{ChunkLocation, RecentChunk};
 pub use damage::{DamageAction, DamageCheck, DamageEvent};
 pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
@@ -1283,6 +1283,20 @@ impl Repository {
     /// caller verifying restored bytes against their recorded hash needs.
     pub fn resolve_chunks(&self, content_id: i64) -> Result<Vec<content::ChunkLocation>, Error> {
         self.with_connection(|conn, _cache| content::resolve_chunks(conn, content_id))
+    }
+
+    /// The intact chunks the recovery check reads next (DESIGN-DURABILITY-005): those with
+    /// `first_id <= id < below_id`, newest first, until their summed length reaches `max_bytes`.
+    /// The chunk that reaches it is included. Chunks marked damaged are skipped.
+    pub fn recent_chunks(
+        &self,
+        first_id: i64,
+        below_id: Option<i64>,
+        max_bytes: u64,
+    ) -> Result<Vec<RecentChunk>, Error> {
+        self.with_connection(|conn, _cache| {
+            content::recent_chunks(conn, first_id, below_id, max_bytes)
+        })
     }
 
     /// Whether `content_id` is marked damaged (DESIGN-INTEGRITY-001 in

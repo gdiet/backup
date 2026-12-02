@@ -148,6 +148,18 @@ fn try_run(
         None
     };
 
+    // No write session starts before a due recovery check has run (DESIGN-DURABILITY-005). Its
+    // report goes to stderr, because the mount itself has no output of its own.
+    if read_write
+        && let Some(report) = crate::recovery_check::run_before_write_session(
+            &repo,
+            &store::ByteStore::new(db::data_dir(repo_path), true),
+            crate::dedup_fs::now_millis(),
+        )?
+    {
+        eprintln!("{report}");
+    }
+
     // Built now, while this session already holds the write lock, so the first write does not pay
     // for it (DESIGN-STORE-006). It must not be built before the lock is held: another writer
     // could still change `chunk_extents` in between.

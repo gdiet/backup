@@ -210,6 +210,63 @@ pub(crate) fn resolve_chunks(
     Ok(chunks)
 }
 
+/// A chunk the recovery check reads (DESIGN-DURABILITY-005 in
+/// `docs/design/durable-group-commit.md`): its id and where its bytes are.
+pub struct RecentChunk {
+    pub id: i64,
+    pub location: ChunkLocation,
+}
+
+/// The intact chunks with `first_id <= id < below_id` (no upper bound without `below_id`), newest
+/// first, until their summed length reaches `max_bytes`. The chunk that reaches it is included.
+/// Chunks marked damaged are skipped (DESIGN-INTEGRITY-001).
+pub(crate) fn recent_chunks(
+    conn: &Connection,
+    first_id: i64,
+    below_id: Option<i64>,
+    max_bytes: u64,
+) -> Result<Vec<RecentChunk>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.hash, c.length, ce.start, ce.stop \
+         FROM chunks c \
+         JOIN chunk_extents ce ON ce.chunk_id = c.id \
+         WHERE c.id >= ?1 AND (?2 IS NULL OR c.id < ?2) AND length(c.hash) = ?3 \
+         ORDER BY c.id DESC, ce.seq",
+    )?;
+    let mut rows = stmt.query(params![
+        first_id,
+        below_id,
+        crate::damage::HASH_WIDTH as i64
+    ])?;
+    let mut chunks: Vec<RecentChunk> = Vec::new();
+    let mut bytes = 0u64;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if chunks.last().is_none_or(|chunk| chunk.id != id) {
+            if bytes >= max_bytes {
+                break;
+            }
+            let length = row.get::<_, i64>(2)? as u64;
+            bytes += length;
+            chunks.push(RecentChunk {
+                id,
+                location: ChunkLocation {
+                    hash: row.get(1)?,
+                    length,
+                    extents: Vec::new(),
+                },
+            });
+        }
+        chunks
+            .last_mut()
+            .expect("a chunk for this row was pushed just above")
+            .location
+            .extents
+            .push((row.get::<_, i64>(3)? as u64, row.get::<_, i64>(4)? as u64));
+    }
+    Ok(chunks)
+}
+
 /// Reclaims `content_id` if nothing references it any more - REQ-STORAGE-004's reclaim cascade,
 /// performed here for a single content id rather than the full repository-wide sweep. Two callers
 /// share this: [`crate::tree::purge_deleted_entry`] (scoped to what one purge just orphaned) and
@@ -599,5 +656,34 @@ mod tests {
             ref_count, 1,
             "content_chunks_ref_count_ins must have fired once linked"
         );
+    }
+
+    #[test]
+    fn recent_chunks_returns_the_newest_intact_chunks_of_the_range_up_to_the_amount() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        let ids: Vec<i64> = (1..=5u8)
+            .map(|n| crate::test_chunk(&repo, 10, &[n; 20]).unwrap().0)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        repo.with_connection(|conn, _cache| crate::damage::mark_chunks(conn, &[4]))
+            .unwrap();
+
+        let ids_of = |chunks: &[crate::RecentChunk]| -> Vec<i64> {
+            chunks.iter().map(|chunk| chunk.id).collect()
+        };
+        assert_eq!(
+            ids_of(&repo.recent_chunks(2, None, 25).unwrap()),
+            vec![5, 3, 2]
+        );
+        assert_eq!(
+            ids_of(&repo.recent_chunks(2, Some(3), 100).unwrap()),
+            vec![2]
+        );
+        let newest = repo.recent_chunks(1, None, 1).unwrap();
+        assert_eq!(ids_of(&newest), vec![5]);
+        assert_eq!(newest[0].location.length, 10);
+        assert_eq!(newest[0].location.hash, vec![5u8; 20]);
+        assert_eq!(newest[0].location.extents.len(), 1);
     }
 }
