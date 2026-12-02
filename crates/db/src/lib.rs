@@ -151,6 +151,13 @@ pub enum Error {
     /// [`Error::LockUnavailable`]/[`Error::AlreadyLocked`], which are about DESIGN-MAINTENANCE-001's
     /// separate `flock`-based write lock, not the database connection itself.
     ConnectionUnreliable(rusqlite::Error),
+    /// The WAL checkpoint before the free space is built (DESIGN-DURABILITY-004) could not copy
+    /// every committed change into the main database file, because another connection still reads
+    /// an older snapshot.
+    CheckpointIncomplete,
+    /// The free space was first needed inside an open transaction, where the checkpoint that must
+    /// precede it cannot run. A write session loads it before its first change.
+    FreeSpaceNotLoaded,
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
@@ -275,6 +282,17 @@ impl std::fmt::Display for Error {
                      repository physically resides. See README.md's \"Known Limitations\""
                 )
             }
+            Error::CheckpointIncomplete => write!(
+                f,
+                "could not write the database's recent changes into its main file, because \
+                 another process is still reading an older state of the repository. Close other \
+                 processes that use this repository and try again."
+            ),
+            Error::FreeSpaceNotLoaded => write!(
+                f,
+                "internal error: the free space must be loaded before the first change of a \
+                 write session"
+            ),
             Error::Io(err) => write!(f, "{err}"),
             Error::Sqlite(err) => write!(f, "{err}"),
             Error::Migration(err) => write!(f, "{err}"),
@@ -339,6 +357,27 @@ fn run_in_transaction<T>(
     savepoint.commit()?;
     *batch_ops += 1;
     Ok(result)
+}
+
+/// Returns the byte store's free space (DESIGN-STORE-006), building it first if it does not exist
+/// yet. The build is preceded by a full WAL checkpoint, so that every commit which freed space is
+/// durable before any of that space can be handed out (DESIGN-DURABILITY-004 in
+/// `docs/design/durable-group-commit.md`). The checkpoint cannot run inside an open transaction, so
+/// a first build there is refused.
+fn ensure_free_space<'a>(
+    conn: &Connection,
+    free_space: &'a mut Option<allocation::FreeSpace>,
+) -> Result<&'a mut allocation::FreeSpace, Error> {
+    if free_space.is_none() {
+        if !conn.is_autocommit() {
+            return Err(Error::FreeSpaceNotLoaded);
+        }
+        connection::checkpoint_full(conn)?;
+        *free_space = Some(allocation::FreeSpace::build(conn)?);
+    }
+    Ok(free_space
+        .as_mut()
+        .expect("built just above if it did not exist yet"))
 }
 
 /// A handle to an existing, open repository.
@@ -413,11 +452,12 @@ impl Repository {
         run_in_transaction(conn, batch_ops, |tx| f(tx, name_cache))
     }
 
-    /// Builds the byte store's free-space list (DESIGN-STORE-006) now if it does not exist yet, so
-    /// that the first write of a session does not pay for it. Callers that will certainly write
-    /// new content - `ingest`, a read-write mount - call this when they start. Not calling it is
-    /// safe: the first reservation builds the list itself. A read-only repository never reserves,
-    /// so this does nothing there.
+    /// Builds the byte store's free-space list (DESIGN-STORE-006) now if it does not exist yet,
+    /// after a full WAL checkpoint (DESIGN-DURABILITY-004). Write sessions - `ingest`, a read-write
+    /// mount - call this when they start, after acquiring the write lock: the first reservation
+    /// would build the list itself, but not inside an open transaction, where the checkpoint cannot
+    /// run. Fails with [`Error::CheckpointIncomplete`] if another connection still reads an older
+    /// snapshot. A read-only repository never reserves, so this does nothing there.
     pub fn load_free_space(&self) -> Result<(), Error> {
         if self.read_only {
             return Ok(());
@@ -426,9 +466,7 @@ impl Repository {
         let Locked {
             conn, free_space, ..
         } = &mut *locked;
-        if free_space.is_none() {
-            *free_space = Some(allocation::FreeSpace::build(conn)?);
-        }
+        ensure_free_space(conn, free_space)?;
         Ok(())
     }
 
@@ -690,12 +728,7 @@ impl Repository {
             batch_ops,
             ..
         } = &mut *locked;
-        if free_space.is_none() {
-            *free_space = Some(allocation::FreeSpace::build(conn)?);
-        }
-        let free_space = free_space
-            .as_mut()
-            .expect("built just above if it did not exist yet");
+        let free_space = ensure_free_space(conn, free_space)?;
         // If the transaction fails, the ranges already taken from `free_space` stay taken until
         // the next session (DESIGN-STORE-006).
         run_in_transaction(conn, batch_ops, |tx| {
@@ -2168,5 +2201,76 @@ mod tests {
             result.before_bytes,
             result.after_bytes
         );
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    /// A repository plus a plain connection that stays open, so that closing a [`Repository`]
+    /// does not checkpoint the WAL on its own (SQLite does that only for the last connection).
+    fn repo_with_wal_keeper() -> (tempfile::TempDir, PathBuf, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
+        let keeper = Connection::open(repo_root.join(META_DIR).join(META_DB_FILE)).unwrap();
+        // A connection attaches to the WAL only once it reads.
+        keeper
+            .query_row("SELECT count(*) FROM tree_entries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        (dir, repo_root, keeper)
+    }
+
+    /// Whether the main database file, read without its WAL, already holds a top-level entry
+    /// named `name`.
+    fn main_file_has_entry(repo_root: &Path, name: &str) -> bool {
+        let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
+        let uri = format!("{}?mode=ro&immutable=1", to_file_uri(&db_path).unwrap());
+        let conn = Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM tree_entries WHERE parent_id = 0 AND name = ?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn building_the_free_space_checkpoints_the_wal_first() {
+        let (_dir, repo_root, _keeper) = repo_with_wal_keeper();
+        let first = open_repository(&repo_root).unwrap();
+        first.mkdir(0, "a", 1).unwrap();
+        drop(first);
+        assert!(!main_file_has_entry(&repo_root, "a"));
+
+        let second = open_repository(&repo_root).unwrap();
+        second.load_free_space().unwrap();
+        assert!(main_file_has_entry(&repo_root, "a"));
+    }
+
+    #[test]
+    fn building_the_free_space_fails_when_the_checkpoint_cannot_complete() {
+        let (_dir, repo_root, _keeper) = repo_with_wal_keeper();
+        let first = open_repository(&repo_root).unwrap();
+        first.mkdir(0, "a", 1).unwrap();
+        let reader = Connection::open(repo_root.join(META_DIR).join(META_DB_FILE)).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM tree_entries;")
+            .unwrap();
+        // The reader's snapshot is now older than the newest commit.
+        first.mkdir(0, "b", 1).unwrap();
+        drop(first);
+
+        let second = open_repository(&repo_root).unwrap();
+        let err = second.load_free_space().unwrap_err();
+        assert!(matches!(err, Error::CheckpointIncomplete), "got: {err:?}");
     }
 }

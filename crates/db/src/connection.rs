@@ -67,6 +67,18 @@ pub(crate) fn set_cache_size(conn: &Connection, cache_size: i64) -> Result<(), E
         .map_err(wrap_unreliable_connection_error)
 }
 
+/// Runs `PRAGMA wal_checkpoint(FULL)` and fails with [`Error::CheckpointIncomplete`] unless every
+/// committed change reached the main database file. With `synchronous = NORMAL`, this checkpoint
+/// syncs the WAL before it copies pages and syncs the main file after, so every earlier commit is
+/// durable once it returns (DESIGN-DURABILITY-004 in `docs/design/durable-group-commit.md`).
+pub(crate) fn checkpoint_full(conn: &Connection) -> Result<(), Error> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(Error::CheckpointIncomplete);
+    }
+    Ok(())
+}
+
 /// Configures a genuinely `SQLITE_OPEN_READ_ONLY` connection (`crate::open_repository_read_only`).
 /// Sets only `busy_timeout` - `foreign_keys`/`synchronous` have nothing to enforce on a connection
 /// that never writes, and `auto_vacuum`/`journal_mode` are persistent, whole-database properties

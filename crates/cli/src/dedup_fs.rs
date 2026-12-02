@@ -221,6 +221,10 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::LockUnavailable { .. }
         | db::Error::LockFileInaccessible { .. }
         | db::Error::ConnectionUnreliable(_)
+        // Never actually reaches here: `mount::try_run` builds the free space before a `DedupFs`
+        // exists, outside any transaction.
+        | db::Error::CheckpointIncomplete
+        | db::Error::FreeSpaceNotLoaded
         // `unlink`/`rmdir`/`rename` against a `[deleted]`-addressed entry (REQ-MOUNT-007) resolve
         // the path and call `purge_deleted_entry`/`recover_deleted_entry` as two separate calls,
         // each its own transaction - a concurrent recovery of the same entry racing in between
