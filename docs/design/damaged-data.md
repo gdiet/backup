@@ -3,7 +3,10 @@
 Design for REQ-INTEGRITY-004 in
 [`../../requirements/functional/integrity.md`](../../requirements/functional/integrity.md) and
 REQ-RELIABILITY-005 in
-[`../../requirements/non-functional/reliability.md`](../../requirements/non-functional/reliability.md).
+[`../../requirements/non-functional/reliability.md`](../../requirements/non-functional/reliability.md),
+and for the part of REQ-STORAGE-004 in
+[`../../requirements/functional/storage.md`](../../requirements/functional/storage.md) that
+concerns damaged content.
 
 Stored data is damaged when its bytes do not match its recorded hash. Three checks can find such
 data: the recovery check after an abrupt termination (DESIGN-DURABILITY-005 in
@@ -106,3 +109,24 @@ reading the source file and without a deduplication lookup. It therefore checks 
 content is marked damaged. If it is, the ingest reads the source file as if no reference matched.
 Without this check, a damaged file would be copied into every later backup that uses the earlier
 one as its reference.
+
+## DESIGN-INTEGRITY-004: A bulk purge keeps soft-deleted entries with damaged content
+Status: decided
+
+`dfs reclaim` (REQ-STORAGE-004 in
+[`../../requirements/functional/storage.md`](../../requirements/functional/storage.md)) skips every
+soft-deleted entry whose content is marked damaged. A soft-deleted directory is skipped as well if
+any of its descendants is such an entry. A directory cannot be purged while one of its descendants
+stays, so keeping the entry means keeping the directory. The mark is the extended hash of
+DESIGN-INTEGRITY-001, so no further column is needed. The option `--include-damaged` purges these
+entries too. The command prints how many entries it kept for this reason and names that option.
+
+A specific entry is purged with `dfs del --purge` on its `[deleted]` path, or through
+`[purge-deleted]` in a mount. Neither looks at the mark, since the caller already chose that entry.
+
+### Alternative considered and rejected: a deletion time in the far future
+
+A soft-deleted original whose `deleted_at` lies far in the future would never reach the minimum age
+of a bulk purge either. The deletion time also orders the soft-deleted versions of one name and is
+shown to the user, so both would become wrong. The protection would also be invisible: nothing
+would tell the user why an entry is never purged.

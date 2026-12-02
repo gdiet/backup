@@ -69,6 +69,12 @@ A caller who purges routinely or on a self-managed schedule (e.g. their own cron
 command above) can use the minimum-age setting above to still preserve a recent-deletion recovery
 window, without having to time those invocations around it manually.
 
+Such a purge keeps every soft-deleted entry whose content a check found damaged (REQ-INTEGRITY-004
+in [`integrity.md`](integrity.md)), unless the caller explicitly includes them. It also keeps every
+soft-deleted directory that contains such an entry. The command reports how many entries it kept
+for this reason. A specific soft-deleted entry can still be purged on its own (REQ-CLI-003 in
+[`cli-commands.md`](cli-commands.md)).
+
 Rationale: without reclaiming the storage a purge frees, a repository under continuous use (files
 added and removed over years) would grow monotonically even though its live content stays roughly
 constant. Making purge explicit rather than automatic keeps its timing - and therefore
@@ -79,6 +85,13 @@ about exactly when the repository's physical layout could have changed. Without 
 minimum age on top of that, an operator who wants both routine purging and a guaranteed recovery
 window for a recent accidental deletion would have to choose one or the other, or build the timing
 logic themselves outside the tool.
+
+A soft-deleted entry with damaged content can hold the only remaining copy of a file's intact
+parts. This happens, for example, when a file was moved into a mount shortly before an abrupt
+termination: the source is gone, and the recovery check replaced the stored file by a placeholder
+(REQ-RELIABILITY-005 in [`../non-functional/reliability.md`](../non-functional/reliability.md)). A
+routine purge would remove that copy without anyone having looked at it. Such entries usually hold
+little storage, because an abrupt termination damages only recently written data.
 
 ### REQ-STORAGE-005: On-demand store compaction
 Status: agreed
