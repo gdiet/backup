@@ -76,6 +76,25 @@ the final sync, after all other work is done. With intermediate syncs, the disk 
 ingest still reads and chunks. The measured sync time overlaps with work that has to happen anyway,
 so the wall time is the measure, not the sync time.
 
+### USB hard disk, quick removal
+
+The same Seagate disk, switched to the removal policy Quick removal. Windows re-enumerated the
+device after the change, so the policy was in effect.
+
+| Mode | 4000 files of 100 B | 100 files of 10 MB |
+|---|---|---|
+| baseline | 29.2 s | 53.2 s |
+| nosync | 5.93 s | 49.2 s |
+| sync | 6.15 s (+4%) | 49.0 s (0%) |
+| nosync-secs1 | 6.15 s (+4%) | 48.7 s (-1%) |
+| sync-secs1 | 5.79 s (-2%) | 48.8 s (-1%) |
+
+The syncs took 0.05 to 0.3 s in total per run, because Windows already writes through. The sync
+costs nothing measurable here. The write cache matters for the group commit itself: with the cache,
+the small files took 2.75 s instead of 5.93 s, and the large files with sync took 42.1 s instead of
+49.0 s. The fastest configuration measured is the write cache together with a sync before every
+group commit.
+
 ### Internal SSD
 
 A first round on the internal SSD of `julius` ran the modes back to back instead of interleaved. It
@@ -84,10 +103,11 @@ showed no cost of the sync either, but its spread was too large to read a figure
 ## Conclusions
 
 - **The sync fits the budget.** With 30 s or 256 MiB groups, the sync costs between -12% and +5%
-  compared with the same group commit without it, on both USB devices.
+  compared with the same group commit without it, on both USB devices and with both removal
+  policies of the hard disk.
 - **The group commit itself is the large gain.** Compared with one commit per operation, the
-  ingest of small files is 4.5 times faster on the stick and 10 times faster on the hard disk.
-  Large files are 1.2 to 1.8 times faster.
+  ingest of small files is 4.5 times faster on the stick and 5 to 10 times faster on the hard disk,
+  depending on its write cache. Large files are 1.1 to 1.8 times faster.
 - **Groups should not be short.** One-second groups cost about 18% on the stick, mostly through the
   number of commits. On the hard disk, short groups cost little, and a sync of several seconds
   limits how often a group can end anyway.
