@@ -38,6 +38,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
 
     let stripped = deleted::strip_show_deleted_prefix(target_path);
     let resolved = match deleted::resolve(&repo, stripped, display) {

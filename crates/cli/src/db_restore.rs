@@ -31,14 +31,27 @@ fn try_run(
     // metadata restore like any other mutating operation (REQ-MAINTENANCE-002's own text).
     let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
 
-    db::restore_metadata(repo_path, backup_path)
-        .map(|()| {
-            format!(
-                "restored repository metadata from {}",
-                backup_path.display()
-            )
-        })
-        .map_err(|err| format!("error: {err}"))
+    let report =
+        db::restore_metadata(repo_path, backup_path).map_err(|err| format!("error: {err}"))?;
+    let mut message = format!(
+        "restored repository metadata from {}",
+        backup_path.display()
+    );
+    // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
+    // in `docs/design/durable-group-commit.md`).
+    if report.replaced_session_open == Some(true) {
+        message.push_str(
+            "\nnote: the replaced metadata had an open write session; its recovery check no \
+             longer runs",
+        );
+    }
+    if report.restored_session_open {
+        message.push_str(
+            "\nnote: the restored metadata has an open write session; the recovery check runs \
+             before the next write session",
+        );
+    }
+    Ok(message)
 }
 
 pub fn run(repo_path: &Path, default_path_used: bool, backup_path: &Path) {
@@ -110,6 +123,51 @@ mod tests {
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/before-backup").unwrap().is_some());
         assert!(repo.resolve_path("/after-backup").unwrap().is_none());
+    }
+
+    #[test]
+    fn try_run_notes_a_replaced_open_write_session() {
+        let (repo, dir) = setup();
+        let backup_path = dir.path().join("backup.sqlite3");
+        repo.backup_metadata(&backup_path).unwrap();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "in-session", 1_700_000_100_000).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+
+        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        assert!(
+            message.contains(
+                "note: the replaced metadata had an open write session; its recovery check no \
+                 longer runs"
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn try_run_notes_a_restored_open_write_session() {
+        let (repo, dir) = setup();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "in-session", 1_700_000_100_000).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        let backup_path = dir.path().join("backup.sqlite3");
+        db::open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup_path)
+            .unwrap();
+
+        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        assert!(
+            message.contains(
+                "note: the restored metadata has an open write session; the recovery check runs \
+                 before the next write session"
+            ),
+            "got: {message}"
+        );
     }
 
     #[test]

@@ -1799,15 +1799,24 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// instead would corrupt it. REQ-MAINTENANCE-004's read-only-unblocked guarantee does not hold
 /// through this replace step - a concurrent read may fail or see an inconsistent result while it is
 /// in progress, an accepted, documented limitation (REQ-MAINTENANCE-002's own text).
-pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<(), Error> {
+pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreReport, Error> {
     ensure_repository_exists(repo_root)?;
 
     let backup_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     read_settings(&backup_conn).map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
+    let restored_session_open = session::first_chunk_id(&backup_conn)
+        .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?
+        .is_some();
     drop(backup_conn);
 
     let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
+    // Best-effort: a restore must still work over a live database that cannot be read.
+    let replaced_session_open =
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|conn| session::first_chunk_id(&conn).ok())
+            .map(|first| first.is_some());
     let mut temp_name = db_path
         .file_name()
         .expect("db_path always ends in META_DB_FILE, which is a fixed non-empty literal")
@@ -1828,7 +1837,21 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<(), Erro
     shm_name.push("-shm");
     let _ = fs::remove_file(PathBuf::from(shm_name));
 
-    Ok(())
+    Ok(RestoreReport {
+        replaced_session_open,
+        restored_session_open,
+    })
+}
+
+/// What [`restore_metadata`] replaced and restored, as far as the "write session open" flag goes
+/// (DESIGN-DURABILITY-005 in `docs/design/durable-group-commit.md`): a restore carries the flag in
+/// both directions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// Whether the replaced metadata had the flag set. `None` if it could not be read.
+    pub replaced_session_open: Option<bool>,
+    /// Whether the restored metadata has the flag set.
+    pub restored_session_open: bool,
 }
 
 /// Acquires `repo_root`'s repository-wide write lock, failing immediately (never blocking) if
@@ -2593,6 +2616,70 @@ mod tests {
             repo.resolve_path("/after-backup").unwrap().is_none(),
             "an entry created after the backup was taken must not survive the restore"
         );
+    }
+
+    /// Leaves the "write session open" flag of the repository at `repo_root` set, as an abrupt end does.
+    fn leave_the_session_flag_set(repo_root: &Path) {
+        let repo = open_repository(repo_root).unwrap();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "in-session", 300).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn restore_metadata_reports_the_flag_of_both_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let clean_backup = dir.path().join("clean.sqlite3");
+        open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&clean_backup)
+            .unwrap();
+        leave_the_session_flag_set(&repo_root);
+        let open_backup = dir.path().join("open.sqlite3");
+        open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&open_backup)
+            .unwrap();
+
+        let report = restore_metadata(&repo_root, &clean_backup).unwrap();
+        assert_eq!(
+            report,
+            RestoreReport {
+                replaced_session_open: Some(true),
+                restored_session_open: false,
+            }
+        );
+        let report = restore_metadata(&repo_root, &open_backup).unwrap();
+        assert_eq!(
+            report,
+            RestoreReport {
+                replaced_session_open: Some(false),
+                restored_session_open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn restore_metadata_restores_over_an_unreadable_live_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let backup = dir.path().join("backup.sqlite3");
+        open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup)
+            .unwrap();
+        fs::write(
+            repo_root.join(META_DIR).join(META_DB_FILE),
+            b"not a database",
+        )
+        .unwrap();
+
+        let report = restore_metadata(&repo_root, &backup).unwrap();
+        assert_eq!(report.replaced_session_open, None);
+        assert!(open_repository(&repo_root).is_ok());
     }
 
     #[test]

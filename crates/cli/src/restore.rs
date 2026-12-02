@@ -59,6 +59,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
     let store = store::ByteStore::new(db::data_dir(repo_path), true);
 
     let mut outcome = Outcome::default();

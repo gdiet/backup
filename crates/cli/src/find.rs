@@ -26,6 +26,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
 
     let mut matches = repo.find(pattern).map_err(|err| format!("error: {err}"))?;
     if matches.is_empty() {

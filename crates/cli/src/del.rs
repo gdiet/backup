@@ -36,6 +36,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`), same as ingest/a read-write mount session -
     // REQ-MAINTENANCE-004's exclusivity applies here too.

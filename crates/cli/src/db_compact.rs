@@ -15,6 +15,7 @@ fn try_run(repo_path: &Path, default_path_used: bool) -> Result<String, String> 
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`) - REQ-MAINTENANCE-004's exclusivity applies to
     // compaction like any other mutating operation.

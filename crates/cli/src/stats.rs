@@ -36,6 +36,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
 
     let entry = match repo.resolve_path(target_path) {
         Ok(Some(entry)) if entry.kind == db::EntryKind::Dir => entry,
@@ -58,6 +59,10 @@ fn try_run(
             Some(&RepositoryFacts {
                 creation_time_millis: repo.settings().creation_time_millis(),
                 cdc_target_size_bits: repo.settings().cdc_target_size_bits(),
+                write_session_open: repo
+                    .write_session_open()
+                    .map_err(|err| format!("error: {err}"))?
+                    .is_some(),
                 stats: repository,
             }),
             display,
@@ -74,6 +79,8 @@ fn try_run(
 struct RepositoryFacts {
     creation_time_millis: i64,
     cdc_target_size_bits: u32,
+    /// The "write session open" flag (DESIGN-DURABILITY-005).
+    write_session_open: bool,
     stats: db::RepositoryStats,
 }
 
@@ -159,6 +166,14 @@ fn format_stats(
                 "{} dir(s), {} file(s), not counted above",
                 stored.deleted_dirs, stored.deleted_files
             ),
+        ));
+        lines.push(row(
+            "write session",
+            if repository.write_session_open {
+                "open (running, or not ended regularly)"
+            } else {
+                "none open"
+            },
         ));
     }
     lines.join("\n")
@@ -302,6 +317,31 @@ mod tests {
         assert!(message.contains("repository age"));
         assert!(
             message.contains("created 2023-11-14T22:13:20Z"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn try_run_shows_the_write_session_state() {
+        let (repo, dir) = setup();
+        let repo_root = dir.path().join("repo");
+        drop(repo);
+        let message =
+            try_run(&repo_root, false, "/", false, TimeDisplay::Utc).expect("must succeed");
+        assert!(
+            message.contains("write session:  none open"),
+            "got: {message}"
+        );
+
+        let repo = db::open_repository(&repo_root).unwrap();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let message =
+            try_run(&repo_root, false, "/", false, TimeDisplay::Utc).expect("must succeed");
+        assert!(
+            message.contains("write session:  open (running, or not ended regularly)"),
             "got: {message}"
         );
     }

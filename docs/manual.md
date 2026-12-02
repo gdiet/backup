@@ -52,8 +52,8 @@ were freed but not yet reused.
 
 Without a path, `stats` reports on the whole repository. It then also gives the repository age, the
 chunking target size, the number of stored chunks and chunk extents, the end of the stored data and
-the unused space below it, the size of the metadata database, and the number of soft-deleted
-entries. With a path, it reports only on that directory's subtree. Content that the subtree shares
+the unused space below it, the size of the metadata database, the number of soft-deleted entries,
+and whether a write session is open (see "After an abrupt end" below). With a path, it reports only on that directory's subtree. Content that the subtree shares
 with files outside of it counts as physical storage of the subtree as well, so the ratio of a path
 describes the path alone.
 
@@ -131,6 +131,13 @@ session wrote last. A file whose data turns out damaged is replaced by an empty 
 same name and modification time, and the original is kept as a deleted entry. `dfs damage-events`
 lists every such finding. The check usually reads at most 256 MiB, and reads further back only
 while it still finds damage.
+
+Every other command that opens the repository prints a warning while the record is set. The record
+is also set while another process runs a write session, so the warning names both cases.
+
+`dfs db-restore` notes when the replaced metadata recorded an open write session. Its recovery check
+then no longer runs. It also notes when the restored metadata records one. The recovery check then
+runs before the next write session.
 
 ## Potentially dangerous options
 

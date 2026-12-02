@@ -46,6 +46,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
     let events = repo
         .damage_events()
         .map_err(|err| format!("error: {err}"))?;

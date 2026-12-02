@@ -33,6 +33,7 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    crate::session_state::warn_if_session_open(&repo);
 
     let target_path = target_dir.join(format!(
         "dedupfs-backup-{}.sqlite3",

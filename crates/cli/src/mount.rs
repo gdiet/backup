@@ -137,6 +137,10 @@ fn try_run(
         }
         Err(err) => return Err(format!("error: {err}")),
     };
+    // A read-write mount runs the recovery check below instead of warning.
+    if !read_write {
+        crate::session_state::warn_if_session_open(&repo);
+    }
 
     // Held for the rest of this function, across the blocking `mountfs::mount` call below, for
     // as long as this read-write mount session runs (DESIGN-MOUNT-008) - dropped, releasing the

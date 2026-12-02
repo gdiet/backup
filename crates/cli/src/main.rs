@@ -26,6 +26,7 @@ mod recovery_check;
 mod repo_path;
 mod restore;
 mod scala_import;
+mod session_state;
 mod session_sync;
 mod settle;
 mod settle_pool;
