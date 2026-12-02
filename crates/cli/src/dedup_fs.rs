@@ -215,6 +215,8 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::Poisoned
         // A content id comes from the entry that names it, never from the caller.
         | db::Error::NoSuchContent(_)
+        // Never actually reaches here: no mount callback calls `record_damage`.
+        | db::Error::NotTheEmptyContent(_)
         | db::Error::WalUnavailable(_)
         // Never actually reaches here: `mount::try_run` opens the repository (read-only or
         // read-write) and acquires the write lock once, before a `DedupFs` exists at all - these

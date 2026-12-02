@@ -95,6 +95,9 @@ pub enum Error {
     NoSuchEntry(i64),
     /// No content with this id exists.
     NoSuchContent(i64),
+    /// [`Repository::record_damage`] was given a placeholder content that is not the empty content
+    /// (length 0, intact hash).
+    NotTheEmptyContent(i64),
     /// The entry is a file where a directory was required, or vice versa.
     WrongKind(i64),
     /// [`Repository::rmdir`] was called against a directory that still has live children
@@ -230,6 +233,7 @@ impl std::fmt::Display for Error {
             }
             Error::NoSuchEntry(id) => write!(f, "no live entry with id {id}"),
             Error::NoSuchContent(id) => write!(f, "no content with id {id}"),
+            Error::NotTheEmptyContent(id) => write!(f, "content {id} is not the empty content"),
             Error::WrongKind(id) => write!(f, "entry {id} is not the expected kind"),
             Error::DirectoryNotEmpty(id) => write!(f, "directory {id} is not empty"),
             Error::NotSoftDeleted(id) => {

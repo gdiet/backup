@@ -167,6 +167,9 @@ impl DamageAction {
 /// soft-deleted entry stays as it is. Records one event per entry, or one event without a path for
 /// a content no entry uses, and returns the events ordered by path. Already marked chunks record
 /// nothing. Runs inside the caller's transaction.
+///
+/// For the recovery check, `empty_content_id` must name the empty content (length 0, intact hash).
+/// This is checked before anything changes. The verification ignores `empty_content_id`.
 pub(crate) fn record_damage(
     conn: &Connection,
     cache: &mut NameCache,
@@ -175,6 +178,9 @@ pub(crate) fn record_damage(
     time_millis: i64,
     empty_content_id: i64,
 ) -> Result<Vec<DamageEvent>, Error> {
+    if found_by == DamageCheck::RecoveryCheck {
+        require_empty_content(conn, empty_content_id)?;
+    }
     let mut events = Vec::new();
     for content_id in mark_chunks(conn, chunk_ids)? {
         let entries: Vec<(i64, bool)> = conn
@@ -234,6 +240,22 @@ pub(crate) fn record_damage(
         ])?;
     }
     Ok(events)
+}
+
+/// Fails unless `content_id` names a content of length 0 with an intact hash.
+fn require_empty_content(conn: &Connection, content_id: i64) -> Result<(), Error> {
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT length, length(hash) FROM contents WHERE id = ?1",
+            params![content_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        None => Err(Error::NoSuchContent(content_id)),
+        Some((0, width)) if width == HASH_WIDTH as i64 => Ok(()),
+        Some(_) => Err(Error::NotTheEmptyContent(content_id)),
+    }
 }
 
 /// Every recorded damage event, in the order it was recorded.
@@ -667,5 +689,44 @@ mod tests {
         assert!(repo.deleted_entry_by_id(original).unwrap().is_none());
         assert_eq!(result.kept_damaged, 0);
         assert_eq!(result.purged, 1);
+    }
+
+    #[test]
+    fn the_recovery_check_refuses_a_placeholder_content_that_is_not_empty() {
+        let (repo, _dir) = repo();
+        let (a, chunk, content) = file(&repo, 0, "a", 0x7B);
+        let (_, _, other) = file(&repo, 0, "b", 0x7C);
+
+        let err = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, other)
+            .unwrap_err();
+
+        assert!(
+            matches!(err, crate::Error::NotTheEmptyContent(id) if id == other),
+            "got: {err:?}"
+        );
+        assert_eq!(repo.find_chunk(10, &[0x7B; 20]).unwrap(), Some(chunk));
+        assert_eq!(
+            repo.resolve_path("/a").unwrap().unwrap().content_id,
+            Some(content)
+        );
+        assert!(repo.entry_by_id(a).unwrap().is_some());
+        assert_eq!(repo.damage_events().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_recovery_check_refuses_a_missing_placeholder_content() {
+        let (repo, _dir) = repo();
+        let (_, chunk, _) = file(&repo, 0, "a", 0x7D);
+
+        let err = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, 4242)
+            .unwrap_err();
+
+        assert!(
+            matches!(err, crate::Error::NoSuchContent(4242)),
+            "got: {err:?}"
+        );
+        assert_eq!(repo.find_chunk(10, &[0x7D; 20]).unwrap(), Some(chunk));
     }
 }
