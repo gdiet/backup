@@ -171,6 +171,8 @@ struct Ctx {
 struct Outcome {
     imported: u64,
     warnings: Vec<String>,
+    /// Whether the stop flag made the run skip an item it would otherwise have imported.
+    interrupted: bool,
 }
 
 impl Outcome {
@@ -178,12 +180,21 @@ impl Outcome {
         Self {
             imported: 0,
             warnings: vec![message],
+            interrupted: false,
+        }
+    }
+
+    fn imported() -> Self {
+        Self {
+            imported: 1,
+            ..Self::default()
         }
     }
 
     fn merge(&mut self, other: Outcome) {
         self.imported += other.imported;
         self.warnings.extend(other.warnings);
+        self.interrupted |= other.interrupted;
     }
 }
 
@@ -286,12 +297,15 @@ fn try_run(
     // returned and is covered by the final sync (DESIGN-STORE-008 in `docs/design/byte-store.md`).
     // `ingest_all` takes `ctx` by value, so the pool is dropped, which joins its workers, when it
     // returns, also on an error.
-    let result = ingest_all(ctx, sources, target, reference, force_reference);
-    let result = session_sync::finish_session(result, committer.finish()).map_err(|message| {
-        match not_imported_report(&repo) {
-            Some(report) => format!("{message}\n{report}"),
-            None => message,
-        }
+    let ingested = ingest_all(ctx, sources, target, reference, force_reference);
+    let interrupted = matches!(&ingested, Ok(ingested) if ingested.interrupted);
+    let result = session_sync::finish_session(
+        ingested.map(|ingested| ingested.message),
+        committer.finish(),
+    )
+    .map_err(|message| match not_imported_report(&repo) {
+        Some(report) => format!("{message}\n{report}"),
+        None => message,
     });
     let result = match check_report {
         Some(report) => match result {
@@ -301,8 +315,9 @@ fn try_run(
         None => result,
     };
     // An interrupted run ended its session regularly above, but it is not a success: the files
-    // it had not imported yet were skipped.
-    if stop.load(Ordering::SeqCst) {
+    // it had not imported yet were skipped. A stop that came when nothing was left to import
+    // skipped nothing, so that run is a success.
+    if interrupted {
         let (Ok(message) | Err(message)) = result;
         return Err(format!("{INTERRUPTED}\n{message}"));
     }
@@ -332,6 +347,14 @@ fn not_imported_report(repo: &db::Repository) -> Option<String> {
     ))
 }
 
+/// What [`ingest_all`] reports for a run that did not fail.
+#[derive(Debug)]
+struct Ingested {
+    message: String,
+    /// Whether the stop flag made the run skip an item it would otherwise have imported.
+    interrupted: bool,
+}
+
 /// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it
 /// returns.
 fn ingest_all(
@@ -340,7 +363,7 @@ fn ingest_all(
     target: &str,
     reference: Option<&str>,
     force_reference: bool,
-) -> Result<String, String> {
+) -> Result<Ingested, String> {
     let repo = Arc::clone(&ctx.repo);
 
     // REQ-INGEST-007's own "current date/time at run start" - captured once, so every
@@ -375,6 +398,7 @@ fn ingest_all(
     let mut outcome = Outcome::default();
     for source_path in &source_paths {
         if ctx.stop.load(Ordering::SeqCst) {
+            outcome.interrupted = true;
             break;
         }
         let Some(name) = source_path.file_name().and_then(|n| n.to_str()) else {
@@ -408,7 +432,10 @@ fn ingest_all(
             outcome.warnings.join("\n")
         ));
     }
-    Ok(message)
+    Ok(Ingested {
+        message,
+        interrupted: outcome.interrupted,
+    })
 }
 
 /// Imports `source_path` (and, if a directory, everything beneath it that survives REQ-INGEST-002
@@ -543,6 +570,7 @@ fn ingest_dir(
 
     for entry in entries {
         if ctx.stop.load(Ordering::SeqCst) {
+            outcome.interrupted = true;
             break;
         }
         let entry = match entry {
@@ -672,10 +700,7 @@ fn ingest_file_job(
                 .repo
                 .settle_file(target_parent_id, name, mtime_millis, content_id)
             {
-                Ok(_) => Ok(Outcome {
-                    imported: 1,
-                    warnings: Vec::new(),
-                }),
+                Ok(_) => Ok(Outcome::imported()),
                 Err(err) => Err(format!("{}: {err}", source_path.display())),
             };
         }
@@ -715,19 +740,17 @@ fn ingest_file_job(
                 .repo
                 .settle_file(target_parent_id, name, mtime_millis, content_id)
             {
-                Ok(_) => Ok(Outcome {
-                    imported: 1,
-                    warnings: Vec::new(),
-                }),
+                Ok(_) => Ok(Outcome::imported()),
                 Err(err) => Err(format!("{}: {err}", source_path.display())),
             }
         }
-        Err(SettleError::Read(err)) if err.kind() == io::ErrorKind::Interrupted => {
-            Ok(Outcome::warning(format!(
+        Err(SettleError::Read(err)) if err.kind() == io::ErrorKind::Interrupted => Ok(Outcome {
+            interrupted: true,
+            ..Outcome::warning(format!(
                 "{}: not imported: interrupted",
                 source_path.display()
-            )))
-        }
+            ))
+        }),
         Err(SettleError::Read(err)) => Ok(Outcome::warning(format!(
             "{}: {err}",
             source_path.display()
@@ -923,7 +946,7 @@ pub fn run(
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
-            let code = if stop.load(Ordering::SeqCst) {
+            let code = if message.starts_with(INTERRUPTED) {
                 INTERRUPTED_EXIT_CODE
             } else {
                 1
@@ -1151,6 +1174,28 @@ mod tests {
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
         assert_eq!(repo.write_session_open().unwrap(), None);
+    }
+
+    #[test]
+    fn a_stop_with_nothing_left_to_import_ends_as_a_success() {
+        let (repo, repo_dir, _source_root) = setup();
+        drop(repo);
+        let repo_root = repo_dir.path().join("repo");
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let message = try_run(
+            &repo_root,
+            false,
+            &[],
+            "/",
+            None,
+            false,
+            default_ram_budget(),
+            &stop,
+        )
+        .expect("a stop that skipped nothing is no interruption");
+
+        assert!(message.starts_with("imported 0 file(s)"), "got: {message}");
     }
 
     #[test]
