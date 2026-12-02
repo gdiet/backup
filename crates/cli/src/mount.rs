@@ -229,7 +229,8 @@ fn try_run(
     // Every change of a read-write session enters a group that is committed only after a store
     // sync (DESIGN-DURABILITY-001 in `docs/design/durable-group-commit.md`).
     // A group that cannot be made durable stops the session's writes at once, not only at its
-    // end (DESIGN-DURABILITY-006): the failure log degrades writes and reports it.
+    // end (DESIGN-DURABILITY-006): the failure log degrades writes and reports it. A failure of the
+    // last group at unmount reaches the failure log through the same hook.
     let committer = if read_write {
         let store = Arc::clone(&store);
         let failure_log = fs.failure_log();

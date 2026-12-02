@@ -591,12 +591,9 @@ impl Repository {
     /// Like [`Self::with_transaction`] for a change of the tree. `f` also returns where the change
     /// happened. In group mode, that place is recorded for the open group under the same lock
     /// hold as the change, so no commit can fall between the two (DESIGN-DURABILITY-006).
-    fn with_tree_change<T>(
+    fn with_tree_change<T, R: IntoIterator<Item = lost::Touched>>(
         &self,
-        f: impl FnOnce(
-            &Connection,
-            &mut name_cache::NameCache,
-        ) -> Result<(T, Option<lost::Touched>), Error>,
+        f: impl FnOnce(&Connection, &mut name_cache::NameCache) -> Result<(T, R), Error>,
     ) -> Result<T, Error> {
         if self.read_only {
             return Err(Error::ReadOnlyRepository);
@@ -605,9 +602,8 @@ impl Repository {
         let (value, touched) = Self::run_locked(&mut locked, f)?;
         if let Some(group) = locked.group.as_mut()
             && group.open.is_some()
-            && let Some(touched) = touched
         {
-            group.touched.push(touched);
+            group.touched.extend(touched);
         }
         Ok(value)
     }
@@ -1360,7 +1356,11 @@ impl Repository {
         time_millis: i64,
     ) -> Result<(), Error> {
         self.with_tree_change(|conn, cache| {
-            let touched = lost::touched_by_name(conn, old_parent_id, old_name)?;
+            // The entry a rename replaces loses its content as well.
+            let touched = [
+                lost::touched_by_name(conn, old_parent_id, old_name)?,
+                lost::touched_by_name(conn, new_parent_id, new_name)?,
+            ];
             tree::rename(
                 conn,
                 cache,
@@ -1371,7 +1371,7 @@ impl Repository {
                 no_replace,
                 time_millis,
             )?;
-            Ok(((), touched))
+            Ok(((), touched.into_iter().flatten()))
         })
     }
 
@@ -3411,6 +3411,32 @@ mod lost_entries_tests {
 
     fn dir(path: &str) -> (String, EntryKind) {
         (path.to_string(), EntryKind::Dir)
+    }
+
+    #[test]
+    fn lost_entries_names_the_file_a_rename_replaced() {
+        // The atomic save of many editors: write a temporary file, rename it over the target.
+        let f = fixture(&["file"]);
+        let repo = &f.repo;
+        repo.begin_groups().unwrap();
+        repo.settle_file(f.keep, "file.tmp", 2, f.content).unwrap();
+        repo.rename(f.keep, "file.tmp", f.keep, "file", false, 3)
+            .unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![file("/keep/file"), file("/keep/file.tmp")]);
+    }
+
+    #[test]
+    fn lost_entries_names_a_renamed_entry_by_its_path_after_the_rollback() {
+        let f = fixture(&["a"]);
+        let repo = &f.repo;
+        repo.begin_groups().unwrap();
+        repo.rename(f.keep, "a", f.keep, "b", false, 2).unwrap();
+        repo.rename(f.keep, "b", f.keep, "c", false, 3).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![file("/keep/a")]);
     }
 
     #[test]

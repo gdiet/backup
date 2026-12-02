@@ -15,9 +15,10 @@ pub(crate) type SyncFn = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// `db::GroupBounds::DEFAULT`, and a check costs one uncontended lock.
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Called by the thread with its first failure, as soon as it happens. The session's end reports
-/// the same failure again through [`GroupCommitter::finish`].
-pub(crate) type FailureHook = Box<dyn Fn(&db::Error) + Send>;
+/// Called with the session's first failure, as soon as it happens: by the thread when a group end
+/// fails, or by [`GroupCommitter::finish`] when the last group end fails. `finish` also returns the
+/// failure.
+pub(crate) type FailureHook = Box<dyn Fn(&db::Error) + Send + Sync>;
 
 /// The running group committer of one write session.
 ///
@@ -29,6 +30,7 @@ pub(crate) struct GroupCommitter {
     stop: Arc<(Mutex<bool>, Condvar)>,
     /// `None` once the thread was stopped and joined.
     thread: Option<JoinHandle<Result<(), db::Error>>>,
+    on_failure: Arc<dyn Fn(&db::Error) + Send + Sync>,
 }
 
 impl GroupCommitter {
@@ -41,7 +43,7 @@ impl GroupCommitter {
         Self::start_with_failure_hook(repo, sync, bounds, Box::new(|_| {}))
     }
 
-    /// Like [`Self::start`], and calls `on_failure` with the thread's first failure.
+    /// Like [`Self::start`], and calls `on_failure` with the session's first failure.
     pub(crate) fn start_with_failure_hook(
         repo: Arc<db::Repository>,
         sync: SyncFn,
@@ -49,11 +51,13 @@ impl GroupCommitter {
         on_failure: FailureHook,
     ) -> Result<GroupCommitter, db::Error> {
         repo.begin_groups()?;
+        let on_failure: Arc<dyn Fn(&db::Error) + Send + Sync> = Arc::from(on_failure);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let thread = {
             let repo = Arc::clone(&repo);
             let sync = Arc::clone(&sync);
             let stop = Arc::clone(&stop);
+            let on_failure = Arc::clone(&on_failure);
             std::thread::Builder::new()
                 .name("group-commit".to_string())
                 .spawn(move || {
@@ -70,6 +74,7 @@ impl GroupCommitter {
             sync,
             stop,
             thread: Some(thread),
+            on_failure,
         })
     }
 
@@ -83,7 +88,11 @@ impl GroupCommitter {
             Some(Ok(Err(err))) => return Err(err),
             Some(Err(panic)) => std::panic::resume_unwind(panic),
         }
-        self.repo.end_session(|| (self.sync)())
+        let result = self.repo.end_session(|| (self.sync)());
+        if let Err(err) = &result {
+            (self.on_failure)(err);
+        }
+        result
     }
 
     /// Sets the stop flag and joins the thread. `None` if it was already joined.
@@ -289,6 +298,27 @@ mod tests {
             .expect("the failure was not reported before finish");
         assert!(reported.contains("device gone"), "got: {reported}");
         assert!(committer.finish().is_err());
+    }
+
+    #[test]
+    fn a_failure_of_the_last_group_end_is_reported_by_finish() {
+        let (_dir, _repo_root, repo) = repo();
+        let sync: SyncFn = Arc::new(|| Err(io::Error::other("device gone")));
+        let (reported_tx, reported_rx) = std::sync::mpsc::channel();
+        let committer = GroupCommitter::start_with_failure_hook(
+            Arc::clone(&repo),
+            sync,
+            db::GroupBounds::DEFAULT,
+            Box::new(move |err: &db::Error| reported_tx.send(err.to_string()).unwrap()),
+        )
+        .unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+
+        assert!(committer.finish().is_err());
+        let reported = reported_rx
+            .try_recv()
+            .expect("the failure of the last group end was not reported");
+        assert!(reported.contains("device gone"), "got: {reported}");
     }
 
     #[test]

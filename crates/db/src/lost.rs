@@ -60,14 +60,17 @@ pub(crate) fn touched_by_name(
 }
 
 /// Resolves `touched` into the paths of the lost entries, sorted by path and without duplicates.
-/// Runs after the rollback, so an entry created in the lost group no longer exists: its path is
-/// built from its parent's path and its name, through the records of `touched` where the parent
-/// was created in the lost group as well.
+/// Runs after the rollback. An entry that still exists is named by its path after the rollback. An
+/// entry created in the lost group no longer exists: its path is built from its parent's path and
+/// its name, through the records of `touched` where the parent was created in the lost group as
+/// well.
 pub(crate) fn resolve(conn: &Connection, touched: &[Touched]) -> Vec<LostEntry> {
+    let mut seen = std::collections::HashSet::new();
     let mut lost: Vec<LostEntry> = touched
         .iter()
+        .filter(|entry| seen.insert(entry.id))
         .map(|entry| LostEntry {
-            path: path_of(conn, touched, entry),
+            path: tree::full_path(conn, entry.id).unwrap_or_else(|_| path_of(conn, touched, entry)),
             kind: entry.kind,
         })
         .collect();
