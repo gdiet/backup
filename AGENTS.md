@@ -166,9 +166,9 @@ this the hard way, so a later session on the same environment does not have to r
 ## Agent TODOs (Cross-Environment Handoffs And Out-Of-Scope Findings)
 
 `agent-todos/` (see its own `README.md` for the exact file format) is where a task gets parked
-instead of silently dropped - either because it needs an environment/capability the current agent
-does not have, or because it came up while working on something else and is genuinely outside that
-task's scope.
+instead of silently dropped - because it needs an environment/capability the current agent does not
+have, because it came up while working on something else and is genuinely outside that task's
+scope, or because a review deferred it (see the last bullet below).
 
 When starting work in this repo, check `agent-todos/` for open items:
 
@@ -187,6 +187,16 @@ When starting work in this repo, check `agent-todos/` for open items:
   parking it - a TODO is for things that genuinely need their own, later attention, not an excuse
   to defer trivial fixes. Otherwise, mention it briefly to the developer in your response *and* add
   a file here - a passing mention in chat does not survive past that conversation, the file does.
+- **Deferred review findings** are an exception to the small-item rule above. A review, for
+  example the final whole-branch review of a superpowers plan, can end with findings that the agent
+  deliberately did not act on. Before the review's working state is deleted, write them to one file
+  here. A superpowers plan's `.superpowers/sdd/` workspace, ledger included, is git-ignored, and
+  the plan process itself deletes it at the end. The file lists each finding with the reviewer's
+  full text, not a one-line summary. It states that these findings were classified as deferred,
+  by whom, and in which review. In the same response, ask the developer what should happen with
+  them: fix now, keep parked, or drop. The file does not replace that question. No agent acts on
+  such a file before the developer has decided, however small its items are. Record the decision
+  in the file once it is made.
 
 ## Developer TODOs
 

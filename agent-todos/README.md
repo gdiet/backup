@@ -38,7 +38,9 @@ Filename: a short, descriptive `kebab-case-slug.md`.
 "Windows" but "Windows with WinFSP installed and a real, user-opened interactive terminal" - or, for
 an out-of-scope finding, what task it came up during and why it didn't belong there - or, for
 planned future work, an honest "large planned feature, not yet begun - parked as a handoff for
-whoever picks it up next" rather than forcing it into either of the other two framings>
+whoever picks it up next" rather than forcing it into either of the other two framings - or, for
+deferred review findings, "classified as deferred by <who> in <which review>; waiting for the
+developer's decision" (see `AGENTS.md`: such a file is never acted on before that decision)>
 **Size**: small (no confirmation needed, just do it) | medium/large (confirm with the user first)
 **Opened**: <date>, by <environment/session that found it, e.g. "Linux/WSL2 session">
 **Context**: <link to the relevant design doc, commit, or prior discussion, if any>
