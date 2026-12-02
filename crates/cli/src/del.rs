@@ -24,6 +24,7 @@ fn try_run(
     recursive: bool,
     purge: bool,
     display: TimeDisplay,
+    write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
@@ -40,7 +41,8 @@ fn try_run(
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`), same as ingest/a read-write mount session -
     // REQ-MAINTENANCE-004's exclusivity applies here too.
-    let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
 
     let stripped = deleted::strip_show_deleted_prefix(path);
     match deleted::resolve(&repo, stripped, display).map_err(|err| format!("error: {err}"))? {
@@ -186,6 +188,7 @@ pub fn run(
     purge: bool,
     display: TimeDisplay,
 ) {
+    let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repo_path,
         default_path_used,
@@ -193,6 +196,7 @@ pub fn run(
         recursive,
         purge,
         display,
+        &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
@@ -205,6 +209,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::LockSlot;
 
     fn setup() -> (db::Repository, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -230,8 +235,16 @@ mod tests {
     fn try_run_gives_an_actionable_message_when_the_default_path_holds_no_repository() {
         let repo_path = std::env::temp_dir().join("dfs-del-test-no-default-repository-here");
 
-        let message = try_run(&repo_path, true, "/a", false, false, TimeDisplay::Utc)
-            .expect_err("must fail - repo_path holds no repository");
+        let message = try_run(
+            &repo_path,
+            true,
+            "/a",
+            false,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
             "expected the actionable default-path message, got: {message}"
@@ -245,8 +258,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/a.txt", false, false, TimeDisplay::Utc)
-            .expect("must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/a.txt",
+            false,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect("must succeed");
         assert!(message.contains("deleted /a.txt"));
         assert!(
             message.contains("recoverable at /[deleted]/a.txt"),
@@ -280,6 +301,7 @@ mod tests {
             false,
             false,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect("must succeed");
         assert!(
@@ -295,8 +317,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/empty", false, false, TimeDisplay::Utc)
-            .expect("must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/empty",
+            false,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect("must succeed");
         assert!(message.contains("deleted /empty"));
     }
 
@@ -308,8 +338,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/a", false, false, TimeDisplay::Utc)
-            .expect_err("must fail - the directory still has a live child");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/a",
+            false,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - the directory still has a live child");
         assert!(message.contains("--recursive"));
 
         let repo = db::open_repository(&repo_root).unwrap();
@@ -329,8 +367,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/a", true, false, TimeDisplay::Utc)
-            .expect("must succeed with --recursive");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/a",
+            true,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect("must succeed with --recursive");
         assert!(message.contains("deleted /a"));
         assert!(message.contains("3 descendant"), "got: {message}");
 
@@ -345,8 +391,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/a.txt", false, true, TimeDisplay::Utc)
-            .expect_err("must fail - --purge does not apply to a live path");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/a.txt",
+            false,
+            true,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - --purge does not apply to a live path");
         assert!(message.contains("--purge"));
 
         let repo = db::open_repository(&repo_root).unwrap();
@@ -372,6 +426,7 @@ mod tests {
             true,
             true,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect_err("must fail - --recursive does not apply to an already-deleted target");
         assert!(message.contains("--recursive"));
@@ -392,8 +447,16 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, "/nope", false, false, TimeDisplay::Utc)
-            .expect_err("must fail - the path does not exist");
+        let message = try_run(
+            &repo_root,
+            false,
+            "/nope",
+            false,
+            false,
+            TimeDisplay::Utc,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - the path does not exist");
         assert!(message.contains("no such repository path"));
     }
 
@@ -413,6 +476,7 @@ mod tests {
             false,
             false,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect_err("must fail - --purge was not given");
         assert!(message.contains("--purge"));
@@ -443,6 +507,7 @@ mod tests {
             false,
             true,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect("must succeed - --purge was given");
         assert!(message.contains("permanently purged"));
@@ -478,6 +543,7 @@ mod tests {
             false,
             true,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect("must succeed - purging a deleted directory also purges its own children");
         assert!(message.contains("permanently purged"));
@@ -511,6 +577,7 @@ mod tests {
             false,
             true,
             TimeDisplay::Utc,
+            &LockSlot::default(),
         )
         .expect_err("must fail - [deleted] alone does not name one specific entry");
         assert!(message.contains("not one specific entry"));

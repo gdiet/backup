@@ -172,7 +172,12 @@ pub(crate) fn write_session_refused(err: &CheckError) -> String {
     format!("error: {err}. The write session did not start.")
 }
 
-fn try_run(repo_path: &Path, default_path_used: bool, now_millis: i64) -> Result<String, String> {
+fn try_run(
+    repo_path: &Path,
+    default_path_used: bool,
+    now_millis: i64,
+    write_lock: &crate::interrupt::LockSlot,
+) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
         Err(db::Error::NoRepositoryHere(_)) if default_path_used => {
@@ -185,7 +190,8 @@ fn try_run(repo_path: &Path, default_path_used: bool, now_millis: i64) -> Result
         Err(err) => return Err(format!("error: {err}")),
     };
     // The check changes the repository, so it holds the write lock (DESIGN-DURABILITY-005).
-    let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
     let store = store::ByteStore::new(db::data_dir(repo_path), true);
     // No Ctrl+C handler stops this check early: it marks everything at its end, so ending the
     // process at once leaves the flag set, and the check runs again.
@@ -205,7 +211,13 @@ fn try_run(repo_path: &Path, default_path_used: bool, now_millis: i64) -> Result
 }
 
 pub fn run(repo_path: &Path, default_path_used: bool, now_millis: i64) {
-    match try_run(repo_path, default_path_used, now_millis) {
+    let interrupt = crate::interrupt::Interrupt::immediate();
+    match try_run(
+        repo_path,
+        default_path_used,
+        now_millis,
+        &interrupt.write_lock,
+    ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
@@ -216,6 +228,7 @@ pub fn run(repo_path: &Path, default_path_used: bool, now_millis: i64) {
 
 #[cfg(test)]
 mod tests {
+    use crate::interrupt::LockSlot;
     use std::path::PathBuf;
 
     use super::*;
@@ -477,7 +490,7 @@ mod tests {
     #[test]
     fn try_run_reports_that_no_check_is_due() {
         let f = Fixture::new();
-        let message = try_run(&f.root, false, NOW).unwrap();
+        let message = try_run(&f.root, false, NOW, &LockSlot::default()).unwrap();
         assert_eq!(
             message,
             "no recovery check is due: the last write session ended regularly"

@@ -8,6 +8,7 @@ fn try_run(
     repo_path: &Path,
     default_path_used: bool,
     backup_path: &Path,
+    write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     if !backup_path.is_file() {
         return Err(format!(
@@ -29,7 +30,8 @@ fn try_run(
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`) - REQ-MAINTENANCE-004's exclusivity applies to a
     // metadata restore like any other mutating operation (REQ-MAINTENANCE-002's own text).
-    let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
 
     let report =
         db::restore_metadata(repo_path, backup_path).map_err(|err| format!("error: {err}"))?;
@@ -62,7 +64,13 @@ fn try_run(
 }
 
 pub fn run(repo_path: &Path, default_path_used: bool, backup_path: &Path) {
-    match try_run(repo_path, default_path_used, backup_path) {
+    let interrupt = crate::interrupt::Interrupt::immediate();
+    match try_run(
+        repo_path,
+        default_path_used,
+        backup_path,
+        &interrupt.write_lock,
+    ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
@@ -74,6 +82,7 @@ pub fn run(repo_path: &Path, default_path_used: bool, backup_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::LockSlot;
 
     fn setup() -> (db::Repository, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -93,7 +102,7 @@ mod tests {
         let backup_path = std::env::temp_dir().join("dfs-db-restore-test-backup.sqlite3");
         std::fs::write(&backup_path, b"irrelevant - fails before this is opened").unwrap();
 
-        let message = try_run(&repo_path, true, &backup_path)
+        let message = try_run(&repo_path, true, &backup_path, &LockSlot::default())
             .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
@@ -109,7 +118,7 @@ mod tests {
         let repo_root = dir.path().join("repo");
         let missing_backup = dir.path().join("does-not-exist.sqlite3");
 
-        let message = try_run(&repo_root, false, &missing_backup)
+        let message = try_run(&repo_root, false, &missing_backup, &LockSlot::default())
             .expect_err("must fail - the backup file does not exist");
         assert!(message.contains("does not exist"));
     }
@@ -124,7 +133,8 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
+            .expect("restore must succeed");
         assert!(message.contains("restored repository metadata"));
 
         let repo = db::open_repository(&repo_root).unwrap();
@@ -143,7 +153,8 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
+            .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the replaced metadata had an open write session; its recovery check no \
@@ -167,7 +178,8 @@ mod tests {
             }
         }
 
-        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
+            .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the replaced metadata could not be read; if it had an open write session, \
@@ -191,7 +203,8 @@ mod tests {
             .backup_metadata(&backup_path)
             .unwrap();
 
-        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
+            .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the restored metadata has an open write session; the recovery check runs \
@@ -210,7 +223,7 @@ mod tests {
         let bogus_backup = dir.path().join("bogus.sqlite3");
         std::fs::write(&bogus_backup, b"not a database").unwrap();
 
-        let message = try_run(&repo_root, false, &bogus_backup)
+        let message = try_run(&repo_root, false, &bogus_backup, &LockSlot::default())
             .expect_err("must fail - not a genuine backup");
         assert!(message.contains("does not look like"));
 

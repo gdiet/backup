@@ -221,3 +221,30 @@ rather than silently, on every acquisition attempt by any process - which is wha
 DESIGN-MAINTENANCE-002's "Alternative considered and rejected: falling back to `flock` on
 `AlreadyExists`" above explains is not safe to do unattended on a filesystem where `flock` itself
 may not be trustworthy.
+
+## DESIGN-MAINTENANCE-007: Ctrl+C releases the write lock before the process ends
+Status: implemented
+
+Every command that holds the write lock installs a Ctrl+C handler (`crates/cli/src/interrupt.rs`).
+The handler ends the process with `std::process::exit`, which runs no destructors. The command
+therefore keeps its lock in a slot that the handler can reach, and the handler releases the lock
+before it exits. Ctrl+C then leaves no lock file behind, and the next command does not need
+`dfs unlock`. On Linux and macOS, `SIGTERM` and `SIGHUP` take the same path.
+
+`dfs ingest` stops cleanly on the first Ctrl+C and releases the lock only on the second one
+(DESIGN-DURABILITY-005 in [`durable-group-commit.md`](durable-group-commit.md)). Every other
+command that holds the lock releases it and ends on the first Ctrl+C. These commands change the
+repository in database transactions, and `dfs db-restore` by renaming a complete copy over the
+database file. An abrupt end therefore leaves each change either done or not done, the same as the
+default action of Ctrl+C without a handler. A read-write mount needs no handler: its blocking mount
+call returns on Ctrl+C, and the lock is dropped on the regular path.
+
+The other threads of a command can still write in the moment between the release and the end of
+the process. A second process would have to take the lock and open the repository within that
+moment, which takes far longer than the exit.
+
+### Alternative considered and rejected: deleting the lock file by its path in the handler
+
+Would need no slot. The handler cannot tell whether this process holds the lock at all. A Ctrl+C
+while the acquisition is still in progress, or after it failed, would delete the lock file of
+another process.

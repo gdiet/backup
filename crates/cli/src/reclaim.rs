@@ -14,6 +14,7 @@ fn try_run(
     min_age_days: u32,
     include_damaged: bool,
     now_millis: i64,
+    write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
@@ -30,7 +31,8 @@ fn try_run(
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`) - REQ-MAINTENANCE-004's exclusivity applies to reclaim
     // like any other mutating operation.
-    let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
 
     let min_age_millis = i64::from(min_age_days) * MILLIS_PER_DAY;
     let result = repo
@@ -65,12 +67,14 @@ pub fn run(
     include_damaged: bool,
     now_millis: i64,
 ) {
+    let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repo_path,
         default_path_used,
         min_age_days,
         include_damaged,
         now_millis,
+        &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
@@ -83,6 +87,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::LockSlot;
 
     fn setup() -> (db::Repository, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -111,8 +116,15 @@ mod tests {
     fn try_run_gives_an_actionable_message_when_the_default_path_holds_no_repository() {
         let repo_path = std::env::temp_dir().join("dfs-reclaim-test-no-default-repository-here");
 
-        let message = try_run(&repo_path, true, 0, false, 1_700_000_100_000)
-            .expect_err("must fail - repo_path holds no repository");
+        let message = try_run(
+            &repo_path,
+            true,
+            0,
+            false,
+            1_700_000_100_000,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
             "expected the actionable default-path message, got: {message}"
@@ -126,8 +138,15 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message =
-            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            0,
+            false,
+            1_700_000_200_000,
+            &LockSlot::default(),
+        )
+        .expect("reclaim must succeed");
         assert!(
             message.contains("reclaimed 1 soft-deleted entries"),
             "got: {message}"
@@ -154,8 +173,15 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message =
-            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            0,
+            false,
+            1_700_000_200_000,
+            &LockSlot::default(),
+        )
+        .expect("reclaim must succeed");
 
         assert!(
             message.contains("freed 25 bytes of stored data that no file referred to"),
@@ -171,8 +197,15 @@ mod tests {
         let repo_root = dir.path().join("repo");
 
         // Deleted only 100_000ms before "now" - well under a 1-day minimum age.
-        let message =
-            try_run(&repo_root, false, 1, false, 1_700_000_200_000).expect("reclaim must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            1,
+            false,
+            1_700_000_200_000,
+            &LockSlot::default(),
+        )
+        .expect("reclaim must succeed");
         assert!(
             message.contains("reclaimed 0 soft-deleted entries"),
             "got: {message}"
@@ -215,8 +248,15 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message =
-            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            0,
+            false,
+            1_700_000_200_000,
+            &LockSlot::default(),
+        )
+        .expect("reclaim must succeed");
 
         assert!(
             message.contains("reclaimed 0 soft-deleted entries"),

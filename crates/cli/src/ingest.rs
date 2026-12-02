@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
@@ -211,7 +211,7 @@ fn try_run(
     force_reference: bool,
     ram_budget_gross_bytes: u64,
     stop: &Arc<AtomicBool>,
-    write_lock: &Mutex<Option<db::WriteLock>>,
+    write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
@@ -227,9 +227,8 @@ fn try_run(
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`), same as a read-write mount session. It is kept in
     // `write_lock`, so that a second Ctrl+C can release it before it ends the process.
-    let lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
-    *write_lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
-    let _release = ReleaseOnReturn(write_lock);
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
     // No write session starts before a due recovery check has run, so nothing of this run can
     // deduplicate against unchecked data (DESIGN-DURABILITY-005). A stop ends the check early, and
     // nothing is imported.
@@ -337,20 +336,6 @@ fn try_run(
 }
 
 const INTERRUPTED: &str = "interrupted: files not yet imported were skipped";
-
-/// Releases the write lock in `slot`, if it holds one.
-fn release_write_lock(slot: &Mutex<Option<db::WriteLock>>) {
-    drop(slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-}
-
-/// Releases the write lock of a run when [`try_run`] returns, on every path.
-struct ReleaseOnReturn<'a>(&'a Mutex<Option<db::WriteLock>>);
-
-impl Drop for ReleaseOnReturn<'_> {
-    fn drop(&mut self) {
-        release_write_lock(self.0);
-    }
-}
 
 /// The files of the group a stopped write session rolled back (DESIGN-DURABILITY-006 in
 /// `docs/design/durable-group-commit.md`), `None` if it held none. Directories are not listed: a
@@ -945,28 +930,9 @@ pub fn run(
     // The first Ctrl+C lets the run end its session regularly, so the repository is not left
     // possibly damaged (DESIGN-DURABILITY-005). The second one exits at once and leaves the
     // "write session open" flag set, so the recovery check runs before the next write session.
-    let stop = Arc::new(AtomicBool::new(false));
-    let write_lock = Arc::new(Mutex::new(None));
-    {
-        let stop = Arc::clone(&stop);
-        let write_lock = Arc::clone(&write_lock);
-        if let Err(err) = ctrlc::set_handler(move || {
-            if stop.swap(true, Ordering::SeqCst) {
-                // `exit` runs no destructors, so the lock file would stay behind and the next
-                // command would ask for `dfs unlock`. Releasing it here first avoids that. The
-                // other threads of this run can still write in the moment between the release
-                // and the end of the process. A second process would have to take the lock and
-                // open the repository within that moment, which takes far longer than `exit`.
-                release_write_lock(&write_lock);
-                std::process::exit(INTERRUPTED_EXIT_CODE);
-            }
-            eprintln!(
-                "stopping: files not yet imported are skipped; press Ctrl+C again to stop at once"
-            );
-        }) {
-            eprintln!("warning: Ctrl+C cannot stop this run cleanly: {err}");
-        }
-    }
+    let interrupt = crate::interrupt::Interrupt::graceful(
+        "stopping: files not yet imported are skipped; press Ctrl+C again to stop at once",
+    );
     match try_run(
         repo_path,
         default_path_used,
@@ -975,14 +941,14 @@ pub fn run(
         reference,
         force_reference,
         ram_budget_gross_bytes,
-        &stop,
-        &write_lock,
+        &interrupt.stop,
+        &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
             let code = if message.starts_with(INTERRUPTED) {
-                INTERRUPTED_EXIT_CODE
+                crate::interrupt::INTERRUPTED_EXIT_CODE
             } else {
                 1
             };
@@ -990,10 +956,6 @@ pub fn run(
         }
     }
 }
-
-/// The exit code of a run that Ctrl+C stopped: 128 plus the number of `SIGINT`, the shell
-/// convention.
-const INTERRUPTED_EXIT_CODE: i32 = 130;
 
 #[cfg(test)]
 mod tests {
@@ -1245,19 +1207,6 @@ mod tests {
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
         assert!(repo.write_session_open().unwrap().is_some());
-    }
-
-    #[test]
-    fn releasing_the_write_lock_from_its_slot_lets_the_next_writer_acquire_it() {
-        let (repo, repo_dir, _source_root) = setup();
-        drop(repo);
-        let repo_root = repo_dir.path().join("repo");
-        let slot = Mutex::new(Some(db::acquire_write_lock(&repo_root).unwrap()));
-
-        release_write_lock(&slot);
-
-        assert!(slot.lock().unwrap().is_none());
-        db::acquire_write_lock(&repo_root).expect("the lock must be free again");
     }
 
     #[test]

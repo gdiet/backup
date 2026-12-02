@@ -128,7 +128,9 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 - `dfs db-restore <backup-file>` replaces the metadata with such a backup.
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
 - `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
-  lock that is still held.
+  lock that is still held. Ctrl+C leaves no write lock behind: `dfs db-restore`, `dfs db-compact`,
+  `dfs reclaim`, `dfs recovery-check` and `dfs del` release it and stop at once with exit code
+  130. What they finished before stays done.
 - `dfs damage-events` lists every finding of damaged data: the time, the check that found it, what
   was done to the file, and the file's path at that time (`-` if no file used the data). `--utc`
   shows the times in UTC. A file listed as replaced by a placeholder at `/d/a.txt` is kept as

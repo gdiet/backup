@@ -15,6 +15,7 @@ mod find;
 mod group_commit;
 mod ignore_rules;
 mod ingest;
+mod interrupt;
 mod list;
 mod migrate_content;
 mod migrate_scala_repo;

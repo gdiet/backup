@@ -3,7 +3,11 @@
 
 use std::path::Path;
 
-fn try_run(repo_path: &Path, default_path_used: bool) -> Result<String, String> {
+fn try_run(
+    repo_path: &Path,
+    default_path_used: bool,
+    write_lock: &crate::interrupt::LockSlot,
+) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
         Err(db::Error::NoRepositoryHere(_)) if default_path_used => {
@@ -19,7 +23,8 @@ fn try_run(repo_path: &Path, default_path_used: bool) -> Result<String, String> 
     // Held for the rest of this run (DESIGN-MAINTENANCE-001 in
     // `docs/design/repository-locking.md`) - REQ-MAINTENANCE-004's exclusivity applies to
     // compaction like any other mutating operation.
-    let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
+    let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
+        .map_err(|err| format!("error: {err}"))?;
 
     let result = repo.compact().map_err(|err| format!("error: {err}"))?;
     let reclaimed = result.before_bytes.saturating_sub(result.after_bytes);
@@ -30,7 +35,8 @@ fn try_run(repo_path: &Path, default_path_used: bool) -> Result<String, String> 
 }
 
 pub fn run(repo_path: &Path, default_path_used: bool) {
-    match try_run(repo_path, default_path_used) {
+    let interrupt = crate::interrupt::Interrupt::immediate();
+    match try_run(repo_path, default_path_used, &interrupt.write_lock) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
@@ -42,6 +48,7 @@ pub fn run(repo_path: &Path, default_path_used: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::LockSlot;
 
     fn setup() -> (db::Repository, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -59,8 +66,8 @@ mod tests {
     fn try_run_gives_an_actionable_message_when_the_default_path_holds_no_repository() {
         let repo_path = std::env::temp_dir().join("dfs-db-compact-test-no-default-repository-here");
 
-        let message =
-            try_run(&repo_path, true).expect_err("must fail - repo_path holds no repository");
+        let message = try_run(&repo_path, true, &LockSlot::default())
+            .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
             "expected the actionable default-path message, got: {message}"
@@ -73,7 +80,7 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false).expect("must succeed");
+        let message = try_run(&repo_root, false, &LockSlot::default()).expect("must succeed");
         assert!(message.contains("compacted repository metadata"));
         assert!(message.contains("bytes reclaimed"));
     }
