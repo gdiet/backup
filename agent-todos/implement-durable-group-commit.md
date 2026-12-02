@@ -77,8 +77,10 @@ The measurements behind the design are in
      `7199a1b2`. The final review found nothing Critical or Important. Its nine Minor findings
      are fixed, see
      [`done/damaged-data-review-deferred-findings.md`](done/damaged-data-review-deferred-findings.md).
-  3. **Plan 2b:** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session flag,
-     recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
-     `dfs db-restore`.
+  3. **Plan 2b (done):** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session
+     flag, recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
+     `dfs db-restore`. Commits `4e18dda1` to the commit that marks both decisions implemented. A
+     failed chunk write still aborts an ingest, as REQ-INGEST-004 requires; DESIGN-DURABILITY-006
+     says so now.
   4. **Plan 3:** DESIGN-MAINTENANCE-004 to -006.
   5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.

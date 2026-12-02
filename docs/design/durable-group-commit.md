@@ -160,7 +160,7 @@ checkpoint at the start of the next session is therefore enough. It costs one ch
 session.
 
 ## DESIGN-DURABILITY-005: Session state and the recovery check
-Status: decided
+Status: implemented
 
 On a device that honours flush requests, DESIGN-DURABILITY-001 leaves nothing to repair after an
 abrupt termination. Not every device does: some USB bridges and cheap flash devices report a flush
@@ -188,9 +188,10 @@ from the newest backwards and compares each chunk's BLAKE3 hash with the stored 
 - It reads the next 256 MiB further back as long as the 256 MiB it read last contained damage.
 - It never reads below the session's first chunk.
 
-This needs chunk ids that only grow, so `chunks.id` becomes `INTEGER PRIMARY KEY AUTOINCREMENT`.
-Without `AUTOINCREMENT`, SQLite may give a new chunk the id of a deleted one. Before the first
-release, this is a change to the `v1` migration in place.
+This needs chunk ids that only grow, so `chunks.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`.
+Without `AUTOINCREMENT`, SQLite may give a new chunk the id of a deleted one. The session takes the
+id of its first chunk from SQLite's `sqlite_sequence` entry for `chunks` when its first group
+begins: the next chunk gets the highest id ever given plus one. No chunk has to exist yet for this.
 
 A device that ignores flushes loses what was still in its own cache: the newest writes, normally
 far less than 256 MiB. The check is therefore bounded by an amount, not by a number of groups. A
@@ -202,7 +203,7 @@ The previous session ended regularly, with a final sync and usually long before 
 Its data is therefore not read.
 
 **When it runs.** Automatically before the next write session on a possibly damaged repository
-starts, and as a command of its own. A read-only operation does not run it and does not change the
+starts, and as the command `dfs recovery-check`. A read-only operation does not run it and does not change the
 state. The write lock is held while it runs. After the check has run and has dealt with what it
 found (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)), it clears the flag.
 
@@ -230,7 +231,7 @@ The check skips chunks and contents that are already marked damaged (DESIGN-INTE
 (DESIGN-MAINTENANCE-006), and their extended hash never matches the bytes.
 
 ## DESIGN-DURABILITY-006: Failed writes and failed syncs
-Status: decided
+Status: implemented
 
 **A failed chunk write** fails the operation that wrote it. In a mount, that is the one file
 operation, and the group continues. An ingest aborts the run, as REQ-INGEST-004 in
@@ -279,12 +280,8 @@ Three levels, from cheap and automatic to manual:
 
 ## Left to the implementation
 
-These points do not change the design and are decided while implementing it:
+This point does not change the design:
 
-- The names of the recovery check command, of its options, and of the repository setting that
-  keeps damaged files in the tree.
-- How the first chunk id of a session is recorded for DESIGN-DURABILITY-005. One option is the
-  value of `sqlite_sequence` for `chunks` when the session begins.
 - The Scala migration tool keeps its own batches. It registers chunks whose bytes already exist and
   writes no chunk bytes, so DESIGN-DURABILITY-001 does not apply to it.
 
