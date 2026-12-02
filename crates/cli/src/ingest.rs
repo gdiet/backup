@@ -227,12 +227,20 @@ fn try_run(
     // `docs/design/repository-locking.md`), same as a read-write mount session.
     let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
     // No write session starts before a due recovery check has run, so nothing of this run can
-    // deduplicate against unchecked data (DESIGN-DURABILITY-005).
-    let check_report = crate::recovery_check::run_before_write_session(
+    // deduplicate against unchecked data (DESIGN-DURABILITY-005). A stop ends the check early, and
+    // nothing is imported.
+    let check_report = match crate::recovery_check::run_before_write_session(
         &repo,
         &store::ByteStore::new(db::data_dir(repo_path), true),
         crate::dedup_fs::now_millis(),
-    )?;
+        stop,
+    ) {
+        Ok(report) => report,
+        Err(err @ crate::recovery_check::CheckError::Stopped) => {
+            return Err(format!("{INTERRUPTED}\n{err}"));
+        }
+        Err(err) => return Err(crate::recovery_check::write_session_refused(&err)),
+    };
     // Built now, while this run already holds the write lock (DESIGN-STORE-006): ingest reserves
     // space for almost every new chunk, so nothing is gained by waiting for the first one.
     repo.load_free_space()
@@ -1174,6 +1182,36 @@ mod tests {
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
         assert_eq!(repo.write_session_open().unwrap(), None);
+    }
+
+    #[test]
+    fn a_stop_during_the_recovery_check_imports_nothing_and_keeps_the_check_due() {
+        let (repo, repo_dir, source_root) = setup();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "in-session", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let repo_root = repo_dir.path().join("repo");
+        fs::write(source_root.path().join("a.txt"), b"hello").unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let err = try_run(
+            &repo_root,
+            false,
+            &[source_root.path().join("a.txt").display().to_string()],
+            "/",
+            None,
+            false,
+            default_ram_budget(),
+            &stop,
+        )
+        .expect_err("an interrupted run must not report success");
+
+        assert!(err.starts_with("interrupted:"), "got: {err}");
+        assert!(err.contains("recovery check stopped"), "got: {err}");
+        let repo = db::open_repository(&repo_root).unwrap();
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+        assert!(repo.write_session_open().unwrap().is_some());
     }
 
     #[test]

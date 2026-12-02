@@ -159,7 +159,9 @@ fn try_run(
             &repo,
             &store::ByteStore::new(db::data_dir(repo_path), true),
             crate::dedup_fs::now_millis(),
-        )?
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|err| crate::recovery_check::write_session_refused(&err))?
     {
         eprintln!("{report}");
     }

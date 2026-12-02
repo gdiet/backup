@@ -203,9 +203,12 @@ The previous session ended regularly, with a final sync and usually long before 
 Its data is therefore not read.
 
 **When it runs.** Automatically before the next write session on a possibly damaged repository
-starts, and as the command `dfs recovery-check`. A read-only operation does not run it and does not change the
-state. The write lock is held while it runs. After the check has run and has dealt with what it
-found (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)), it clears the flag.
+starts, and as the command `dfs recovery-check`. A read-only operation does not run it and does not
+change the state. The write lock is held while it runs. After the check has run and has dealt with
+what it found (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)), it clears the flag.
+It marks what it found only after it has read its last window. A stop before that, such as a
+Ctrl+C of the ingest that runs it, therefore ends the check between two windows without marking
+anything, and the flag stays set.
 
 **Deduplication before the check.** No write session starts before the check has run, so no
 deduplication can link to data that is still unchecked. This satisfies REQ-INTEGRITY-004 for

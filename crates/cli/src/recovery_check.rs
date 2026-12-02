@@ -5,6 +5,7 @@
 //! `dfs recovery-check`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::settle::{self, HASH_WIDTH};
 use crate::time_format::TimeDisplay;
@@ -22,25 +23,59 @@ pub(crate) struct CheckOutcome {
     pub events: Vec<db::DamageEvent>,
 }
 
+/// Why a check did not complete. The "write session open" flag stays set in both cases.
+#[derive(Debug)]
+pub(crate) enum CheckError {
+    /// The stop flag was set. The check ended before it marked anything.
+    Stopped,
+    /// Reading the store or the metadata failed.
+    Failed(String),
+}
+
+impl CheckError {
+    fn failed(err: impl std::fmt::Display) -> Self {
+        Self::Failed(err.to_string())
+    }
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => write!(
+                f,
+                "the recovery check stopped before it finished; it runs again before the next \
+                 write session"
+            ),
+            Self::Failed(err) => write!(f, "the recovery check failed: {err}"),
+        }
+    }
+}
+
 /// Runs the check if one is due, reading `window_bytes` at a time. `Ok(None)` when the flag is not
 /// set. A failed read of the store stops the check before anything is marked, and the flag stays
-/// set: a device that is gone again must not turn every chunk into damage.
+/// set: a device that is gone again must not turn every chunk into damage. `stop` ends the check
+/// before its next window in the same way, with [`CheckError::Stopped`].
 pub(crate) fn run_check(
     repo: &db::Repository,
     store: &store::ByteStore,
     now_millis: i64,
     window_bytes: u64,
-) -> Result<Option<CheckOutcome>, String> {
-    let Some(first_chunk_id) = repo.write_session_open().map_err(|err| err.to_string())? else {
+    stop: &AtomicBool,
+) -> Result<Option<CheckOutcome>, CheckError> {
+    let Some(first_chunk_id) = repo.write_session_open().map_err(CheckError::failed)? else {
         return Ok(None);
     };
     let mut outcome = CheckOutcome::default();
     let mut damaged = Vec::new();
     let mut below = None;
     loop {
+        // Nothing is marked before the last window was read, so stopping here is safe.
+        if stop.load(Ordering::SeqCst) {
+            return Err(CheckError::Stopped);
+        }
         let window = repo
             .recent_chunks(first_chunk_id, below, window_bytes)
-            .map_err(|err| err.to_string())?;
+            .map_err(CheckError::failed)?;
         let Some(oldest) = window.last() else {
             break;
         };
@@ -60,7 +95,7 @@ pub(crate) fn run_check(
     if !damaged.is_empty() {
         let empty_content_id = repo
             .find_or_create_content(0, &settle::empty_content_hash(), &[])
-            .map_err(|err| err.to_string())?;
+            .map_err(CheckError::failed)?;
         outcome.events = repo
             .record_damage(
                 &damaged,
@@ -68,21 +103,25 @@ pub(crate) fn run_check(
                 now_millis,
                 empty_content_id,
             )
-            .map_err(|err| err.to_string())?;
+            .map_err(CheckError::failed)?;
     }
-    repo.clear_write_session().map_err(|err| err.to_string())?;
+    repo.clear_write_session().map_err(CheckError::failed)?;
     Ok(Some(outcome))
 }
 
 /// Whether the bytes of `chunk` match its hash. Bytes missing from the store count as damage.
-fn is_intact(store: &store::ByteStore, chunk: &db::ChunkLocation) -> Result<bool, String> {
+fn is_intact(store: &store::ByteStore, chunk: &db::ChunkLocation) -> Result<bool, CheckError> {
     let mut hasher = blake3::Hasher::new();
     for &(start, stop) in &chunk.extents {
         let mut buf = vec![0u8; (stop - start) as usize];
         match store.read(start, &mut buf) {
             Ok(store::ReadIntegrity::Complete) => {}
             Ok(store::ReadIntegrity::Incomplete { .. }) => return Ok(false),
-            Err(err) => return Err(format!("could not read stored data: {err}")),
+            Err(err) => {
+                return Err(CheckError::Failed(format!(
+                    "could not read stored data: {err}"
+                )));
+            }
         }
         hasher.update(&buf);
     }
@@ -115,18 +154,22 @@ pub(crate) fn report(outcome: &CheckOutcome) -> String {
 }
 
 /// Runs the check that is due before a write session starts. Returns the report to show, `None`
-/// when no check was due. A failed check is an error: the write session must not start.
+/// when no check was due. A check that did not complete is an error: the write session must not
+/// start, and [`write_session_refused`] gives its message. `stop` ends the check early, see
+/// [`run_check`].
 pub(crate) fn run_before_write_session(
     repo: &db::Repository,
     store: &store::ByteStore,
     now_millis: i64,
-) -> Result<Option<String>, String> {
-    match run_check(repo, store, now_millis, WINDOW_BYTES) {
-        Ok(outcome) => Ok(outcome.as_ref().map(report)),
-        Err(err) => Err(format!(
-            "error: the recovery check failed: {err}. The write session did not start."
-        )),
-    }
+    stop: &AtomicBool,
+) -> Result<Option<String>, CheckError> {
+    run_check(repo, store, now_millis, WINDOW_BYTES, stop)
+        .map(|outcome| outcome.as_ref().map(report))
+}
+
+/// The error message of a write session that did not start because its check did not complete.
+pub(crate) fn write_session_refused(err: &CheckError) -> String {
+    format!("error: {err}. The write session did not start.")
 }
 
 fn try_run(repo_path: &Path, default_path_used: bool, now_millis: i64) -> Result<String, String> {
@@ -144,12 +187,20 @@ fn try_run(repo_path: &Path, default_path_used: bool, now_millis: i64) -> Result
     // The check changes the repository, so it holds the write lock (DESIGN-DURABILITY-005).
     let _write_lock = db::acquire_write_lock(repo_path).map_err(|err| format!("error: {err}"))?;
     let store = store::ByteStore::new(db::data_dir(repo_path), true);
-    match run_check(&repo, &store, now_millis, WINDOW_BYTES) {
+    // No Ctrl+C handler stops this check early: it marks everything at its end, so ending the
+    // process at once leaves the flag set, and the check runs again.
+    match run_check(
+        &repo,
+        &store,
+        now_millis,
+        WINDOW_BYTES,
+        &AtomicBool::new(false),
+    ) {
         Ok(Some(outcome)) => Ok(report(&outcome)),
         Ok(None) => {
             Ok("no recovery check is due: the last write session ended regularly".to_string())
         }
-        Err(err) => Err(format!("error: the recovery check failed: {err}")),
+        Err(err) => Err(format!("error: {err}")),
     }
 }
 
@@ -217,9 +268,9 @@ mod tests {
             store.sync().unwrap();
         }
 
-        fn check(&self) -> Result<Option<CheckOutcome>, String> {
+        fn check(&self) -> Result<Option<CheckOutcome>, CheckError> {
             let repo = db::open_repository(&self.root).unwrap();
-            run_check(&repo, &self.store(), NOW, WINDOW)
+            run_check(&repo, &self.store(), NOW, WINDOW, &AtomicBool::new(false))
         }
 
         fn flag(&self) -> Option<i64> {
@@ -362,7 +413,10 @@ mod tests {
         let err = f
             .check()
             .expect_err("an unreadable store must stop the check");
-        assert!(err.contains("could not read stored data"), "got: {err}");
+        assert!(
+            matches!(&err, CheckError::Failed(message) if message.contains("could not read stored data")),
+            "got: {err:?}"
+        );
         assert!(
             db::open_repository_read_only(&f.root)
                 .unwrap()
@@ -370,6 +424,22 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(f.flag().is_some());
+    }
+
+    #[test]
+    fn a_stop_ends_the_check_before_it_marks_anything() {
+        let f = Fixture::new();
+        let ranges = f.session(&["a", "b"], false);
+        f.damage(&ranges[1]);
+        let repo = db::open_repository(&f.root).unwrap();
+
+        let err = run_check(&repo, &f.store(), NOW, WINDOW, &AtomicBool::new(true))
+            .expect_err("a set stop flag must end the check");
+
+        assert!(matches!(err, CheckError::Stopped), "got: {err:?}");
+        assert!(repo.damage_events().unwrap().is_empty());
+        drop(repo);
         assert!(f.flag().is_some());
     }
 
