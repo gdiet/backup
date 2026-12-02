@@ -347,6 +347,10 @@ pub(crate) fn delete_unlinked_chunks(conn: &Connection) -> Result<u64, Error> {
         [],
         |row| row.get(0),
     )?;
+    // `content_chunks.chunk_id` references `chunks` without `ON DELETE CASCADE`. If `ref_count`
+    // ever drifted to 0 for a chunk that a content still links, this statement fails on that
+    // foreign key instead of deleting data that a file needs. That reference has to stay
+    // non-cascading.
     conn.execute("DELETE FROM chunks WHERE ref_count = 0", [])?;
     Ok(bytes as u64)
 }
@@ -739,6 +743,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(extents, vec![linked]);
+    }
+
+    #[test]
+    fn the_next_session_reuses_the_range_of_a_chunk_that_reclaim_freed() {
+        let (repo, dir) = repo();
+        repo.load_free_space().unwrap();
+        let (linked, _) = crate::test_chunk(&repo, 10, HASH_A).unwrap();
+        let (_, unlinked_ranges) = crate::test_chunk(&repo, 25, HASH_B).unwrap();
+        repo.find_or_create_content(10, CONTENT_HASH, &[linked])
+            .unwrap();
+        repo.reclaim(10_000, 0, false).unwrap();
+        drop(repo);
+
+        let repo = open_repository(&dir.path().join("repo")).unwrap();
+        repo.load_free_space().unwrap();
+
+        assert_eq!(repo.reserve_chunk_space(25).unwrap(), unlinked_ranges);
     }
 
     #[test]

@@ -1818,6 +1818,9 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// restore attempt against an unrelated or corrupt file fails with [`Error::InvalidBackup`], rather
 /// than destroying the live metadata store first and discovering the problem only afterward.
 ///
+/// Before the copy replaces anything, the chunks that no content of the backup links are deleted
+/// from it, and [`RestoreReport::unlinked_bytes`] reports the bytes they held.
+///
 /// Replaces `repo_root`'s database file with a copy of `backup_path` via a temp-file-then-rename
 /// (REQ-TREE-006-style atomicity - a failure partway through never leaves a half-written database
 /// in place), then removes any leftover `-wal`/`-shm` sidecar files next to it: those belong to the
@@ -1850,10 +1853,16 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreR
     temp_name.push(".dfs-restore-tmp");
     let temp_path = db_path.with_file_name(temp_name);
 
-    if let Err(err) = fs::copy(backup_path, &temp_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err.into());
-    }
+    let unlinked_bytes = match fs::copy(backup_path, &temp_path)
+        .map_err(Error::from)
+        .and_then(|_| free_unlinked_chunks_of(&temp_path))
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            remove_database_files(&temp_path);
+            return Err(err);
+        }
+    };
     fs::rename(&temp_path, &db_path)?;
 
     let mut wal_name = db_path.clone().into_os_string();
@@ -1866,7 +1875,35 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreR
     Ok(RestoreReport {
         replaced_session_open,
         restored_session_open,
+        unlinked_bytes,
     })
+}
+
+/// Frees the chunks that no content of the database at `path` links (DESIGN-STORE-009 in
+/// `docs/design/byte-store.md`).
+// A restored chunk row that no content links can describe bytes that a later write session
+// overwrote after it was freed. The deduplication lookup ignores `ref_count`, so a later import
+// would link that chunk and store a file with wrong bytes, unnoticed. Such a chunk belongs to no
+// file of the backup, so deleting it loses nothing. It runs on the copy before it replaces the
+// live database, so a failure leaves the live metadata untouched.
+fn free_unlinked_chunks_of(path: &Path) -> Result<u64, Error> {
+    let mut conn = Connection::open(path)?;
+    connection::configure_write_connection(&conn)?;
+    migrations::migrations().to_latest(&mut conn)?;
+    let tx = conn.transaction()?;
+    let bytes = content::delete_unlinked_chunks(&tx)?;
+    tx.commit()?;
+    Ok(bytes)
+}
+
+/// Removes the database file at `path` and its `-wal`/`-shm` sidecar files, ignoring failures.
+fn remove_database_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(name));
+    }
 }
 
 /// What [`restore_metadata`] replaced and restored, as far as the "write session open" flag goes
@@ -1878,6 +1915,9 @@ pub struct RestoreReport {
     pub replaced_session_open: Option<bool>,
     /// Whether the restored metadata has the flag set.
     pub restored_session_open: bool,
+    /// The bytes of stored data that no content of the restored metadata links, freed by the
+    /// restore (DESIGN-STORE-009 in `docs/design/byte-store.md`).
+    pub unlinked_bytes: u64,
 }
 
 /// Acquires `repo_root`'s repository-wide write lock, failing immediately (never blocking) if
@@ -2644,6 +2684,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restore_metadata_frees_the_chunks_that_no_content_of_the_backup_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        let (linked, _) = test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
+        // The chunk of a file whose import did not finish: no content links it.
+        test_chunk(&repo, 25, &[0xBB; 20]).unwrap();
+        repo.find_or_create_content(10, &[0xCC; 20], &[linked])
+            .unwrap();
+        let backup_path = dir.path().join("backup.sqlite3");
+        repo.backup_metadata(&backup_path).unwrap();
+        drop(repo);
+
+        let report = restore_metadata(&repo_root, &backup_path).unwrap();
+
+        assert_eq!(report.unlinked_bytes, 25);
+        let leftovers: Vec<_> = fs::read_dir(repo_root.join(META_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("dfs-restore-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "got: {leftovers:?}");
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.find_chunk(25, &[0xBB; 20]).unwrap(), None);
+        assert_eq!(repo.find_chunk(10, &[0xAA; 20]).unwrap(), Some(linked));
+    }
+
     /// Leaves the "write session open" flag of the repository at `repo_root` set, as an abrupt end does.
     fn leave_the_session_flag_set(repo_root: &Path) {
         let repo = open_repository(repo_root).unwrap();
@@ -2675,6 +2745,7 @@ mod tests {
             RestoreReport {
                 replaced_session_open: Some(true),
                 restored_session_open: false,
+                unlinked_bytes: 0,
             }
         );
         let report = restore_metadata(&repo_root, &open_backup).unwrap();
@@ -2683,6 +2754,7 @@ mod tests {
             RestoreReport {
                 replaced_session_open: Some(false),
                 restored_session_open: true,
+                unlinked_bytes: 0,
             }
         );
     }

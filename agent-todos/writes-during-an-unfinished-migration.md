@@ -19,8 +19,13 @@ them. The resumed migration then reads the new bytes as the old content and reco
 old file's name. The result is a file with wrong content and a matching hash, which no later check
 detects.
 
-`dfs reclaim` does not make this worse. It only deletes chunk rows that a resumed migration
-registers again.
+`dfs reclaim` makes this only marginally worse. The chunk rows of a file that the migration
+committed in the middle of that file protect their old store ranges from a write session. After a
+reclaim, those ranges are free too. The rest of that file and every content not migrated yet were
+never protected. A reclaim during a running migration also deletes such rows, because the
+migration does not take the write lock. The migration then fails with a database error, and a
+resumed run registers them again. The fix below should therefore also make the migration tool
+take the write lock, or make `dfs reclaim` refuse while a migration is unfinished.
 
 A possible fix, to be decided: every write session, and `dfs reclaim`, refuses to start while the
 migration progress tables (`migration_content_cache`, `migration_migrated`,

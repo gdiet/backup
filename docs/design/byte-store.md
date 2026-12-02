@@ -571,13 +571,24 @@ the bytes separately.
 
 **No write session may run meanwhile.** A running write session holds the chunks of its files in
 progress unlinked, and deleting them would leave a settled file without data. The caller holds the
-repository's write lock, so no other process writes. `Repository::reclaim` refuses to run while
-its own repository commits in groups.
+repository's write lock, so no write session of another process runs. `Repository::reclaim`
+refuses to run while its own repository commits in groups. A running migration from Scala does not
+take the write lock. A reclaim during a migration can delete chunk rows that the migration has
+committed but not linked yet. The migration then fails with a database error, and a resumed run
+registers the chunks again.
 
-**Damaged chunks are deleted as well.** A bulk purge keeps soft-deleted entries with damaged content,
-because they can hold the only intact parts of a file (DESIGN-INTEGRITY-004 in
+**Damaged chunks are deleted as well.** A bulk purge keeps soft-deleted entries with damaged
+content, because they can hold the only intact parts of a file (DESIGN-INTEGRITY-004 in
 [`damaged-data.md`](damaged-data.md)). An unlinked chunk belongs to no file, so there is nothing
-to keep it for. Its damage event stays, because that record does not refer to the chunk row.
+to keep it for. Damage events refer to contents, not to chunks, so deleting the chunk row loses no
+record.
+
+**A metadata restore deletes them too.** Once a reclaim has freed the range of an unlinked chunk, a
+later write session can overwrite it. A metadata backup taken before the reclaim still holds the
+chunk row. The deduplication lookup ignores `ref_count`, so after a restore of that backup, a later
+import would link the chunk and store a file with wrong bytes, unnoticed. `restore_metadata` in
+`crates/db/src/lib.rs` therefore deletes the unlinked chunks of the backup before the backup
+replaces the live metadata.
 
 **An interrupted migration is not affected.** A resumed migration registers a chunk again by its
 hash, so it finds the deleted chunk missing and records it once more at the same place.

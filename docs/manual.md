@@ -109,9 +109,9 @@ they were deleted. Through a read-write mount, an entry is recovered by moving i
 dfs reclaim --repository repo --min-age-days 30
 ```
 
-Space is freed only when soft-deleted entries are purged. `reclaim` purges every entry that has
-been soft-deleted for at least `--min-age-days`. The default is 0, which purges **every**
-soft-deleted entry immediately. A purged entry cannot be recovered.
+Space held by deleted files is freed only when their soft-deleted entries are purged. `reclaim`
+purges every entry that has been soft-deleted for at least `--min-age-days`. The default is 0,
+which purges **every** soft-deleted entry immediately. A purged entry cannot be recovered.
 
 `reclaim` also frees stored data that no file refers to. Such data is left behind by a file whose
 import did not finish, for example after a read error or a Ctrl+C. Until `reclaim` frees it, a

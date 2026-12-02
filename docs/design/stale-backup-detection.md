@@ -241,6 +241,10 @@ The check of a backup with counter value c:
 4. No overlap: **valid**. Otherwise: **invalid**, and the overlapping extents lead to the affected
    chunks, contents and live files of the backup.
 
+The check leaves out chunks that no content links. A restore deletes them from the backup in any
+case (DESIGN-STORE-009 in [`byte-store.md`](byte-store.md)), so an overwrite of their ranges
+affects nothing.
+
 The answer also reports the backup's "write session open" flag (DESIGN-DURABILITY-005), which tells
 whether the backup was taken from a clean repository.
 
