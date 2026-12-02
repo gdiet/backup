@@ -6,7 +6,7 @@ reviewer was a fresh Opus subagent. The findings are waiting for the developer's
 **Size**: small (each item), but no agent acts on this file before the developer has decided
 **Opened**: 2026-12-02, by a native Windows session (Desktop app)
 **Context**: commits `ad9ec764..7199a1b2` on `crash-recovery-requirements`;
-[`../docs/design/damaged-data.md`](../docs/design/damaged-data.md) (DESIGN-INTEGRITY-001 to -004)
+[`../../docs/design/damaged-data.md`](../../docs/design/damaged-data.md) (DESIGN-INTEGRITY-001 to -004)
 
 The reviewer's verdict was "Ready to merge: Yes", with no Critical and no Important findings. The
 executing agent kept every one of the nine Minor findings at Minor after re-grading them by their
@@ -79,4 +79,22 @@ the two missing tests (item 8), the group-mode one being the more valuable.
 
 ## Decision
 
-Pending: the developer decides per item whether to fix now, keep parked, or drop.
+2026-12-02: the developer decided to fix all nine findings now.
+
+## Done
+
+2026-12-02, native Windows session (Desktop app):
+
+- Item 1: `record_damage` checks, for the recovery check, that `empty_content_id` names a content
+  of length 0 with an intact hash, before anything changes. It fails with the new
+  `Error::NotTheEmptyContent`, or with `NoSuchContent` for a missing id. Commit `a65de369`.
+- Items 2 to 9: commit `a26d9bc6`.
+  - Item 6: `DamageEvent::content_id` is a plain `i64`, and `damage_events.content_id` is
+    `NOT NULL`. The comments say that a reclaimed id can be reused.
+  - Item 8: tests `one_call_records_every_content_and_sorts_an_entryless_one_last` (checked red
+    without the sort) and `record_damage_in_group_mode_becomes_visible_when_the_group_ends`.
+  - Items 2, 3, 4, 5 and 7: the docs, the module doc and the help text are corrected. The manual
+    says how a listed file is found under `[deleted]`.
+  - Item 9: a bullet in AGENTS.md "Verification Of Changes" asks for `--lib` (or `--bin dfs`) in
+    the `task-done` test command.
+- Full suite green on Windows (710 tests) and in WSL (722 tests, including `real_mount`).

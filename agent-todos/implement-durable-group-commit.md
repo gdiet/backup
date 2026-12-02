@@ -75,8 +75,8 @@ The measurements behind the design are in
      review and of every deferred finding.
   2. **Plan 2a, damaged data (done):** DESIGN-INTEGRITY-001 to -004. Commits `3e49b2ea` to
      `7199a1b2`. The final review found nothing Critical or Important. Its nine Minor findings
-     wait for the developer in
-     [`damaged-data-review-deferred-findings.md`](damaged-data-review-deferred-findings.md).
+     are fixed, see
+     [`done/damaged-data-review-deferred-findings.md`](done/damaged-data-review-deferred-findings.md).
   3. **Plan 2b:** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session flag,
      recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
      `dfs db-restore`.
