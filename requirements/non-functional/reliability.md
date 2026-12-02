@@ -105,17 +105,23 @@ source file again. A regular backup run therefore repairs the file without any e
 recovery check usually runs unattended, before a mount or an ingest, so its findings have to stay
 available after its output has scrolled away.
 
-### REQ-RELIABILITY-006: A full storage device is handled like an abrupt termination
+### REQ-RELIABILITY-006: A full storage device does not damage the repository
 Status: draft
 Importance: could
 
 A write that fails while the software is running, in particular because the storage device is full,
-leaves the repository in the same state an abrupt termination at that moment would leave: it is
-possibly damaged in the sense of REQ-RELIABILITY-003, and REQ-RELIABILITY-004 applies. The recovery
-check may need free space on the storage device. Until enough space is available, it reports what
-it needs instead of running, and the repository stays possibly damaged.
+fails the operation that made it. The repository stays consistent. Data written before stays
+intact, and nothing in the repository refers to the data that could not be written.
 
-Rationale: a full removable device is a common event during a large backup. Treating it with the
-same mechanism as an abrupt termination avoids a second, separately tested recovery path.
+Some file systems report a full device only when written data is made durable. A failure at that
+point leaves the repository in the same state an abrupt termination at that moment would leave: it
+is possibly damaged in the sense of REQ-RELIABILITY-003, and REQ-RELIABILITY-004 applies. The
+recovery check may need free space on the storage device. Until enough space is available, it
+reports what it needs instead of running, and the repository stays possibly damaged.
+
+Rationale: a full removable device is a common event during a large backup. A failed write changes
+nothing that the repository refers to, so a recovery check after it would find nothing to repair. A
+failure to make data durable can affect data written before as well. It therefore uses the same
+mechanism as an abrupt termination, which avoids a second, separately tested recovery path.
 REQ-INTEGRITY-004 in [`../functional/integrity.md`](../functional/integrity.md) already protects
 deduplication in this case. This requirement adds the clean recovery afterwards.

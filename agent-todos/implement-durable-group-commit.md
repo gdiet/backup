@@ -27,9 +27,12 @@ The developer approved the design on 2026-12-02. All decisions below are `Status
 
 The requirements behind them are draft requirements REQ-RELIABILITY-003 to -006,
 REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to -011. The developer wants to review and agree them
-later, once they have proven themselves during the design work. Two points for that review:
+later, once they have proven themselves during the design work. Points for that review:
 REQ-MAINTENANCE-007 is meant to become `superseded-by REQ-MAINTENANCE-009`, and the wording of
-REQ-RELIABILITY-004 promises more than a device that ignores flushes allows.
+REQ-RELIABILITY-004 promises more than a device that ignores flushes allows. REQ-RELIABILITY-006
+was narrowed on 2026-12-02, with the developer's agreement: a failed write leaves the repository
+consistent, and only a failed sync makes it possibly damaged, as DESIGN-DURABILITY-006 already
+decided.
 
 The measurements behind the design are in
 [`../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
