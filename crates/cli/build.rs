@@ -28,7 +28,9 @@ fn main() {
 fn git_info() -> Option<(String, String)> {
     let date = run_git(&["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d"])?;
     let mut hash = run_git(&["rev-parse", "--short=8", "HEAD"])?;
-    if !run_git(&["status", "--porcelain"])?.is_empty() {
+    // A plain `git status` may rewrite the index to refresh its cached file stats. The index is
+    // watched above, so that write would make cargo run this script once more on the next build.
+    if !run_git(&["--no-optional-locks", "status", "--porcelain"])?.is_empty() {
         hash.push_str("-modified");
     }
     Some((date, hash))
