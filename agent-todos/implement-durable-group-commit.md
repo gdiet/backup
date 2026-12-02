@@ -64,3 +64,18 @@ The measurements behind the design are in
 - **USB devices**, only at the end: the USB hard disk with a write cache for the mount acceptance
   measurement, and the USB stick and the USB hard disk with both removal policies for the unplug
   tests. Tell the developer in advance when they are needed.
+
+## Progress
+
+- **2026-12-02, Windows desktop session on julius: started, with the developer's agreement.** The
+  work is split into five plans. They are kept in `.local/plans/` on julius and are not committed:
+  1. **Plan 1, durable write path (done):** DESIGN-DURABILITY-001 to -004, steps 2 to 4 of the
+     order above, and the stopping and reporting part of DESIGN-DURABILITY-006. Commits
+     `5ab7ec50` to `ac2a9636` on `crash-recovery-requirements`, including the fixes of the final
+     review and of every deferred finding.
+  2. **Plan 2a, damaged data (written, not started):** DESIGN-INTEGRITY-001 to -003.
+  3. **Plan 2b:** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session flag,
+     recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
+     `dfs db-restore`.
+  4. **Plan 3:** DESIGN-MAINTENANCE-004 to -006.
+  5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.
