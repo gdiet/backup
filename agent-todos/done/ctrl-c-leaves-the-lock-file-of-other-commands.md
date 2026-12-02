@@ -29,3 +29,24 @@ To decide:
   gets the same behavior and the same exit code 130.
 - What a Ctrl+C in the middle of `dfs db-restore` does: the rename is atomic, but the copy before it
   is not, and a leftover `.dfs-restore-tmp` file next to the database is possible.
+
+## Decision
+
+2026-12-03, by the developer: do it ("die anderen geparkten todos"). The agent decided the open
+points as follows. One shared module installs the handler for every locking command. `dfs ingest`
+keeps its two-step behavior. Every other locking command, `dfs recovery-check` included, releases
+the lock and ends on the first Ctrl+C with exit code 130, because each of them changes the
+repository only in database transactions or, for `dfs db-restore`, by one rename.
+
+## Done
+
+2026-12-03, by a native Windows session (Desktop app), in commit `f661430e`: the module
+`crates/cli/src/interrupt.rs` and DESIGN-MAINTENANCE-007 in `docs/design/repository-locking.md`.
+Tests in that module fail when the release is disabled. A manual check on Linux (WSL): `SIGINT`
+during `dfs recovery-check` ended it with exit code 130 and left no lock file, and the next
+`dfs recovery-check` ran without `dfs unlock`.
+
+A Ctrl+C in the moment between the rename of `dfs db-restore` and its removal of the old `-wal` and
+`-shm` files is not covered. This is the same as a crash or the default Ctrl+C action at that
+moment, so this change does not make it worse. It is parked separately in
+`agent-todos/stale-sidecars-after-an-interrupted-db-restore.md`.
