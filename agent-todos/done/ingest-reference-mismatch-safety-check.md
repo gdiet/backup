@@ -9,7 +9,7 @@ own.
 threshold/override lives)
 **Opened**: 2026-08-31, by Claude Code on the web session (branch
 `claude/cloud-environment-tests-flwko1`)
-**Context**: REQ-INGEST-003 in [`../requirements/functional/ingest.md`](../requirements/functional/ingest.md)
+**Context**: REQ-INGEST-003 in [`../requirements/functional/ingest.md`](../../requirements/functional/ingest.md)
 (accelerated re-ingest via reference)
 
 REQ-INGEST-003 lets a caller supply an earlier backup as a reference so a same-named/same-size/

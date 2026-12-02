@@ -9,7 +9,7 @@ environment, so not doable from a native-Windows-without-Rust session.
 **Size**: medium
 **Opened**: 2026-08-31, by Claude Code on the web session (branch `mount-read-write`)
 **Context**: DESIGN-MOUNT-006/010 in
-[`../docs/design/mount-write-path.md`](../docs/design/mount-write-path.md);
+[`../docs/design/mount-write-path.md`](../../docs/design/mount-write-path.md);
 `crates/cli/src/settle_pool.rs`'s `JobPool::backlog_spilled_bytes()` (currently `#[allow(dead_code)]`
 with a pointer to this file); `crates/cli/src/dedup_fs.rs`'s `DedupFs::write`.
 

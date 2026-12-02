@@ -105,7 +105,7 @@ Status: idea
 Should there be a `dfs self-check` command that measures this environment's actual memory/
 threading behavior at runtime - e.g. the mount's dispatch-thread stack size and dispatch-pool-size
 assumptions a RAM-budget design relies on (see
-[`../developer-todos/ram-budget-and-backpressure-redesign.md`](../developer-todos/ram-budget-and-backpressure-redesign.md))
+[`../developer-todos/done/ram-budget-and-backpressure-redesign.md`](../developer-todos/done/ram-budget-and-backpressure-redesign.md))
 - and, where it finds a meaningful mismatch against what that design assumes, print actionable
 guidance on which CLI flags to pass to other commands (`mount` in particular) to compensate, not
 just "this looks wrong"? Raised alongside that RAM-budget design work; deliberately scoped narrow

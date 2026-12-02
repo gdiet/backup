@@ -98,7 +98,7 @@ measured. Its behavior may differ from the stick's in both points.
 
 ## Possible improvements
 
-Not decided. See `../../agent-todos/ingest-on-slow-removable-media.md`.
+Settled. See `../../agent-todos/done/ingest-on-slow-removable-media.md`.
 
 - Keep `meta/` on a fast local disk. This works today with a junction, but `dfs` has no option for
   it.

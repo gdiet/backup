@@ -8,8 +8,8 @@ unilaterally while reviewing.
 space reclamation)
 **Opened**: 2026-08-31, by Claude Code on the web session (branch
 `claude/cloud-environment-tests-flwko1`)
-**Context**: REQ-STORAGE-004 in [`../requirements/functional/storage.md`](../requirements/functional/storage.md)
-(space reclamation), REQ-TREE-002 in [`../requirements/functional/tree.md`](../requirements/functional/tree.md)
+**Context**: REQ-STORAGE-004 in [`../requirements/functional/storage.md`](../../requirements/functional/storage.md)
+(space reclamation), REQ-TREE-002 in [`../requirements/functional/tree.md`](../../requirements/functional/tree.md)
 (soft delete)
 
 REQ-STORAGE-004 says storage no longer referenced by any file can be reclaimed, but says nothing

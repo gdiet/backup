@@ -8,7 +8,7 @@ experiment patch below.
 
 ## Question
 
-`agent-todos/ingest-on-slow-removable-media.md` lists fewer database commits as a candidate. A
+`agent-todos/done/ingest-on-slow-removable-media.md` lists fewer database commits as a candidate. A
 small file causes at least three commits. Each commit appends several 4 KiB pages to the
 write-ahead log. How much does one transaction around the whole ingest save, as an upper bound for
 any group commit?

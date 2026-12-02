@@ -1,7 +1,7 @@
 # Bounding Memory Use When Settling Whole-File (Non-CDC) Content
 
 Open design question tracked from
-[`../../developer-todos/ingest-has-no-write-buffering-or-parallelism.md`](../../developer-todos/ingest-has-no-write-buffering-or-parallelism.md)'s
+[`../../developer-todos/done/ingest-has-no-write-buffering-or-parallelism.md`](../../developer-todos/done/ingest-has-no-write-buffering-or-parallelism.md)'s
 "core problem" section: `--whole-file` mode (REQ-STORAGE-003's non-CDC chunking strategy) currently
 holds an entire file's content in memory at once while settling it, with no bound tied to available
 memory. This affects `dfs ingest` and a mounted read-write session's own background settle job

@@ -10,7 +10,7 @@ does not establish a baseline.
 1.2 MB, and a small file is one chunk of its own size. On the USB2 stick, 10 MB writes ran clearly
 faster than 1.2 MB writes (see `2026-10-06-julius-ingest-on-usb2-stick.md`). If the external USB
 hard disk behaved the same way, a write buffer that merges chunk writes into larger blocks would be
-worth designing (candidate 3 in `../../agent-todos/ingest-on-slow-removable-media.md`).
+worth designing (candidate 3 in `../../agent-todos/done/ingest-on-slow-removable-media.md`).
 
 ## Setup
 

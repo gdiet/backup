@@ -102,7 +102,7 @@ any order. If chunk 105 is written but chunk 103 is still in flight, the waterma
 The write path (the settle step of ingest and of a mount) therefore keeps the set of chunk ids it is
 currently writing in memory. Writing the bytes before inserting the chunk row would make this
 simpler. That order change belongs to the question of larger ingest transactions in
-[`../../agent-todos/ingest-on-slow-removable-media.md`](../../agent-todos/ingest-on-slow-removable-media.md).
+[`../../agent-todos/done/ingest-on-slow-removable-media.md`](../../agent-todos/done/ingest-on-slow-removable-media.md).
 
 ## Not yet decided: automatic metadata backup
 

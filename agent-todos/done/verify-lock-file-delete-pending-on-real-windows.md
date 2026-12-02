@@ -7,7 +7,7 @@ target toolchain or real WinFSP/NTFS access.
 `verify-write-cache-sparse-file-on-real-windows.md`)
 **Opened**: 2026-08-31, by Claude Code on the web session (branch `mount-read-write`)
 **Context**: `crates/db/src/lock.rs`, DESIGN-MAINTENANCE-002 in
-[`../docs/design/repository-locking.md`](../docs/design/repository-locking.md)
+[`../docs/design/repository-locking.md`](../../docs/design/repository-locking.md)
 
 DESIGN-MAINTENANCE-002 has a release path delete the write-lock file while still holding its
 `flock`, immediately before the guard itself drops - relying on Rust's default Windows share mode

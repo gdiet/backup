@@ -7,7 +7,7 @@ around the whole ingest). The next step is a realistic group size, and that need
 **Size**: medium/large. **Do not start without talking to the developer first.**
 **Opened**: 2026-10-25, by the Linux/WSL2 session on `3327`
 **Context**: [`performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md)
-(results and method), [`ingest-on-slow-removable-media.md`](../ingest-on-slow-removable-media.md)
+(results and method), [`ingest-on-slow-removable-media.md`](ingest-on-slow-removable-media.md)
 (the candidate this belongs to), `REQ-RELIABILITY-001` and `REQ-RELIABILITY-002` in
 `requirements/non-functional/reliability.md`, `REQ-PERFORMANCE-007` in
 `requirements/non-functional/performance.md`, `Repository::migration_begin_batch` and

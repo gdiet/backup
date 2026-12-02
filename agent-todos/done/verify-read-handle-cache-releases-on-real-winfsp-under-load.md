@@ -7,7 +7,7 @@ access.
 `agent-todos/done/verify-lock-file-delete-pending-on-real-windows.md`)
 **Opened**: 2026-09-03, during a `write-cache` branch session (Linux container).
 **Context**: `crates/store/src/lib.rs`'s thread-local read handle cache, DESIGN-STORE-004 in
-[`../docs/design/byte-store.md`](../docs/design/byte-store.md) - specifically its "A shrinking
+[`../docs/design/byte-store.md`](../../docs/design/byte-store.md) - specifically its "A shrinking
 thread pool does not leak cached handles" section.
 
 DESIGN-STORE-004's read handle cache is a thread-local LRU of open file handles, dropped (closing

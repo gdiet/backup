@@ -9,7 +9,7 @@ checking (`scripts/build-windows-docker.sh`), which proves the code links but no
 `crates/mountfs/CLAUDE.md`/the `julius-winfsp-ssh` skill already document for this repo)
 **Opened**: 2026-08-31, by Claude Code on the web session (branch `mount-read-write`)
 **Context**: `crates/cli/src/write_cache.rs`'s `mark_sparse` (Windows branch), DESIGN-MOUNT-010 in
-[`../docs/design/mount-write-path.md`](../docs/design/mount-write-path.md)
+[`../docs/design/mount-write-path.md`](../../docs/design/mount-write-path.md)
 
 DESIGN-MOUNT-010 decided that a write cache's spillover temp file must be created sparse, so a
 scattered write pattern does not consume real disk space for the gaps between writes - automatic

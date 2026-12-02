@@ -6,7 +6,7 @@ alongside this one - a CLI-ergonomics feature idea, not something to add unilate
 **Size**: medium (a CLI syntax decision, plus it touches REQ-INGEST-001's target-path handling)
 **Opened**: 2026-08-31, by Claude Code on the web session (branch
 `claude/cloud-environment-tests-flwko1`)
-**Context**: REQ-INGEST-001 in [`../requirements/functional/ingest.md`](../requirements/functional/ingest.md)
+**Context**: REQ-INGEST-001 in [`../requirements/functional/ingest.md`](../../requirements/functional/ingest.md)
 
 Nothing in `requirements/functional/ingest.md` or `cli-commands.md` currently addresses target-path
 ergonomics for a scripted/scheduled ingest run beyond a plain literal path. Two small, low-cost
