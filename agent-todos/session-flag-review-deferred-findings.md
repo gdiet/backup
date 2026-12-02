@@ -74,3 +74,14 @@ the developer agreed:
   nothing then, and the flag stays set.
 - Finding 8: a manual check instead of an automated test. The agent checks Linux with `kill -INT`,
   and the developer checks Windows in a real console.
+
+## Progress
+
+2026-12-03, by a native Windows session (Desktop app): findings 1 to 7 are fixed in `6e86fade`,
+`40018b7a`, `c8da8c68`, `ec74a663` and `011e8565`.
+
+Finding 8, the manual check on Linux (WSL, `kill -INT` and `kill -TERM`): one signal ends with exit
+130, imports the files finished so far and closes the session. Two signals end at once with exit
+130. That check found that the second signal left the write lock file behind, fixed in `3b034fd7`
+and confirmed by a second run. The manual check on Windows in a real console is still open. Move
+this file to `done/` once it has passed.
