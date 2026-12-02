@@ -39,11 +39,18 @@ fn try_run(
     );
     // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
     // in `docs/design/durable-group-commit.md`).
-    if report.replaced_session_open == Some(true) {
-        message.push_str(
+    match report.replaced_session_open {
+        Some(true) => message.push_str(
             "\nnote: the replaced metadata had an open write session; its recovery check no \
              longer runs",
-        );
+        ),
+        Some(false) => {}
+        // An unreadable live database is the case in which a check may have been dropped
+        // unnoticed, so it is named.
+        None => message.push_str(
+            "\nnote: the replaced metadata could not be read; if it had an open write session, \
+             its recovery check no longer runs",
+        ),
     }
     if report.restored_session_open {
         message.push_str(
@@ -141,6 +148,30 @@ mod tests {
             message.contains(
                 "note: the replaced metadata had an open write session; its recovery check no \
                  longer runs"
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn try_run_notes_a_replaced_metadata_it_could_not_read() {
+        let (repo, dir) = setup();
+        let backup_path = dir.path().join("backup.sqlite3");
+        repo.backup_metadata(&backup_path).unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        for entry in std::fs::read_dir(db::meta_dir(&repo_root)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "sqlite3") {
+                std::fs::write(&path, b"not a database").unwrap();
+            }
+        }
+
+        let message = try_run(&repo_root, false, &backup_path).expect("restore must succeed");
+        assert!(
+            message.contains(
+                "note: the replaced metadata could not be read; if it had an open write session, \
+                 its recovery check no longer runs"
             ),
             "got: {message}"
         );

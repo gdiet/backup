@@ -146,8 +146,9 @@ Every other command that opens the repository prints a warning while the record 
 is also set while another process runs a write session, so the warning names both cases.
 
 `dfs db-restore` notes when the replaced metadata recorded an open write session. Its recovery check
-then no longer runs. It also notes when the restored metadata records one. The recovery check then
-runs before the next write session.
+then no longer runs. If the replaced metadata cannot be read, it notes that as well, because such a
+check may have been dropped. It also notes when the restored metadata records an open write
+session. The recovery check then runs before the next write session.
 
 ## Potentially dangerous options
 
