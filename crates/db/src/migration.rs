@@ -53,6 +53,18 @@ pub(crate) fn prepare(conn: &Connection) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// Whether a migration into this database has not finished: its progress tables still exist.
+pub(crate) fn unfinished(conn: &Connection) -> Result<bool, Error> {
+    let tables: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN {TABLE_NAMES}"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(tables > 0)
+}
+
 /// Drops the progress tables again.
 pub(crate) fn finish(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
@@ -226,7 +238,8 @@ mod tests {
             repo.migration_record_migrated(5, id).unwrap();
             repo.migration_commit_batch().unwrap();
         }
-        let repo = open_repository(&root).unwrap();
+        // Reopened the way the migration tool reopens an unfinished destination.
+        let repo = crate::open_repository_at(&crate::meta_dir(&root)).unwrap();
         let entry = repo.resolve_path("/a").unwrap().unwrap();
         assert_eq!(repo.migration_migrated_id(5).unwrap(), Some(entry.id));
     }
@@ -242,7 +255,7 @@ mod tests {
             repo.migration_record_migrated(5, id).unwrap();
             // Dropped without committing - what a killed process amounts to.
         }
-        let repo = open_repository(&root).unwrap();
+        let repo = crate::open_repository_at(&crate::meta_dir(&root)).unwrap();
         assert!(repo.resolve_path("/a").unwrap().is_none());
         assert_eq!(repo.migration_migrated_id(5).unwrap(), None);
     }

@@ -129,9 +129,15 @@ never leaves one without the other. Everything since the last commit is redone, 
 part of the work.
 
 While it runs, the working file `migrate-staging.db` stays in the repository root, and each
-destination keeps two bookkeeping tables. Both are removed automatically when the migration has
-finished. Do not delete them while a migration is unfinished. To start over completely, delete the `meta*` directories and
-`migrate-staging.db`, then run the command again.
+destination keeps its bookkeeping tables. Both are removed automatically when the migration has
+finished. Do not delete them while a migration is unfinished. To start over completely, delete the
+`meta*` directories and `migrate-staging.db`, then run the command again.
+
+Until the migration has finished, every command that changes the repository refuses it, for
+example `dfs ingest`, `dfs del`, `dfs reclaim` and a read-write mount. The old data that is not
+migrated yet would otherwise count as free space. Read-only commands such as `dfs stats`, `dfs list`
+and a read-only mount work meanwhile. With one chunk size, the migration also holds the repository's
+write lock while it runs.
 
 Migration time depends mostly on how fast the source disk reads, since all content is read once.
 Each additional chunk size adds computing time but no second read.

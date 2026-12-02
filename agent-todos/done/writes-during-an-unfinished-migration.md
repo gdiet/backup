@@ -32,3 +32,20 @@ migration progress tables (`migration_content_cache`, `migration_migrated`,
 `migration_damaged_content`) exist and the migration has not finished. Check first how the
 migration tool itself tells a finished destination from an unfinished one ("A destination whose
 tables are gone while its tree holds more than the root entry has been fully migrated").
+
+## Decision
+
+2026-12-03, by the developer: do it ("die anderen geparkten todos"). The agent chose one check in
+`open_repository` instead of one per command, so every command that changes the repository refuses
+an unfinished migration, and the migration tool takes the write lock with one target size.
+
+## Done
+
+2026-12-03, by a native Windows session (Desktop app): DESIGN-MIGRATION-009 in
+`docs/design/scala-migration-tool.md`. `open_repository` returns `Error::MigrationUnfinished` while
+the progress tables exist, and `adopt_repository` creates them together with the database. Tests:
+`open_repository_refuses_a_destination_whose_migration_has_not_finished`,
+`an_adopted_destination_counts_as_an_unfinished_migration` (`crates/db/src/lib.rs`) and
+`try_run_into_the_repository_metadata_refuses_while_another_process_holds_the_write_lock`
+(`crates/cli/src/migrate_scala_repo.rs`). Each failed before the change. `migration/from-scala.md`
+and DESIGN-STORE-009 in `docs/design/byte-store.md` describe the new behavior.

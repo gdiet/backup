@@ -182,6 +182,10 @@ pub enum Error {
     /// The operation commits on its own or needs the connection outside a transaction, so it is
     /// refused while the write session commits in groups (`Repository::begin_groups`).
     InGroupMode,
+    /// [`open_repository`] found a repository whose migration from Scala has not finished: the
+    /// migration's progress tables still exist (DESIGN-MIGRATION-009 in
+    /// `docs/design/scala-migration-tool.md`).
+    MigrationUnfinished(PathBuf),
     /// [`Repository::reclaim`] failed after it had already purged entries. Those purges are
     /// committed and stay done.
     ReclaimStopped {
@@ -343,6 +347,12 @@ impl std::fmt::Display for Error {
             Error::InGroupMode => write!(
                 f,
                 "this operation is not possible while a write session commits its changes in groups"
+            ),
+            Error::MigrationUnfinished(path) => write!(
+                f,
+                "the migration from Scala into the repository at {} has not finished; run `dfs \
+                 migrate-scala-repo` again to complete it. Read-only commands work meanwhile",
+                path.display()
             ),
             Error::ReclaimStopped {
                 purged,
@@ -1564,6 +1574,10 @@ fn adopt_repository_contents(
         "INSERT INTO repository_settings (id, cdc_target_size_bits, creation_time) VALUES (1, ?1, ?2)",
         (settings.cdc_target_size_bits(), settings.creation_time_millis()),
     )?;
+    // Until the migration has finished, `data/` holds old data that `chunk_extents` does not
+    // cover yet. The progress tables mark that from the first moment the database exists, so no
+    // write session can open it in between (DESIGN-MIGRATION-009).
+    migration::prepare(&conn)?;
     drop(conn);
 
     fs::rename(staging_meta, meta_dir)?;
@@ -1625,6 +1639,11 @@ pub fn open_repository(repo_root: &Path) -> Result<Repository, Error> {
     let mut conn = Connection::open(&db_path)?;
     connection::configure_write_connection(&conn)?;
     migrations::migrations().to_latest(&mut conn)?;
+    // Its free space would include the old data that the migration has not registered yet
+    // (DESIGN-MIGRATION-009 in `docs/design/scala-migration-tool.md`).
+    if migration::unfinished(&conn)? {
+        return Err(Error::MigrationUnfinished(repo_root.to_path_buf()));
+    }
 
     let settings = read_settings(&conn)?;
     Ok(Repository {
@@ -2718,6 +2737,53 @@ mod tests {
         assert!(
             repo.resolve_path("/after-backup").unwrap().is_none(),
             "an entry created after the backup was taken must not survive the restore"
+        );
+    }
+
+    /// A repository root whose `data/` exists, as the Scala migration tool finds it.
+    fn scala_repository_root(dir: &tempfile::TempDir) -> PathBuf {
+        let repo_root = dir.path().join("repo");
+        fs::create_dir_all(data_dir(&repo_root)).unwrap();
+        repo_root
+    }
+
+    #[test]
+    fn open_repository_refuses_a_destination_whose_migration_has_not_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = scala_repository_root(&dir);
+        adopt_repository(&repo_root, &meta_dir(&repo_root), settings()).unwrap();
+        let destination = open_repository_at(&meta_dir(&repo_root)).unwrap();
+        assert!(destination.migration_prepare().unwrap());
+        destination.mkdir(0, "migrated", 100).unwrap();
+        drop(destination);
+
+        let result = open_repository(&repo_root);
+
+        assert!(
+            matches!(result, Err(Error::MigrationUnfinished(_))),
+            "got: {:?}",
+            result.err()
+        );
+        open_repository_read_only(&repo_root).expect("reading stays possible");
+        open_repository_at(&meta_dir(&repo_root))
+            .unwrap()
+            .migration_finish()
+            .unwrap();
+        open_repository(&repo_root).expect("a finished migration opens");
+    }
+
+    #[test]
+    fn an_adopted_destination_counts_as_an_unfinished_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = scala_repository_root(&dir);
+
+        adopt_repository(&repo_root, &meta_dir(&repo_root), settings()).unwrap();
+
+        let result = open_repository(&repo_root);
+        assert!(
+            matches!(result, Err(Error::MigrationUnfinished(_))),
+            "got: {:?}",
+            result.err()
         );
     }
 

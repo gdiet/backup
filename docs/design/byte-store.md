@@ -572,10 +572,7 @@ the bytes separately.
 **No write session may run meanwhile.** A running write session holds the chunks of its files in
 progress unlinked, and deleting them would leave a settled file without data. The caller holds the
 repository's write lock, so no write session of another process runs. `Repository::reclaim`
-refuses to run while its own repository commits in groups. A running migration from Scala does not
-take the write lock. A reclaim during a migration can delete chunk rows that the migration has
-committed but not linked yet. The migration then fails with a database error, and a resumed run
-registers the chunks again.
+refuses to run while its own repository commits in groups.
 
 **Damaged chunks are deleted as well.** A bulk purge keeps soft-deleted entries with damaged
 content, because they can hold the only intact parts of a file (DESIGN-INTEGRITY-004 in
@@ -590,8 +587,10 @@ import would link the chunk and store a file with wrong bytes, unnoticed. `resto
 `crates/db/src/lib.rs` therefore deletes the unlinked chunks of the backup before the backup
 replaces the live metadata.
 
-**An interrupted migration is not affected.** A resumed migration registers a chunk again by its
-hash, so it finds the deleted chunk missing and records it once more at the same place.
+**An unfinished migration from Scala is not affected.** `dfs reclaim` refuses a repository whose
+migration has not finished (DESIGN-MIGRATION-009 in
+[`scala-migration-tool.md`](scala-migration-tool.md)), so it never deletes a chunk that the
+migration has committed but not linked yet.
 
 The step scans the whole `chunks` table, because no index covers `ref_count`. It runs only in this
 maintenance command, so the scan does not slow down any write.

@@ -22,6 +22,7 @@ fn try_run(
     staging: &Path,
     cdc_target_size_bits: &[u32],
     tolerate_missing_data: bool,
+    write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     if cdc_target_size_bits.is_empty() {
         return Err("error: at least one --cdc-target-size-bits value is required".to_string());
@@ -99,6 +100,20 @@ fn try_run(
         };
         destinations.push((meta_dir, repo));
     }
+
+    // With one target size, the destination is the repository's own metadata, which every other
+    // command opens. The write lock keeps the commands that do not open it through `db` out while
+    // the migration runs, `dfs db-restore` among them; the others refuse an unfinished migration
+    // anyway (DESIGN-MIGRATION-009 in `docs/design/scala-migration-tool.md`). Taken once the
+    // destination exists, because the lock file lives in it.
+    let _write_lock = if single {
+        Some(
+            crate::interrupt::hold_write_lock(repository, write_lock)
+                .map_err(|err| format!("error: {err}"))?,
+        )
+    } else {
+        None
+    };
 
     if !single {
         message.push_str(&format!(
@@ -282,12 +297,14 @@ pub fn run(
             &default_staging
         }
     };
+    let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repository,
         script,
         staging,
         cdc_target_size_bits,
         tolerate_missing_data,
+        &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
@@ -300,6 +317,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interrupt::LockSlot;
 
     #[test]
     fn default_staging_path_lives_inside_the_repository() {
@@ -337,9 +355,46 @@ CREATE CACHED TABLE "PUBLIC"."DATAENTRIES"(
     }
 
     #[test]
+    fn try_run_into_the_repository_metadata_refuses_while_another_process_holds_the_write_lock() {
+        let (_dir, repository, script, staging) = setup();
+        std::fs::write(&script, SCRIPT_WITH_UNREADABLE_CONTENT).unwrap();
+        // The first run creates the destination and stops in the content phase.
+        try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("dataId 5's bytes do not exist");
+        let _held = db::acquire_write_lock(&repository).unwrap();
+
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("another process holds the write lock");
+
+        assert!(message.contains("already locked"), "got: {message}");
+    }
+
+    #[test]
     fn try_run_builds_a_fresh_staging_database_and_reports_its_counts() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[20], false).unwrap();
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
         assert!(message.starts_with("Built"), "got: {message}");
         assert!(
             message.contains("1 tree entries, 0 data entries"),
@@ -376,8 +431,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
         let (_dir, repository, script, staging) = setup();
         std::fs::write(&script, SCRIPT_WITH_UNREADABLE_CONTENT).unwrap();
 
-        let first_error = try_run(&repository, &script, &staging, &[20], false)
-            .expect_err("phase 2 must fail - dataId 5's bytes do not actually exist");
+        let first_error = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("phase 2 must fail - dataId 5's bytes do not actually exist");
         assert!(first_error.contains("dataId 5"), "got: {first_error}");
         assert!(
             staging.exists(),
@@ -387,8 +449,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
         // A script that no longer exists must not matter the second time - a genuinely reused
         // import never needs to read it again.
         std::fs::remove_file(&script).unwrap();
-        let second_error = try_run(&repository, &script, &staging, &[20], false)
-            .expect_err("must still fail the same way");
+        let second_error = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must still fail the same way");
         assert!(second_error.contains("dataId 5"), "got: {second_error}");
     }
 
@@ -396,8 +465,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     fn try_run_reports_an_actionable_message_for_a_missing_script() {
         let (dir, repository, _script, staging) = setup();
         let missing = dir.path().join("does-not-exist.sql");
-        let message = try_run(&repository, &missing, &staging, &[20], false)
-            .expect_err("must fail - the script is missing");
+        let message = try_run(
+            &repository,
+            &missing,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - the script is missing");
         assert!(message.contains("does-not-exist.sql"), "got: {message}");
     }
 
@@ -406,8 +482,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
         let (_dir, repository, script, staging) = setup();
         std::fs::write(&script, SCRIPT_WITH_UNREADABLE_CONTENT).unwrap();
 
-        let message = try_run(&repository, &script, &staging, &[20], false)
-            .expect_err("dataId 5's bytes do not exist and nothing is tolerated");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("dataId 5's bytes do not exist and nothing is tolerated");
         assert!(message.contains("--tolerate-missing-data"), "{message}");
         assert!(message.contains("data/"), "{message}");
         assert!(message.contains("/b.txt"), "{message}");
@@ -418,8 +501,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
         let (_dir, repository, script, staging) = setup();
         std::fs::write(&script, SCRIPT_WITH_UNREADABLE_CONTENT).unwrap();
 
-        let message = try_run(&repository, &script, &staging, &[20], true)
-            .expect("the gap is tolerated, so the migration must complete");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            true,
+            &LockSlot::default(),
+        )
+        .expect("the gap is tolerated, so the migration must complete");
         assert!(message.contains("WARNING"), "{message}");
         assert!(message.contains("dataId 5"), "{message}");
         assert!(message.contains("/b.txt"), "{message}");
@@ -440,7 +530,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     #[test]
     fn try_run_writes_no_report_when_nothing_was_missing() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[20], true).unwrap();
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            true,
+            &LockSlot::default(),
+        )
+        .unwrap();
         assert!(!message.contains("WARNING"), "{message}");
         assert!(!repository.join("migrate-missing-data.txt").exists());
     }
@@ -448,7 +546,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     #[test]
     fn try_run_adopts_a_single_target_size_at_the_conventional_meta_location() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[18], false).unwrap();
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
         assert!(message.contains("Created metadata database"), "{message}");
         assert!(!message.contains("rename"), "{message}");
 
@@ -459,9 +565,25 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     #[test]
     fn try_run_reuses_an_already_adopted_destination_on_a_second_run() {
         let (_dir, repository, script, staging) = setup();
-        try_run(&repository, &script, &staging, &[18], false).unwrap();
+        try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
 
-        let message = try_run(&repository, &script, &staging, &[18], false).unwrap();
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
         assert!(
             message.contains("Reusing existing metadata database"),
             "{message}"
@@ -471,10 +593,25 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     #[test]
     fn try_run_rejects_a_mismatched_target_size_on_an_already_adopted_destination() {
         let (_dir, repository, script, staging) = setup();
-        try_run(&repository, &script, &staging, &[18], false).unwrap();
+        try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
 
-        let message = try_run(&repository, &script, &staging, &[20], false)
-            .expect_err("must fail - the existing destination was created with a different size");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - the existing destination was created with a different size");
         assert!(message.contains("18 bits"), "{message}");
         assert!(message.contains("20"), "{message}");
     }
@@ -482,7 +619,15 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
     #[test]
     fn try_run_adopts_several_target_sizes_at_distinguishable_locations_and_prints_a_rename_hint() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[18, 20], false).unwrap();
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18, 20],
+            false,
+            &LockSlot::default(),
+        )
+        .unwrap();
 
         assert!(!db::meta_dir(&repository).exists(), "{message}");
         db::open_repository_at(&repository.join("meta-18bit")).unwrap();
@@ -499,32 +644,60 @@ INSERT INTO "PUBLIC"."DATAENTRIES" VALUES
         std::fs::write(&script, SAMPLE_SCRIPT).unwrap();
         let staging = dir.path().join("staging.db");
 
-        let message = try_run(&repository, &script, &staging, &[20], false)
-            .expect_err("must fail - there is no data/ directory to adopt");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[20],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - there is no data/ directory to adopt");
         assert!(message.contains("data"), "{message}");
     }
 
     #[test]
     fn try_run_rejects_duplicate_target_size_values() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[18, 18], false)
-            .expect_err("must fail - 18 was given twice");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[18, 18],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - 18 was given twice");
         assert!(message.contains("more than once"), "{message}");
     }
 
     #[test]
     fn try_run_rejects_an_out_of_range_target_size_value() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[24], false)
-            .expect_err("must fail - 24 exceeds the 23-bit ceiling");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[24],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - 24 exceeds the 23-bit ceiling");
         assert!(message.contains("too large"), "{message}");
     }
 
     #[test]
     fn try_run_rejects_an_empty_target_size_list() {
         let (_dir, repository, script, staging) = setup();
-        let message = try_run(&repository, &script, &staging, &[], false)
-            .expect_err("must fail - none given");
+        let message = try_run(
+            &repository,
+            &script,
+            &staging,
+            &[],
+            false,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - none given");
         assert!(message.contains("at least one"), "{message}");
     }
 }

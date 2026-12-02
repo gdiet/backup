@@ -319,3 +319,35 @@ without the option.
 
 It is the simplest treatment and looks harmless, but it makes a real all-zero chunk and a gap
 indistinguishable in the deduplication index, with the consequences described above.
+
+## DESIGN-MIGRATION-009: No other command writes into an unfinished migration
+Status: implemented
+
+Until the content migration has finished, `data/` holds old data that `chunk_extents` does not
+cover yet. A write session builds its free space from `chunk_extents`, so it could write new chunks
+over old data that the migration has not read yet. The resumed migration would then record the new
+bytes as the old content. A purge or a reclaim in that state could also delete rows that the
+progress tables still point to, so that the resumed migration fails.
+
+The progress tables of DESIGN-MIGRATION-005 therefore mark an unfinished migration.
+`open_repository` refuses a database that still has them, with `Error::MigrationUnfinished`. Every
+command that changes the repository opens it that way, so all of them refuse. Read-only opens are
+not affected. The migration tool opens its destinations with `open_repository_at`, which does not
+check.
+`adopt_repository` creates the progress tables together with the database, so an interruption right
+after the adoption also counts as unfinished.
+
+With one target size, the migration tool also holds the repository's write lock while it runs
+(DESIGN-MAINTENANCE-001 in [`repository-locking.md`](repository-locking.md)). That keeps out the
+commands that do not open the database through `open_repository`, such as `dfs db-restore`. With
+several target sizes, no destination is at the conventional `meta/` location, so no other command
+reaches them.
+
+The check, the error and the extra step in `adopt_repository` are part of the temporary migration
+support and are removed together with it (DESIGN-MIGRATION-004).
+
+### Alternative considered and rejected: refusing only write sessions
+
+Would leave `dfs del --purge`, `dfs reclaim` and `dfs recovery-check` open. Each of them can delete
+or change rows that the progress tables point to. One check at the place where every changing
+command opens the repository covers all of them, and every later command as well.
