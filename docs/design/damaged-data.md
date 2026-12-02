@@ -13,7 +13,7 @@ the validity check of a metadata backup during a partial restore (DESIGN-MAINTEN
 repository records about damaged data and what it does with the files that use it.
 
 ## DESIGN-INTEGRITY-001: Damaged rows carry an extended hash
-Status: draft
+Status: decided
 
 A damaged chunk or content keeps its row. Its `hash` becomes 28 bytes long: the original 20 bytes,
 followed by the row's own id as 8 bytes, big-endian. The schema allows both widths:
@@ -69,7 +69,7 @@ A 19-byte hash would also never match a lookup. It loses part of the original ha
 unique either.
 
 ## DESIGN-INTEGRITY-002: Files with damaged recent data become placeholders, and every finding is recorded
-Status: draft
+Status: decided
 
 When the recovery check finds damaged chunks, it marks them and the contents that use them as in
 DESIGN-INTEGRITY-001. For every live file whose content is marked, by default:
@@ -93,7 +93,7 @@ The verification of REQ-INTEGRITY-001 marks damaged data in the same way, but le
 the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table.
 
 ## DESIGN-INTEGRITY-003: A reference ingest skips damaged content
-Status: draft
+Status: decided
 
 An ingest with a reference takes the content of a matching reference entry directly, without
 reading the source file and without a deduplication lookup. It therefore checks whether that

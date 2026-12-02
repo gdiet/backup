@@ -11,7 +11,7 @@ is on branch `spike/group-commit-sync` and is not merged.
 
 ## What is decided
 
-All decisions are `Status: draft` until the developer approves them:
+The developer approved the design on 2026-12-02. All decisions below are `Status: decided`:
 
 - [`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md):
   DESIGN-DURABILITY-001 to -007. Chunk bytes are durable before their row is committed, through a
@@ -36,8 +36,7 @@ The measurements behind the design are in
 
 ## How to start
 
-1. Confirm with the developer that the design is approved. Set the approved decisions to
-   `Status: decided`.
+1. Confirm with the developer before starting, as for any medium/large item.
 2. Write the implementation plan (the `superpowers:writing-plans` skill), in slices that each leave
    the repository working. A suggested order, to be checked while planning:
    1. The `v1` schema changes: `chunks.id` with `AUTOINCREMENT`, the extended hash width on `chunks`

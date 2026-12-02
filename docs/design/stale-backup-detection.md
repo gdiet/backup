@@ -144,7 +144,7 @@ The reasoning above about arming points and about bumping in the same transactio
 work remains correct for a counter. It is just no longer needed.
 
 ## DESIGN-MAINTENANCE-004: A record of overwritten store ranges, kept next to the store
-Status: draft
+Status: decided
 
 The repository keeps a record of which byte ranges of the store were overwritten, and when. A range
 is overwritten when bytes are written below the **high-water mark**, the highest store position
@@ -225,7 +225,7 @@ almost always reuses freed space. It also cannot name the affected files, which 
 needs.
 
 ## DESIGN-MAINTENANCE-005: The validity check
-Status: draft
+Status: decided
 
 The repository settings hold the **overwrite counter**: the highest sequence number of the record
 known to this metadata state. Every group commit writes the record's highest sequence number into
@@ -260,7 +260,7 @@ announcements continue from the record, not from the counter, and the next group
 counter again. The high-water mark stays in the record and does not move back.
 
 ## DESIGN-MAINTENANCE-006: Restoring a partly invalid backup
-Status: draft
+Status: decided
 
 A restore runs the validity check before it replaces anything. It accepts a maximum number of
 affected files, zero by default. A backup whose answer is "unknown" is restored only with an

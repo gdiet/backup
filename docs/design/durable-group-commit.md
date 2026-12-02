@@ -18,7 +18,7 @@ behind them are in
 [`../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
 
 ## DESIGN-DURABILITY-001: Chunk bytes are durable before their row is committed
-Status: draft
+Status: decided
 
 Every write session, ingest and read-write mount alike, keeps one transaction open at a time: the
 **group**. All database changes of the session go into the open group. A group ends with these
@@ -73,7 +73,7 @@ One commit per operation with a sync before each was measured on an emulated slo
 It is orders of magnitude too slow for REQ-RELIABILITY-002.
 
 ## DESIGN-DURABILITY-002: When a group ends
-Status: draft
+Status: decided
 
 A group ends at the first of these events:
 
@@ -91,7 +91,7 @@ shorter amount or time bound should therefore only be chosen after measuring it 
 The idle bound does not cost throughput, because it only applies when nothing is being written.
 
 ## DESIGN-DURABILITY-003: A sync never blocks the database connection
-Status: draft
+Status: decided
 
 A sync can take several seconds on a hard disk with a write cache. The measurements showed single
 syncs of seven to ten seconds. A mount must stay responsive during that time.
@@ -141,7 +141,7 @@ the first one, and then the commit runs. The second sync is not short on a devic
 cache, because the first sync can take long enough for hundreds of megabytes to arrive.
 
 ## DESIGN-DURABILITY-004: Freed space is durable before it is reused
-Status: draft
+Status: decided
 
 A purge or reclaim frees byte ranges in a commit. With `synchronous = NORMAL`, a commit becomes
 durable at the next WAL checkpoint, not at commit time. A later session could therefore reuse freed
@@ -160,7 +160,7 @@ checkpoint at the start of the next session is therefore enough. It costs one ch
 session.
 
 ## DESIGN-DURABILITY-005: Session state and the recovery check
-Status: draft
+Status: decided
 
 On a device that honours flush requests, DESIGN-DURABILITY-001 leaves nothing to repair after an
 abrupt termination. Not every device does: some USB bridges and cheap flash devices report a flush
@@ -211,7 +211,7 @@ deduplication can link to data that is still unchecked. This satisfies REQ-INTEG
 recently written data without any change to the deduplication lookups.
 
 ## DESIGN-DURABILITY-006: Failed writes and failed syncs
-Status: draft
+Status: decided
 
 **A failed chunk write** fails only its own file, as today. No chunk row exists for it yet, so
 nothing in the metadata refers to the bytes that could not be written. The group continues. The
@@ -237,7 +237,7 @@ The in-memory state of the session has to match the rolled-back database. The na
 Stopping the session after a rollback keeps this simple: nothing is written after the rollback.
 
 ## DESIGN-DURABILITY-007: How crash safety is tested
-Status: draft
+Status: decided
 
 Three levels, from cheap and automatic to manual:
 
