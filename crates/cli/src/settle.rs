@@ -14,6 +14,13 @@ use cdc::{Chunker, ChunkerConfig, ConfiguredChunker};
 /// (DESIGN-METADATA-007's "Hash width", `docs/design/metadata-schema-with-contents-table.md`).
 pub(crate) const HASH_WIDTH: usize = 20;
 
+/// The content hash of a zero-length file: what [`settle`] computes when it is fed nothing.
+pub(crate) fn empty_content_hash() -> [u8; HASH_WIDTH] {
+    let mut hash = [0u8; HASH_WIDTH];
+    blake3::Hasher::new().finalize_xof().fill(&mut hash);
+    hash
+}
+
 /// Read window used to stream a generation's content through the chunker - bounded so settling a
 /// large file never needs its complete byte stream in memory at once, unrelated to any chunk
 /// boundary (the chunker itself accepts calls of any size, and a chunk may span several windows).
@@ -251,6 +258,17 @@ mod tests {
         let content_id = settle(&repo, &store, 12, 0, |_, _| Ok(Vec::new()), |_| {}).unwrap();
         assert_eq!(repo.resolve_extents(content_id).unwrap(), Vec::new());
         assert_eq!(read_back(&repo, &store, content_id), Vec::new());
+    }
+
+    #[test]
+    fn the_empty_content_hash_finds_the_content_of_an_empty_file() {
+        let (repo, _rd, store, _sd) = repo_and_store();
+        let content_id = settle(&repo, &store, 12, 0, |_, _| Ok(Vec::new()), |_| {}).unwrap();
+        assert_eq!(
+            repo.find_or_create_content(0, &empty_content_hash(), &[])
+                .unwrap(),
+            content_id
+        );
     }
 
     #[test]

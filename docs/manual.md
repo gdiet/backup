@@ -106,6 +106,8 @@ soft-deleted entry immediately. A purged entry cannot be recovered.
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
 - `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
   lock that is still held.
+- `dfs damage-events` lists every file that a check found damaged, with the time, the check, what
+  was done to the file, and its path at that time. `--utc` shows the times in UTC.
 
 ## Potentially dangerous options
 

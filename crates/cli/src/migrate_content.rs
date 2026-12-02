@@ -491,14 +491,11 @@ fn resolve_content(
         .collect())
 }
 
-/// The `content_id` a genuinely zero-length file always dedups onto - the same content hash
-/// `crate::settle::settle` would compute for a zero-length file (a `blake3::Hasher` that was never
-/// fed anything), without needing that function's own windowed-read/store machinery, which a
-/// zero-length file never actually exercises.
+/// The `content_id` a genuinely zero-length file always dedups onto
+/// ([`crate::settle::empty_content_hash`]), without needing `crate::settle::settle`'s own
+/// windowed-read/store machinery, which a zero-length file never actually exercises.
 fn empty_content_id(repo: &db::Repository) -> Result<i64, MigrateContentError> {
-    let mut hash = [0u8; HASH_WIDTH];
-    blake3::Hasher::new().finalize_xof().fill(&mut hash);
-    Ok(repo.find_or_create_content(0, &hash, &[])?)
+    Ok(repo.find_or_create_content(0, &crate::settle::empty_content_hash(), &[])?)
 }
 
 /// Translates a logical byte range `[logical_start, logical_end)` - within the concatenation of

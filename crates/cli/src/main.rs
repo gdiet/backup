@@ -1,6 +1,7 @@
 mod backpressure;
 mod content_reader;
 mod create_repo;
+mod damage_events;
 mod dangerous_option;
 mod db_backup;
 mod db_compact;
@@ -334,6 +335,18 @@ enum Commands {
         #[arg(long)]
         repository: Option<PathBuf>,
     },
+    // REQ-RELIABILITY-005.
+    /// Lists every file that a check found damaged, and what was done to it.
+    DamageEvents {
+        /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
+        /// executable.
+        #[arg(long)]
+        repository: Option<PathBuf>,
+        #[command(flatten)]
+        read_only_medium: ReadOnlyMediumArgs,
+        #[command(flatten)]
+        utc: UtcArgs,
+    },
     // REQ-STORAGE-004.
     /// Bulk-purges every soft-deleted entry that has stayed soft-deleted for at least a
     /// caller-chosen minimum age, reclaiming the storage each purge frees along the way.
@@ -620,6 +633,20 @@ fn main() {
                 &repository,
                 default_path_used,
                 &path,
+                read_only_medium.assume_read_only_medium,
+                time_display(utc.utc),
+            );
+        }
+        Commands::DamageEvents {
+            repository,
+            read_only_medium,
+            utc,
+        } => {
+            let (repository, default_path_used) = resolve_repo_path(repository);
+            usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
+            damage_events::run(
+                &repository,
+                default_path_used,
                 read_only_medium.assume_read_only_medium,
                 time_display(utc.utc),
             );
