@@ -255,10 +255,10 @@ pub(crate) fn find(conn: &Connection, name_pattern: &str) -> Result<Vec<(String,
     Ok(results)
 }
 
-/// `id`'s own full path from the root, `/`-separated (e.g. `/a/b/c.txt`) - walks the live ancestor
-/// chain via `parent_id`, which is always unbroken up to the root for a live `id` (REQ-TREE-008: a
-/// live entry can never have a soft-deleted parent). `id == 0` (the root itself) yields `/`.
-fn full_path(conn: &Connection, id: i64) -> Result<String, Error> {
+/// `id`'s own full path from the root, `/`-separated (e.g. `/a/b/c.txt`) - walks the ancestor
+/// chain via `parent_id` by names, whether live or soft-deleted. The chain is always unbroken up to
+/// the root: a purge removes children before their parent. `id == 0` (the root itself) yields `/`.
+pub(crate) fn full_path(conn: &Connection, id: i64) -> Result<String, Error> {
     if id == 0 {
         return Ok("/".to_string());
     }
@@ -658,6 +658,42 @@ pub(crate) fn unlink_file(
     cache.invalidate(parent_id);
     touch(conn, parent_id, time_millis)?;
     Ok(())
+}
+
+/// Replaces the live file `entry_id` by a placeholder (DESIGN-INTEGRITY-002 in
+/// `docs/design/damaged-data.md`): soft-deletes it with `deleted_at = time_millis`, and inserts a
+/// live file with the same parent, name and modification time and the content `empty_content_id`.
+/// Leaves the parent's modification time alone, since the set of names does not change
+/// (REQ-TREE-005). Returns the placeholder's id.
+pub(crate) fn replace_with_placeholder(
+    conn: &Connection,
+    cache: &mut NameCache,
+    entry_id: i64,
+    time_millis: i64,
+    empty_content_id: i64,
+) -> Result<i64, Error> {
+    let (parent_id, name, time): (i64, String, i64) = conn
+        .query_row(
+            "SELECT parent_id, name, time FROM tree_entries \
+             WHERE id = ?1 AND deleted_at IS NULL AND kind = ?2",
+            params![entry_id, KIND_FILE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::NoSuchEntry(entry_id))?;
+    conn.execute(
+        "UPDATE tree_entries SET deleted_at = ?1 WHERE id = ?2",
+        params![time_millis, entry_id],
+    )?;
+    cache.invalidate(parent_id);
+    conn.execute(
+        "INSERT INTO tree_entries (parent_id, name, time, content_id, kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![parent_id, name, time, empty_content_id, KIND_FILE],
+    )?;
+    let id = conn.last_insert_rowid();
+    note_child_inserted(cache, parent_id, id, &name);
+    Ok(id)
 }
 
 /// `purge_deleted_entry`'s own result: how many descendants it purged alongside the entry itself

@@ -16,7 +16,7 @@ the validity check of a metadata backup during a partial restore (DESIGN-MAINTEN
 repository records about damaged data and what it does with the files that use it.
 
 ## DESIGN-INTEGRITY-001: Damaged rows carry an extended hash
-Status: decided
+Status: implemented
 
 A damaged chunk or content keeps its row. Its `hash` becomes 28 bytes long: the original 20 bytes,
 followed by the row's own id as 8 bytes, big-endian. The schema allows both widths:
@@ -41,6 +41,9 @@ The properties this gives:
 
 A content that uses a damaged chunk is marked damaged as well. Its hash describes the original
 file, which its chunks no longer reproduce, so whole-file deduplication must not link to it either.
+
+The marking lives in `crates/db/src/damage.rs`. A restore with `--verify` compares the bytes of a
+marked chunk against the original 20 bytes, so intact bytes pass.
 
 A possible later refinement, not part of this decision: once an intact copy of a damaged chunk has
 been stored again, the references to the damaged chunk could be moved to the intact one, which
@@ -92,6 +95,8 @@ replaces it together with the tree it describes.
 
 The verification of REQ-INTEGRITY-001 marks damaged data in the same way, but leaves the files in
 the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table.
+
+The placeholders and the table live in `crates/db/src/damage.rs` (`Repository::record_damage`).
 
 ### Alternative considered and rejected: a setting that keeps such files unchanged
 

@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Error;
+use crate::name_cache::NameCache;
+use crate::tree;
 
 /// The width of an intact `chunks.hash` or `contents.hash`.
 pub(crate) const HASH_WIDTH: usize = 20;
@@ -20,13 +22,6 @@ pub(crate) const DAMAGED_HASH_WIDTH: usize = HASH_WIDTH + 8;
 /// Marks every chunk in `chunk_ids` that is not marked yet, then every content that uses one of
 /// them and is not marked yet. Returns the ids of the contents this call marked, ascending.
 /// Unknown ids are skipped. Runs inside the caller's transaction.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Repository::record_damage, its caller, follows in the next commit"
-    )
-)]
 pub(crate) fn mark_chunks(conn: &Connection, chunk_ids: &[i64]) -> Result<Vec<i64>, Error> {
     for &chunk_id in chunk_ids {
         extend_hash(conn, "chunks", chunk_id)?;
@@ -65,13 +60,6 @@ pub(crate) fn is_content_damaged(conn: &Connection, content_id: i64) -> Result<b
 }
 
 /// Extends the hash of row `id` in `table` (`chunks` or `contents`) if it is not extended yet.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Repository::record_damage, its caller, follows in the next commit"
-    )
-)]
 fn extend_hash(conn: &Connection, table: &str, id: i64) -> Result<(), Error> {
     let hash: Option<Vec<u8>> = conn
         .query_row(
@@ -92,6 +80,160 @@ fn extend_hash(conn: &Connection, table: &str, id: i64) -> Result<(), Error> {
         params![id, hash],
     )?;
     Ok(())
+}
+
+/// Which check found damaged data (DESIGN-INTEGRITY-002). Stored as its discriminant in
+/// `damage_events.found_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageCheck {
+    /// The recovery check after an abrupt termination (REQ-RELIABILITY-004).
+    RecoveryCheck = 0,
+    /// The verification of REQ-INTEGRITY-001.
+    Verification = 1,
+}
+
+/// What was done with one tree entry whose content was found damaged (DESIGN-INTEGRITY-002).
+/// Stored as its discriminant in `damage_events.action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageAction {
+    /// The live entry was soft-deleted and a zero-byte placeholder took its place.
+    ReplacedByPlaceholder = 0,
+    /// The live entry stays in the tree unchanged.
+    KeptInTree = 1,
+    /// The entry was already soft-deleted and stays as it is.
+    AlreadyDeleted = 2,
+    /// No entry uses the damaged content.
+    NoEntry = 3,
+}
+
+/// One row of the lasting record of damage findings (REQ-RELIABILITY-005).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamageEvent {
+    pub time_millis: i64,
+    pub found_by: DamageCheck,
+    pub action: DamageAction,
+    /// The entry's repository path at the time of the finding. `None` for
+    /// [`DamageAction::NoEntry`].
+    pub path: Option<String>,
+    /// The damaged content. A record only: the content may be reclaimed later.
+    pub content_id: Option<i64>,
+}
+
+impl DamageCheck {
+    fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::RecoveryCheck),
+            1 => Some(Self::Verification),
+            _ => None,
+        }
+    }
+}
+
+impl DamageAction {
+    fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::ReplacedByPlaceholder),
+            1 => Some(Self::KeptInTree),
+            2 => Some(Self::AlreadyDeleted),
+            3 => Some(Self::NoEntry),
+            _ => None,
+        }
+    }
+}
+
+/// Marks `chunk_ids` damaged ([`mark_chunks`]) and deals with every entry that uses a content this
+/// marked (DESIGN-INTEGRITY-002): a live entry becomes a placeholder with content
+/// `empty_content_id` if the recovery check found the damage, and stays in the tree otherwise. A
+/// soft-deleted entry stays as it is. Records one event per entry, or one event without a path for
+/// a content no entry uses, and returns the events ordered by path. Already marked chunks record
+/// nothing. Runs inside the caller's transaction.
+pub(crate) fn record_damage(
+    conn: &Connection,
+    cache: &mut NameCache,
+    chunk_ids: &[i64],
+    found_by: DamageCheck,
+    time_millis: i64,
+    empty_content_id: i64,
+) -> Result<Vec<DamageEvent>, Error> {
+    let mut events = Vec::new();
+    for content_id in mark_chunks(conn, chunk_ids)? {
+        let entries: Vec<(i64, bool)> = conn
+            .prepare(
+                "SELECT id, deleted_at IS NOT NULL FROM tree_entries \
+                 WHERE content_id = ?1 ORDER BY id",
+            )?
+            .query_map(params![content_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if entries.is_empty() {
+            events.push(DamageEvent {
+                time_millis,
+                found_by,
+                action: DamageAction::NoEntry,
+                path: None,
+                content_id: Some(content_id),
+            });
+        }
+        for (entry_id, soft_deleted) in entries {
+            let path = tree::full_path(conn, entry_id)?;
+            let action = if soft_deleted {
+                DamageAction::AlreadyDeleted
+            } else if found_by == DamageCheck::RecoveryCheck {
+                tree::replace_with_placeholder(
+                    conn,
+                    cache,
+                    entry_id,
+                    time_millis,
+                    empty_content_id,
+                )?;
+                DamageAction::ReplacedByPlaceholder
+            } else {
+                DamageAction::KeptInTree
+            };
+            events.push(DamageEvent {
+                time_millis,
+                found_by,
+                action,
+                path: Some(path),
+                content_id: Some(content_id),
+            });
+        }
+    }
+    // Events without a path sort last.
+    events.sort_by(|a, b| (a.path.is_none(), &a.path).cmp(&(b.path.is_none(), &b.path)));
+    let mut insert = conn.prepare(
+        "INSERT INTO damage_events (time, found_by, action, path, content_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for event in &events {
+        insert.execute(params![
+            event.time_millis,
+            event.found_by as i64,
+            event.action as i64,
+            event.path,
+            event.content_id
+        ])?;
+    }
+    Ok(events)
+}
+
+/// Every recorded damage event, in the order it was recorded.
+pub(crate) fn damage_events(conn: &Connection) -> Result<Vec<DamageEvent>, Error> {
+    conn.prepare("SELECT time, found_by, action, path, content_id FROM damage_events ORDER BY id")?
+        .query_map([], |row| {
+            let found_by: i64 = row.get(1)?;
+            let action: i64 = row.get(2)?;
+            Ok(DamageEvent {
+                time_millis: row.get(0)?,
+                found_by: DamageCheck::from_code(found_by)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, found_by))?,
+                action: DamageAction::from_code(action)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, action))?,
+                path: row.get(3)?,
+                content_id: row.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -257,5 +399,199 @@ mod tests {
             repo.is_content_damaged(42),
             Err(crate::Error::NoSuchContent(42))
         ));
+    }
+
+    /// A file at `parent_id/name` with its own one-chunk content; returns `(entry, chunk,
+    /// content)`. `tag` keeps the hashes of different files apart.
+    fn file(repo: &crate::Repository, parent_id: i64, name: &str, tag: u8) -> (i64, i64, i64) {
+        let (chunk, _) = crate::test_chunk(repo, 10, &[tag; 20]).unwrap();
+        let content = repo
+            .find_or_create_content(10, &[tag ^ 0xFF; 20], &[chunk])
+            .unwrap();
+        let entry = repo.settle_file(parent_id, name, 100, content).unwrap();
+        (entry, chunk, content)
+    }
+
+    fn empty_content(repo: &crate::Repository) -> i64 {
+        repo.find_or_create_content(0, &[0x00; 20], &[]).unwrap()
+    }
+
+    fn event(
+        found_by: DamageCheck,
+        action: DamageAction,
+        path: Option<&str>,
+        content_id: i64,
+        time_millis: i64,
+    ) -> DamageEvent {
+        DamageEvent {
+            time_millis,
+            found_by,
+            action,
+            path: path.map(str::to_string),
+            content_id: Some(content_id),
+        }
+    }
+
+    #[test]
+    fn a_live_file_with_damaged_content_becomes_a_placeholder() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let d = repo.mkdir(0, "d", 50).unwrap();
+        let (original, chunk, content) = file(&repo, d, "a.txt", 0x11);
+        let d_time = repo.entry_by_id(d).unwrap().unwrap().time_millis;
+
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        let placeholder = repo.resolve_path("/d/a.txt").unwrap().unwrap();
+        assert_ne!(placeholder.id, original);
+        assert_eq!(placeholder.kind, crate::EntryKind::File);
+        assert_eq!(placeholder.size, 0);
+        assert_eq!(placeholder.time_millis, 100);
+        assert_eq!(placeholder.content_id, Some(empty));
+        let deleted = repo.deleted_entry_by_id(original).unwrap().unwrap();
+        assert_eq!(deleted.deleted_at, 500);
+        assert_eq!(deleted.entry.content_id, Some(content));
+        assert_eq!(repo.entry_by_id(d).unwrap().unwrap().time_millis, d_time);
+        assert_eq!(
+            events,
+            vec![event(
+                DamageCheck::RecoveryCheck,
+                DamageAction::ReplacedByPlaceholder,
+                Some("/d/a.txt"),
+                content,
+                500
+            )]
+        );
+        assert_eq!(repo.damage_events().unwrap(), events);
+    }
+
+    #[test]
+    fn every_entry_of_a_damaged_content_is_recorded() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (a, chunk, content) = file(&repo, 0, "a", 0x22);
+        let b = repo.settle_file(0, "b", 100, content).unwrap();
+        let x = repo.mkdir(0, "x", 100).unwrap();
+        let c = repo.settle_file(x, "c", 100, content).unwrap();
+        repo.unlink_file(b, 200).unwrap();
+        repo.unlink_file(c, 200).unwrap();
+        repo.rmdir(x, 200).unwrap();
+
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        assert!(repo.deleted_entry_by_id(a).unwrap().is_some());
+        let expected = vec![
+            event(
+                DamageCheck::RecoveryCheck,
+                DamageAction::ReplacedByPlaceholder,
+                Some("/a"),
+                content,
+                500,
+            ),
+            event(
+                DamageCheck::RecoveryCheck,
+                DamageAction::AlreadyDeleted,
+                Some("/b"),
+                content,
+                500,
+            ),
+            event(
+                DamageCheck::RecoveryCheck,
+                DamageAction::AlreadyDeleted,
+                Some("/x/c"),
+                content,
+                500,
+            ),
+        ];
+        assert_eq!(events, expected);
+        assert_eq!(repo.damage_events().unwrap(), expected);
+    }
+
+    #[test]
+    fn the_verification_never_creates_placeholders() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (a, chunk, content) = file(&repo, 0, "a", 0x33);
+
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::Verification, 500, empty)
+            .unwrap();
+
+        let live = repo.resolve_path("/a").unwrap().unwrap();
+        assert_eq!(live.id, a);
+        assert_eq!(live.content_id, Some(content));
+        assert_eq!(
+            events,
+            vec![event(
+                DamageCheck::Verification,
+                DamageAction::KeptInTree,
+                Some("/a"),
+                content,
+                500
+            )]
+        );
+    }
+
+    #[test]
+    fn a_damaged_content_without_entries_is_recorded_once() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (chunk, _) = crate::test_chunk(&repo, 10, &[0x44; 20]).unwrap();
+        let content = repo
+            .find_or_create_content(10, &[0x45; 20], &[chunk])
+            .unwrap();
+
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![event(
+                DamageCheck::RecoveryCheck,
+                DamageAction::NoEntry,
+                None,
+                content,
+                500
+            )]
+        );
+    }
+
+    #[test]
+    fn an_already_marked_chunk_records_nothing() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (_, chunk, _) = file(&repo, 0, "a", 0x55);
+        let first = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        let second = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 600, empty)
+            .unwrap();
+
+        assert_eq!(second, Vec::new());
+        assert_eq!(repo.damage_events().unwrap(), first);
+    }
+
+    #[test]
+    fn damage_events_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
+        let events = {
+            let repo = open_repository(&repo_root).unwrap();
+            let empty = empty_content(&repo);
+            let (_, chunk, _) = file(&repo, 0, "a", 0x66);
+            repo.record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+                .unwrap()
+        };
+
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.damage_events().unwrap(), events);
     }
 }

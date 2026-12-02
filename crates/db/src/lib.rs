@@ -30,6 +30,7 @@ use std::time::Instant;
 use rusqlite::{Connection, OpenFlags, params};
 
 pub use content::ChunkLocation;
+pub use damage::{DamageAction, DamageCheck, DamageEvent};
 pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
 pub use settings::RepositorySettings;
@@ -1152,6 +1153,37 @@ impl Repository {
     /// (REQ-INTEGRITY-004). An unknown id is [`Error::NoSuchContent`].
     pub fn is_content_damaged(&self, content_id: i64) -> Result<bool, Error> {
         self.with_connection(|conn, _cache| damage::is_content_damaged(conn, content_id))
+    }
+
+    /// Marks the chunks `chunk_ids` damaged, together with every content that uses one of them,
+    /// and deals with the files that use such a content, in one transaction (DESIGN-INTEGRITY-001
+    /// and -002 in `docs/design/damaged-data.md`). If `found_by` is the recovery check, a live file
+    /// is replaced by a zero-byte placeholder with the content `empty_content_id`, and the original
+    /// is soft-deleted at `time_millis`. Otherwise it stays in the tree unchanged. Every finding is
+    /// recorded as a [`DamageEvent`]. Returns this call's events, ordered by path. Chunks that are
+    /// already marked record nothing.
+    pub fn record_damage(
+        &self,
+        chunk_ids: &[i64],
+        found_by: DamageCheck,
+        time_millis: i64,
+        empty_content_id: i64,
+    ) -> Result<Vec<DamageEvent>, Error> {
+        self.with_transaction(|conn, cache| {
+            damage::record_damage(
+                conn,
+                cache,
+                chunk_ids,
+                found_by,
+                time_millis,
+                empty_content_id,
+            )
+        })
+    }
+
+    /// Every recorded [`DamageEvent`], in the order it was recorded (REQ-RELIABILITY-005).
+    pub fn damage_events(&self) -> Result<Vec<DamageEvent>, Error> {
+        self.with_connection(|conn, _cache| damage::damage_events(conn))
     }
 
     /// Sets `id`'s own modification time (REQ-MOUNT-003's `utimens`).

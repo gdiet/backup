@@ -450,7 +450,8 @@ fn read_chunk(
         hasher.update(&data);
         let mut computed = [0u8; HASH_WIDTH];
         hasher.finalize_xof().fill(&mut computed);
-        if computed.as_slice() != chunk.hash.as_slice() {
+        // A chunk marked damaged keeps its original hash as a prefix (DESIGN-INTEGRITY-001).
+        if computed.as_slice() != chunk.original_hash() {
             return if best_effort {
                 Ok((
                     data,
@@ -771,6 +772,46 @@ mod tests {
         .expect("must succeed - the content genuinely matches its recorded hash");
         assert!(message.contains("restored 1 file"));
         assert!(!message.contains("warning"));
+    }
+
+    #[test]
+    fn verify_accepts_a_marked_chunk_whose_bytes_are_intact() {
+        // A chunk can be marked damaged after a transient read error while its bytes are intact.
+        // Verification then compares against the original hash, not the extended one
+        // (DESIGN-INTEGRITY-001).
+        let (repo, repo_dir, store, target_dir) = setup();
+        create_file(&repo, &store, 0, "a.txt", b"hello world");
+        let chunk_id = repo
+            .find_chunk(11, &real_hash(b"hello world"))
+            .unwrap()
+            .expect("the chunk was just stored");
+        let content_id = repo
+            .resolve_path("/a.txt")
+            .unwrap()
+            .and_then(|entry| entry.content_id)
+            .expect("the file was just stored");
+        // The verification keeps the file in the tree, so no placeholder content is needed.
+        repo.record_damage(&[chunk_id], db::DamageCheck::Verification, 500, content_id)
+            .unwrap();
+        drop(repo);
+        drop(store);
+        let repo_root = repo_dir.path().join("repo");
+
+        let message = try_run(
+            &repo_root,
+            false,
+            &["/a.txt".to_string()],
+            target_dir.path(),
+            opts(false, true, false),
+            false,
+            TimeDisplay::Utc,
+        )
+        .expect("intact bytes must pass verification");
+        assert!(!message.contains("hash"), "got: {message}");
+        assert_eq!(
+            fs::read(target_dir.path().join("a.txt")).unwrap(),
+            b"hello world"
+        );
     }
 
     #[test]
