@@ -1,26 +1,25 @@
-//! The final store sync of a write session (DESIGN-STORE-008 in `docs/design/byte-store.md`).
-
-use std::io;
+//! The end of a write session: its last group end, with the final store sync (DESIGN-DURABILITY-001
+//! in `docs/design/durable-group-commit.md`).
 
 /// Combines a write session's own result, a message for the user either way, with the result of
-/// its final `store::ByteStore::sync`. A failed sync turns the result into an error, but the
-/// session's own message is kept in front of the sync failure, because it can carry warnings the
-/// user still needs, such as the source items an ingest skipped.
+/// ending its last group. A failure there turns the result into an error, but the session's own
+/// message is kept in front of that failure, because it can carry warnings the user still needs,
+/// such as the source items an ingest skipped.
 pub(crate) fn finish_session(
     result: Result<String, String>,
-    sync_result: io::Result<()>,
+    session_end: Result<(), db::Error>,
 ) -> Result<String, String> {
-    let Err(err) = sync_result else {
+    let Err(err) = session_end else {
         return result;
     };
-    let sync_error = format!("error: could not flush stored data to the storage device: {err}");
+    let end_error = format!("error: {err}");
     let message = match result {
         Ok(message) | Err(message) => message,
     };
     if message.is_empty() {
-        Err(sync_error)
+        Err(end_error)
     } else {
-        Err(format!("{message}\n{sync_error}"))
+        Err(format!("{message}\n{end_error}"))
     }
 }
 
@@ -30,8 +29,10 @@ mod tests {
 
     const SYNC_ERROR: &str = "error: could not flush stored data to the storage device: disk gone";
 
-    fn sync_failed() -> io::Result<()> {
-        Err(io::Error::other("disk gone"))
+    fn sync_failed() -> Result<(), db::Error> {
+        Err(db::Error::GroupSyncFailed(std::io::Error::other(
+            "disk gone",
+        )))
     }
 
     #[test]

@@ -329,6 +329,11 @@ fn strip_root_segment<'a>(trimmed: &'a str, segment: &str) -> Option<&'a str> {
 }
 
 impl DedupFs {
+    /// The repository this filesystem reads and writes, shared with the session's group committer.
+    pub fn repository(&self) -> Arc<db::Repository> {
+        Arc::clone(&self.repo)
+    }
+
     /// Resolves `path` against DESIGN-MOUNT-020's synthetic root folders and, beneath them,
     /// REQ-TREE-009's own addressing (`crate::deleted::resolve_within`) - or, outside either
     /// folder, plain live resolution, exactly as if neither existed. A real, live root-level entry

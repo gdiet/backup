@@ -11,6 +11,7 @@ mod deleted;
 mod entry_format;
 mod failure_log;
 mod find;
+mod group_commit;
 mod ignore_rules;
 mod ingest;
 mod list;

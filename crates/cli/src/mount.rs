@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::dedup_fs::{DedupFs, Tuning};
+use crate::group_commit::GroupCommitter;
 
 /// Database-connection-opening knobs `try_run` itself consumes, entirely before `DedupFs::new`
 /// (and thus `Tuning`, which that constructor needs) ever comes into play. Bundled into their own
@@ -209,6 +210,21 @@ fn try_run(
         tuning,
     )
     .map_err(|err| format!("error: {err}"))?;
+    // Every change of a read-write session enters a group that is committed only after a store
+    // sync (DESIGN-DURABILITY-001 in `docs/design/durable-group-commit.md`).
+    let committer = if read_write {
+        let store = Arc::clone(&store);
+        Some(
+            GroupCommitter::start(
+                fs.repository(),
+                Arc::new(move || store.sync()),
+                db::GroupBounds::DEFAULT,
+            )
+            .map_err(|err| format!("error: {err}"))?,
+        )
+    } else {
+        None
+    };
     for (option, consequence) in &warnings {
         crate::dangerous_option::warn(option, consequence);
     }
@@ -224,14 +240,14 @@ fn try_run(
         eprintln!("{summary}");
     }
     let mount_result = mount_result.map_err(|err| format!("mount failed: {err}"));
-    if !read_write {
+    let Some(committer) = committer else {
         return mount_result;
-    }
+    };
     // Both backends drop the filesystem, and with it the settle pool, which joins its workers,
     // before `mountfs::mount` returns. Every write into the store has therefore returned, and the
-    // sync makes all of them durable (DESIGN-STORE-008 in `docs/design/byte-store.md`).
-    // A successful mount has no message of its own.
-    crate::session_sync::finish_session(mount_result.map(|()| String::new()), store.sync())
+    // sync of the last group makes all of them durable (DESIGN-STORE-008 in
+    // `docs/design/byte-store.md`). A successful mount has no message of its own.
+    crate::session_sync::finish_session(mount_result.map(|()| String::new()), committer.finish())
         .map(|_| ())
 }
 

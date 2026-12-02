@@ -16,6 +16,7 @@ use std::time::UNIX_EPOCH;
 
 use time::OffsetDateTime;
 
+use crate::group_commit::GroupCommitter;
 use crate::ignore_rules::{self, BackupIgnore, EffectiveRules};
 use crate::ram_budget::{self, DispatchPool};
 use crate::session_sync;
@@ -239,6 +240,17 @@ fn try_run(
     let store = store::ByteStore::new(db::data_dir(repo_path), false);
     let repo = Arc::new(repo);
     let store = Arc::new(store);
+    // Every change of this run enters a group that is committed only after a store sync
+    // (DESIGN-DURABILITY-001 in `docs/design/durable-group-commit.md`).
+    let committer = GroupCommitter::start(
+        Arc::clone(&repo),
+        {
+            let store = Arc::clone(&store);
+            Arc::new(move || store.sync())
+        },
+        db::GroupBounds::DEFAULT,
+    )
+    .map_err(|err| format!("error: {err}"))?;
     let pool = FileJobPool::new(
         worker_count,
         PoolCtx {
@@ -251,11 +263,12 @@ fn try_run(
         repo: Arc::clone(&repo),
         pool,
     };
-    // The pool must be gone before the final sync, so that every write its workers made has
-    // returned (DESIGN-STORE-008 in `docs/design/byte-store.md`). `ingest_all` takes `ctx` by
-    // value, so the pool is dropped, which joins its workers, when it returns, also on an error.
+    // The pool must be gone before the last group ends, so that every write its workers made has
+    // returned and is covered by the final sync (DESIGN-STORE-008 in `docs/design/byte-store.md`).
+    // `ingest_all` takes `ctx` by value, so the pool is dropped, which joins its workers, when it
+    // returns, also on an error.
     let result = ingest_all(ctx, sources, target, reference, force_reference);
-    session_sync::finish_session(result, store.sync())
+    session_sync::finish_session(result, committer.finish())
 }
 
 /// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it
