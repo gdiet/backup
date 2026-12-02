@@ -176,14 +176,14 @@ Status: implemented (`crates/db/src/content.rs`'s `insert_chunk_at`,
 REQ-MIGRATION-005 means phase 2 never writes bytes anywhere - a chunk's content already sits at a
 known position within `data/` (translated from the old system's own record of where it stored that
 content). What phase 2 needs from `db` is therefore not "allocate space and write metadata for a
-new chunk" (`crates/db/src/content.rs`'s existing `reserve_and_insert_chunk`, which always asks the
-allocator to find free space) but "record metadata for a chunk whose bytes already
+new chunk" (`Repository::reserve_chunk_space` followed by `Repository::insert_chunk`, where the
+allocator always finds the free space) but "record metadata for a chunk whose bytes already
 exist at this caller-supplied position" - a distinct operation `db` did not expose before this
 decision.
 
-`Repository::register_existing_chunk(length, hash, extents)` fills that gap: like
-`reserve_and_insert_chunk`, but takes the chunk's `chunk_extents` ranges directly from the caller
-instead of asking the allocator to find them. Temporary, the same as
+`Repository::register_existing_chunk(length, hash, extents)` fills that gap: it records a chunk like
+`insert_chunk`, but its `chunk_extents` ranges come directly from the caller instead of from the
+allocator. Temporary, the same as
 `adopt_repository`/`open_repository_at` (DESIGN-MIGRATION-004) - only the Scala-repository
 migration tool needs it, removed together with the tool itself.
 

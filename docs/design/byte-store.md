@@ -317,19 +317,16 @@ Status: implemented
 
 `ByteStore` gains a `sync()` call. Every `write` call that returned before `sync()` was called is
 durable when `sync()` returns. `write` itself still does not promise durability of the bytes it
-wrote. Each write session ends with a `sync()` call: an ingest after all files are stored, and a
-read-write mount after it is unmounted and all pending writes are stored. Intermediate syncs during
-a session belong to the sync points in
-[`crash-recovery-durability-watermark.md`](crash-recovery-durability-watermark.md) and are not part
-of this decision.
+wrote. A write session calls `sync()` before every group commit (DESIGN-DURABILITY-001 in
+[`durable-group-commit.md`](durable-group-commit.md)). The last group ends when an ingest has
+stored all files, or when a read-write mount is unmounted and all pending writes are stored.
 
 ### Why
 
 A power loss or the removal of the storage device can lose bytes that the operating system has not
 yet written, while the metadata already refers to them. A sync at the end of a session means that
 a finished ingest or a clean unmount leaves all stored bytes on the device. It is also the building
-block that the durability watermark and the sync points need: they raise the watermark only after
-a `sync()` has returned.
+block of the durable group commit: a group is committed only after a `sync()` has returned.
 
 ### A short list of files with unflushed writes
 
@@ -401,8 +398,8 @@ on, every `sync()` fails, even if its own flushes succeed. Otherwise a later `sy
 success after the earlier failure had lost data. A failed flush of a file pushed out of the list is
 the error of the `write` call that pushed it out.
 
-An ingest that stops with an error still calls `sync()` for what it has already written, and
-reports a failed `sync()` in addition to the first error.
+An ingest that stops with an error still ends its last group, with its `sync()`, for what it has
+already written, and reports a failed `sync()` in addition to the first error.
 
 ### Not covered
 
@@ -495,9 +492,10 @@ does not build the list up front is still correct, because the first reservation
 The list only ever shrinks during a session. A reservation takes its ranges from the list
 immediately. The list never learns about anything that happens to `chunk_extents` afterwards:
 
-- If the transaction of a reservation fails, the ranges it took stay taken. They are free in the
-  database, so the next session finds them again. A leaked range costs some space for a while and
-  cannot cause harm.
+- If a reservation is never recorded, the ranges it took stay taken. This happens after a failed
+  chunk write, when another writer stored the same chunk first, or when its group is rolled back.
+  The ranges are free in the database, so the next session finds them again. A leaked range costs
+  some space for a while and cannot cause harm.
 - Space freed by reclaim during the session (`purge`, or a write abandoned because its file was
   deleted) is not handed back either. The next session reuses it. Offline reclaim is unaffected,
   because the next session builds its list after reclaim has finished.
