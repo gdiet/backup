@@ -73,7 +73,10 @@ The measurements behind the design are in
      order above, and the stopping and reporting part of DESIGN-DURABILITY-006. Commits
      `5ab7ec50` to `ac2a9636` on `crash-recovery-requirements`, including the fixes of the final
      review and of every deferred finding.
-  2. **Plan 2a, damaged data (written, not started):** DESIGN-INTEGRITY-001 to -003.
+  2. **Plan 2a, damaged data (done):** DESIGN-INTEGRITY-001 to -004. Commits `3e49b2ea` to
+     `7199a1b2`. The final review found nothing Critical or Important. Its nine Minor findings
+     wait for the developer in
+     [`damaged-data-review-deferred-findings.md`](damaged-data-review-deferred-findings.md).
   3. **Plan 2b:** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session flag,
      recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
      `dfs db-restore`.
