@@ -100,14 +100,14 @@ impl FailureLog {
             return;
         }
         let line = format!(
-            "{time_millis} database error: {message} - further calls this session may fail as \
+            "{time_millis} database error: {message} - further calls in this session may fail as \
              well; unmount and restart the process\n"
         );
         if let Ok(mut file) = self.file.lock() {
             let _ = file.write_all(line.as_bytes());
         }
         eprintln!(
-            "dfs: database error: {message} - further calls this session may fail as well; \
+            "dfs: database error: {message} - further calls in this session may fail as well; \
              unmount and restart the process"
         );
     }
