@@ -7,7 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +33,7 @@ pub struct Failure<'a> {
 
 pub struct FailureLog {
     file: Mutex<File>,
+    path: PathBuf,
     degraded: AtomicBool,
     database_error: AtomicBool,
     writes_stopped: AtomicBool,
@@ -44,12 +45,11 @@ impl FailureLog {
     /// record, so concurrent settle jobs serialize on one already-open file instead of each
     /// paying to open/close it.
     pub fn open(meta_dir: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(meta_dir.join(FILE_NAME))?;
+        let path = meta_dir.join(FILE_NAME);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             file: Mutex::new(file),
+            path,
             degraded: AtomicBool::new(false),
             database_error: AtomicBool::new(false),
             writes_stopped: AtomicBool::new(false),
@@ -116,23 +116,53 @@ impl FailureLog {
     /// not be made durable (DESIGN-DURABILITY-006 in `docs/design/durable-group-commit.md`).
     /// Degrades the session ([`Self::is_degraded`]), since every later change fails. Reads keep
     /// working, unlike in [`Self::report_database_error_once`].
-    pub fn report_writes_stopped_once(&self, time_millis: i64, message: &str) {
+    ///
+    /// `lost` gives the paths of the entries whose changes the rolled-back group held. Only the
+    /// first call evaluates it, and the log gets one `lost:` line per path.
+    pub fn report_writes_stopped_once(
+        &self,
+        time_millis: i64,
+        message: &str,
+        lost: impl FnOnce() -> Vec<String>,
+    ) {
         self.degraded.store(true, Ordering::Release);
         if self.writes_stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        let line = format!(
+        let lost = lost();
+        let mut lines = format!(
             "{time_millis} writes stopped: {message} - changes since the last commit are lost; \
              files can still be read; unmount and mount again to write\n"
         );
-        if let Ok(mut file) = self.file.lock() {
-            let _ = file.write_all(line.as_bytes());
+        for path in &lost {
+            lines.push_str(&format!("{time_millis} lost: {path}\n"));
         }
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.write_all(lines.as_bytes());
+        }
+        let lost_note = if lost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} changed entries are lost, see {}",
+                lost.len(),
+                self.path.display()
+            )
+        };
         eprintln!(
             "dfs: writes stopped: {message} - changes since the last commit are lost; files can \
-             still be read; unmount and mount again to write"
+             still be read; unmount and mount again to write{lost_note}"
         );
     }
+}
+
+/// The paths of the entries the rolled-back group of `repo` held, for
+/// [`FailureLog::report_writes_stopped_once`]. Empty if they cannot be read: the "writes stopped"
+/// line itself still says that changes are lost.
+pub fn lost_paths(repo: &db::Repository) -> Vec<String> {
+    repo.lost_entries()
+        .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -163,12 +193,28 @@ mod tests {
     fn a_stopped_write_session_degrades_writes_and_is_logged_once() {
         let dir = tempfile::tempdir().unwrap();
         let log = FailureLog::open(dir.path()).unwrap();
-        log.report_writes_stopped_once(100, "device gone");
-        log.report_writes_stopped_once(200, "device gone again");
+        log.report_writes_stopped_once(100, "device gone", Vec::new);
+        log.report_writes_stopped_once(200, "device gone again", Vec::new);
         assert!(log.is_degraded());
         let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(contents.lines().count(), 1, "got: {contents}");
         assert!(contents.contains("device gone"));
+    }
+
+    #[test]
+    fn writes_stopped_lists_each_lost_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FailureLog::open(dir.path()).unwrap();
+        log.report_writes_stopped_once(100, "device gone", || {
+            vec!["/a.txt".to_string(), "/d/b.txt".to_string()]
+        });
+        log.report_writes_stopped_once(200, "device gone again", || vec!["/c.txt".to_string()]);
+        let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 3, "got: {contents}");
+        assert!(lines[0].starts_with("100 writes stopped: device gone"));
+        assert_eq!(lines[1], "100 lost: /a.txt");
+        assert_eq!(lines[2], "100 lost: /d/b.txt");
     }
 
     #[test]

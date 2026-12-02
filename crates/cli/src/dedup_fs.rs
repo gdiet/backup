@@ -461,7 +461,9 @@ impl DedupFs {
             if crate::settle_pool::is_systemic_db_error(&err) {
                 log.report_database_error_once(now_millis(), &err.to_string());
             } else if crate::settle_pool::stops_writes(&err) {
-                log.report_writes_stopped_once(now_millis(), &err.to_string());
+                log.report_writes_stopped_once(now_millis(), &err.to_string(), || {
+                    crate::failure_log::lost_paths(&self.repo)
+                });
             }
         }
         to_errno(err)
@@ -2283,8 +2285,10 @@ mod tests {
         assert_eq!(fs.create("/c.txt"), Err(Errno::EROFS));
         let log = std::fs::read_to_string(db::meta_dir(&repo_root).join("write-failures.log"))
             .expect("the failure log file must exist");
-        assert_eq!(log.lines().count(), 1, "log contents: {log}");
-        assert!(log.contains("writes stopped"), "log contents: {log}");
-        assert!(log.contains("device gone"), "log contents: {log}");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "log contents: {log}");
+        assert!(lines[0].contains("writes stopped"), "log contents: {log}");
+        assert!(lines[0].contains("device gone"), "log contents: {log}");
+        assert!(lines[1].ends_with(" lost: /a"), "log contents: {log}");
     }
 }

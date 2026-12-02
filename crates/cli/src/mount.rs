@@ -233,6 +233,7 @@ fn try_run(
     let committer = if read_write {
         let store = Arc::clone(&store);
         let failure_log = fs.failure_log();
+        let repo = fs.repository();
         Some(
             GroupCommitter::start_with_failure_hook(
                 fs.repository(),
@@ -243,6 +244,7 @@ fn try_run(
                         log.report_writes_stopped_once(
                             crate::dedup_fs::now_millis(),
                             &err.to_string(),
+                            || crate::failure_log::lost_paths(&repo),
                         );
                     }
                 }),
