@@ -12,6 +12,7 @@
 mod allocation;
 mod connection;
 mod content;
+mod damage;
 mod group;
 mod lock;
 mod migration;
@@ -91,6 +92,8 @@ pub enum Error {
     ReadOnlyRepository,
     /// No live entry with this id exists (a stale id, or one that was since soft-deleted).
     NoSuchEntry(i64),
+    /// No content with this id exists.
+    NoSuchContent(i64),
     /// The entry is a file where a directory was required, or vice versa.
     WrongKind(i64),
     /// [`Repository::rmdir`] was called against a directory that still has live children
@@ -225,6 +228,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::NoSuchEntry(id) => write!(f, "no live entry with id {id}"),
+            Error::NoSuchContent(id) => write!(f, "no content with id {id}"),
             Error::WrongKind(id) => write!(f, "entry {id} is not the expected kind"),
             Error::DirectoryNotEmpty(id) => write!(f, "directory {id} is not empty"),
             Error::NotSoftDeleted(id) => {
@@ -1141,6 +1145,13 @@ impl Repository {
     /// caller verifying restored bytes against their recorded hash needs.
     pub fn resolve_chunks(&self, content_id: i64) -> Result<Vec<content::ChunkLocation>, Error> {
         self.with_connection(|conn, _cache| content::resolve_chunks(conn, content_id))
+    }
+
+    /// Whether `content_id` is marked damaged (DESIGN-INTEGRITY-001 in
+    /// `docs/design/damaged-data.md`). Such content is never reused for new content
+    /// (REQ-INTEGRITY-004). An unknown id is [`Error::NoSuchContent`].
+    pub fn is_content_damaged(&self, content_id: i64) -> Result<bool, Error> {
+        self.with_connection(|conn, _cache| damage::is_content_damaged(conn, content_id))
     }
 
     /// Sets `id`'s own modification time (REQ-MOUNT-003's `utimens`).

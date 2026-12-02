@@ -147,6 +147,19 @@ pub struct ChunkLocation {
     pub extents: Vec<(u64, u64)>,
 }
 
+impl ChunkLocation {
+    /// The hash the chunk's bytes were computed to when it was written - `hash` without the
+    /// extension a damaged chunk carries (DESIGN-INTEGRITY-001 in `docs/design/damaged-data.md`).
+    pub fn original_hash(&self) -> &[u8] {
+        &self.hash[..crate::damage::HASH_WIDTH]
+    }
+
+    /// Whether the chunk is marked damaged (DESIGN-INTEGRITY-001).
+    pub fn is_marked_damaged(&self) -> bool {
+        self.hash.len() == crate::damage::DAMAGED_HASH_WIDTH
+    }
+}
+
 /// Like [`resolve_extents`], but grouped back into the individual chunk occurrences that make up
 /// `content_id`'s own chunk sequence, each carrying its own recorded hash - what a caller
 /// verifying restored bytes against their recorded hash needs that a flat extent list alone does

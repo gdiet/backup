@@ -213,6 +213,8 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::SchemaNeedsMigration(_)
         | db::Error::AssumedReadOnlyMediumWasUnnecessary(_)
         | db::Error::Poisoned
+        // A content id comes from the entry that names it, never from the caller.
+        | db::Error::NoSuchContent(_)
         | db::Error::WalUnavailable(_)
         // Never actually reaches here: `mount::try_run` opens the repository (read-only or
         // read-write) and acquires the write lock once, before a `DedupFs` exists at all - these
