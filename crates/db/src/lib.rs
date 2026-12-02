@@ -15,6 +15,7 @@ mod content;
 mod damage;
 mod group;
 mod lock;
+mod lost;
 mod migration;
 mod migrations;
 mod name_cache;
@@ -34,6 +35,7 @@ pub use content::ChunkLocation;
 pub use damage::{DamageAction, DamageCheck, DamageEvent};
 pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
+pub use lost::LostEntry;
 pub use settings::RepositorySettings;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
@@ -425,7 +427,7 @@ fn run_in_group<T>(
         // SQLITE_IOERR and others), not only the failing statement. Opening a new group here would
         // silently drop every earlier change of the lost one.
         Some(_) if conn.is_autocommit() => {
-            lose_group(group, Error::GroupLost.to_string());
+            lose_group(conn, group, Error::GroupLost.to_string());
             return Err(Error::GroupLost);
         }
         Some(_) => {}
@@ -454,7 +456,7 @@ fn run_in_group<T>(
         // The caller learns that the session stopped, with the failure that caused it, so it
         // does not mistake the failure for one of this change alone.
         let cause = result.err().unwrap_or(Error::GroupLost).to_string();
-        lose_group(group, cause.clone());
+        lose_group(conn, group, cause.clone());
         return Err(Error::WriteSessionFailed(cause));
     }
     if result.is_ok()
@@ -465,10 +467,13 @@ fn run_in_group<T>(
     result
 }
 
-/// Marks the session failed for `cause` after its open group was rolled back. The first cause is
-/// kept. The caller empties the name cache, which may hold entries that the rollback removed.
-fn lose_group(group: &mut group::GroupState, cause: String) {
+/// Marks the session failed for `cause` after its open group was rolled back, and resolves the
+/// entries whose changes the group lost (DESIGN-DURABILITY-006). The first cause is kept. The
+/// caller empties the name cache, which may hold entries that the rollback removed.
+fn lose_group(conn: &Connection, group: &mut group::GroupState, cause: String) {
     group.open = None;
+    let touched = std::mem::take(&mut group.touched);
+    group.lost.extend(lost::resolve(conn, &touched));
     group.failure.get_or_insert(cause);
 }
 
@@ -583,6 +588,42 @@ impl Repository {
         result
     }
 
+    /// Like [`Self::with_transaction`] for a change of the tree. `f` also returns where the change
+    /// happened. In group mode, that place is recorded for the open group under the same lock
+    /// hold as the change, so no commit can fall between the two (DESIGN-DURABILITY-006).
+    fn with_tree_change<T>(
+        &self,
+        f: impl FnOnce(
+            &Connection,
+            &mut name_cache::NameCache,
+        ) -> Result<(T, Option<lost::Touched>), Error>,
+    ) -> Result<T, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnlyRepository);
+        }
+        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        let (value, touched) = Self::run_locked(&mut locked, f)?;
+        if let Some(group) = locked.group.as_mut()
+            && group.open.is_some()
+            && let Some(touched) = touched
+        {
+            group.touched.push(touched);
+        }
+        Ok(value)
+    }
+
+    /// The entries whose changes were in the group that this session rolled back
+    /// (DESIGN-DURABILITY-006), sorted by path. Empty while the session has not failed, and
+    /// outside group mode.
+    pub fn lost_entries(&self) -> Result<Vec<LostEntry>, Error> {
+        let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        Ok(locked
+            .group
+            .as_ref()
+            .map(|group| group.lost.clone())
+            .unwrap_or_default())
+    }
+
     /// Switches this repository to commit in groups (DESIGN-DURABILITY-001): from now on, every
     /// change enters the open group, and only [`Self::end_group`] commits. Dropping the repository
     /// with an open group rolls that group back.
@@ -669,7 +710,7 @@ impl Repository {
                 return Ok(());
             }
             if conn.is_autocommit() {
-                lose_group(group, Error::GroupLost.to_string());
+                lose_group(conn, group, Error::GroupLost.to_string());
                 locked.name_cache.clear();
                 return Err(Error::GroupLost);
             }
@@ -707,6 +748,7 @@ impl Repository {
         match &result {
             Ok(()) => {
                 group.open = None;
+                group.touched.clear();
                 if end_session {
                     group.session_marked = false;
                 }
@@ -717,7 +759,7 @@ impl Repository {
                     // and dropping the connection rolls back what is still open.
                     let _ = conn.execute_batch("ROLLBACK");
                 }
-                lose_group(group, err.to_string());
+                lose_group(conn, group, err.to_string());
                 name_cache.clear();
             }
         }
@@ -851,7 +893,10 @@ impl Repository {
     /// Creates a new, empty directory named `name` inside the directory `parent_id`, bumping its
     /// parent's modification time (REQ-TREE-005). Returns the new entry's id.
     pub fn mkdir(&self, parent_id: i64, name: &str, time_millis: i64) -> Result<i64, Error> {
-        self.with_transaction(|conn, cache| tree::mkdir(conn, cache, parent_id, name, time_millis))
+        self.with_tree_change(|conn, cache| {
+            let id = tree::mkdir(conn, cache, parent_id, name, time_millis)?;
+            Ok((id, lost::touched(conn, id)?))
+        })
     }
 
     /// Inserts one `tree_entries` row exactly as given, without any of [`Self::mkdir`]/
@@ -876,14 +921,22 @@ impl Repository {
     /// Soft-deletes the directory entry `id` (REQ-TREE-002), refusing if it still has live
     /// children (REQ-TREE-008). Bumps its parent's modification time.
     pub fn rmdir(&self, id: i64, time_millis: i64) -> Result<(), Error> {
-        self.with_transaction(|conn, cache| tree::rmdir(conn, cache, id, time_millis))
+        self.with_tree_change(|conn, cache| {
+            let touched = lost::touched(conn, id)?;
+            tree::rmdir(conn, cache, id, time_millis)?;
+            Ok(((), touched))
+        })
     }
 
     /// Soft-deletes the live file entry `id` (REQ-TREE-002). Bumps its parent's modification
     /// time - unlike DESIGN-MOUNT-011's pure content overwrite, removing a name is a structural
     /// change (REQ-TREE-005). A directory at `id` is refused.
     pub fn unlink_file(&self, id: i64, time_millis: i64) -> Result<(), Error> {
-        self.with_transaction(|conn, cache| tree::unlink_file(conn, cache, id, time_millis))
+        self.with_tree_change(|conn, cache| {
+            let touched = lost::touched(conn, id)?;
+            tree::unlink_file(conn, cache, id, time_millis)?;
+            Ok(((), touched))
+        })
     }
 
     /// Permanently removes the soft-deleted entry `id` - REQ-CLI-003's `--purge` case, addressed
@@ -894,7 +947,10 @@ impl Repository {
     /// REQ-STORAGE-004's reclaim cascade immediately, scoped to what this purge just orphaned - see
     /// [`PurgeResult`] and `tree::purge_deleted_entry`'s own doc comment.
     pub fn purge_deleted_entry(&self, id: i64, recursive: bool) -> Result<PurgeResult, Error> {
-        self.with_transaction(|conn, _cache| tree::purge_deleted_entry(conn, id, recursive))
+        self.with_tree_change(|conn, _cache| {
+            let touched = lost::touched(conn, id)?;
+            Ok((tree::purge_deleted_entry(conn, id, recursive)?, touched))
+        })
     }
 
     /// REQ-STORAGE-004's bulk sweep: purges every soft-deleted entry that has stayed soft-deleted
@@ -985,8 +1041,9 @@ impl Repository {
         time_millis: i64,
         content_id: i64,
     ) -> Result<i64, Error> {
-        self.with_transaction(|conn, cache| {
-            tree::settle_file(conn, cache, parent_id, name, time_millis, content_id)
+        self.with_tree_change(|conn, cache| {
+            let id = tree::settle_file(conn, cache, parent_id, name, time_millis, content_id)?;
+            Ok((id, lost::touched(conn, id)?))
         })
     }
 
@@ -1000,15 +1057,17 @@ impl Repository {
         content_id: i64,
         collapsible_placeholder_id: Option<i64>,
     ) -> Result<SettleOutcome, Error> {
-        self.with_transaction(|conn, cache| {
-            tree::settle_pending_write(
+        self.with_tree_change(|conn, cache| {
+            let touched = lost::touched(conn, base_row_id)?;
+            let outcome = tree::settle_pending_write(
                 conn,
                 cache,
                 base_row_id,
                 time_millis,
                 content_id,
                 collapsible_placeholder_id,
-            )
+            )?;
+            Ok((outcome, touched))
         })
     }
 
@@ -1266,7 +1325,11 @@ impl Repository {
 
     /// Sets `id`'s own modification time (REQ-MOUNT-003's `utimens`).
     pub fn set_mtime(&self, id: i64, time_millis: i64) -> Result<(), Error> {
-        self.with_transaction(|conn, _cache| tree::set_mtime(conn, id, time_millis))
+        self.with_tree_change(|conn, _cache| {
+            let touched = lost::touched(conn, id)?;
+            tree::set_mtime(conn, id, time_millis)?;
+            Ok(((), touched))
+        })
     }
 
     /// Moves/renames the entry named `old_name` inside `old_parent_id` to `new_name` inside
@@ -1282,7 +1345,8 @@ impl Repository {
         no_replace: bool,
         time_millis: i64,
     ) -> Result<(), Error> {
-        self.with_transaction(|conn, cache| {
+        self.with_tree_change(|conn, cache| {
+            let touched = lost::touched_by_name(conn, old_parent_id, old_name)?;
             tree::rename(
                 conn,
                 cache,
@@ -1292,7 +1356,8 @@ impl Repository {
                 new_name,
                 no_replace,
                 time_millis,
-            )
+            )?;
+            Ok(((), touched))
         })
     }
 
@@ -1308,7 +1373,8 @@ impl Repository {
         no_replace: bool,
         time_millis: i64,
     ) -> Result<(), Error> {
-        self.with_transaction(|conn, cache| {
+        self.with_tree_change(|conn, cache| {
+            let touched = lost::touched(conn, id)?;
             tree::recover_deleted_entry(
                 conn,
                 cache,
@@ -1317,7 +1383,8 @@ impl Repository {
                 new_name,
                 no_replace,
                 time_millis,
-            )
+            )?;
+            Ok(((), touched))
         })
     }
 }
@@ -3186,5 +3253,153 @@ mod session_flag_tests {
             .unwrap();
         let (second, _) = test_chunk(&repo, 10, &[0x02; 20]).unwrap();
         assert!(second > first, "{second} must be larger than {first}");
+    }
+}
+
+#[cfg(test)]
+mod lost_entries_tests {
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        repo: Repository,
+        keep: i64,
+        content: i64,
+    }
+
+    /// A repository with `/keep` and the given files in it, committed before group mode begins.
+    fn fixture(files: &[&str]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        let keep = repo.mkdir(0, "keep", 1).unwrap();
+        let content = repo.find_or_create_content(0, &[0xEE; 20], &[]).unwrap();
+        for name in files {
+            repo.settle_file(keep, name, 1, content).unwrap();
+        }
+        Fixture {
+            _dir: dir,
+            repo,
+            keep,
+            content,
+        }
+    }
+
+    fn id(repo: &Repository, path: &str) -> i64 {
+        repo.resolve_path(path).unwrap().unwrap().id
+    }
+
+    fn fail_the_group(repo: &Repository) {
+        repo.end_group(|| Err(std::io::Error::other("device gone")))
+            .unwrap_err();
+    }
+
+    fn lost(repo: &Repository) -> Vec<(String, EntryKind)> {
+        repo.lost_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.kind))
+            .collect()
+    }
+
+    fn file(path: &str) -> (String, EntryKind) {
+        (path.to_string(), EntryKind::File)
+    }
+
+    fn dir(path: &str) -> (String, EntryKind) {
+        (path.to_string(), EntryKind::Dir)
+    }
+
+    #[test]
+    fn lost_entries_names_every_change_of_a_failed_group() {
+        let f = fixture(&["old.txt", "gone.txt", "moved.txt"]);
+        let repo = &f.repo;
+        repo.begin_groups().unwrap();
+        let new = repo.mkdir(0, "new", 2).unwrap();
+        repo.settle_file(new, "a.txt", 2, f.content).unwrap();
+        repo.unlink_file(id(repo, "/keep/gone.txt"), 2).unwrap();
+        repo.rename(f.keep, "moved.txt", f.keep, "renamed.txt", false, 2)
+            .unwrap();
+        repo.set_mtime(id(repo, "/keep/old.txt"), 2).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(
+            lost(repo),
+            vec![
+                file("/keep/gone.txt"),
+                file("/keep/moved.txt"),
+                file("/keep/old.txt"),
+                dir("/new"),
+                file("/new/a.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_committed_group_is_not_reported_by_a_later_failure() {
+        let f = fixture(&["old.txt"]);
+        let repo = &f.repo;
+        repo.begin_groups().unwrap();
+        repo.set_mtime(id(repo, "/keep/old.txt"), 2).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        assert!(repo.lost_entries().unwrap().is_empty());
+        repo.mkdir(0, "second", 3).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![dir("/second")]);
+    }
+
+    #[test]
+    fn a_lost_rmdir_is_named() {
+        let f = fixture(&[]);
+        let repo = &f.repo;
+        let sub = repo.mkdir(f.keep, "sub", 1).unwrap();
+        repo.begin_groups().unwrap();
+        repo.rmdir(sub, 2).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![dir("/keep/sub")]);
+    }
+
+    #[test]
+    fn a_lost_purge_is_named() {
+        let f = fixture(&["purged.txt"]);
+        let repo = &f.repo;
+        let purged = id(repo, "/keep/purged.txt");
+        repo.unlink_file(purged, 1).unwrap();
+        repo.begin_groups().unwrap();
+        repo.purge_deleted_entry(purged, false).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![file("/keep/purged.txt")]);
+    }
+
+    #[test]
+    fn a_lost_recovery_is_named() {
+        let f = fixture(&["rec.txt"]);
+        let repo = &f.repo;
+        let recovered = id(repo, "/keep/rec.txt");
+        repo.unlink_file(recovered, 1).unwrap();
+        repo.begin_groups().unwrap();
+        repo.recover_deleted_entry(recovered, f.keep, "back.txt", false, 2)
+            .unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![file("/keep/rec.txt")]);
+    }
+
+    #[test]
+    fn a_lost_settle_of_a_pending_write_is_named() {
+        let f = fixture(&["old.txt"]);
+        let repo = &f.repo;
+        let base = id(repo, "/keep/old.txt");
+        let other = repo.find_or_create_content(0, &[0xDD; 20], &[]).unwrap();
+        repo.begin_groups().unwrap();
+        repo.settle_pending_write(base, 2, other, None).unwrap();
+        fail_the_group(repo);
+
+        assert_eq!(lost(repo), vec![file("/keep/old.txt")]);
     }
 }

@@ -35,7 +35,7 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    fn from_db(kind: i64) -> Self {
+    pub(crate) fn from_db(kind: i64) -> Self {
         if kind == KIND_DIR {
             EntryKind::Dir
         } else {

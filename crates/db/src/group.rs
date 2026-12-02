@@ -37,6 +37,11 @@ pub(crate) struct GroupState {
     /// Whether a group of this session set the "write session open" flag (DESIGN-DURABILITY-005).
     /// Its regular end clears the flag and this.
     pub(crate) session_marked: bool,
+    /// Where each change of the open group happened (DESIGN-DURABILITY-006). Emptied by every
+    /// commit.
+    pub(crate) touched: Vec<crate::lost::Touched>,
+    /// The entries whose changes the rolled-back group lost, once the session failed.
+    pub(crate) lost: Vec<crate::lost::LostEntry>,
     /// How often a chunk insert started waiting for a closing group. Lets tests act only once an
     /// insert is really waiting.
     #[cfg(test)]
