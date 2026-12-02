@@ -1,0 +1,280 @@
+# Durable Group Commit
+
+Design for REQ-RELIABILITY-001 to REQ-RELIABILITY-006 in
+[`../../requirements/non-functional/reliability.md`](../../requirements/non-functional/reliability.md)
+and for the part of REQ-INTEGRITY-004 in
+[`../../requirements/functional/integrity.md`](../../requirements/functional/integrity.md) that
+concerns recently written data.
+
+The core idea: a chunk row is only ever committed after the bytes it describes are durable. A write
+session therefore commits in groups, and every group commit is preceded by a sync of the byte store.
+An abrupt termination then loses at most the open group, and every committed row describes bytes
+that are on the device. Damage by an abrupt termination becomes impossible on a device that
+honours flush requests, instead of being found and repaired afterwards.
+
+The decisions build on the store's `sync()` (DESIGN-STORE-008) and on the immediate flush of new
+directory entries (DESIGN-STORE-007), both in [`byte-store.md`](byte-store.md). The measurements
+behind them are in
+[`../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
+
+## DESIGN-DURABILITY-001: Chunk bytes are durable before their row is committed
+Status: draft
+
+Every write session, ingest and read-write mount alike, keeps one transaction open at a time: the
+**group**. All database changes of the session go into the open group. A group ends with these
+steps, in this order:
+
+1. `ByteStore::sync()`.
+2. `COMMIT` of the group.
+3. `BEGIN` of the next group.
+
+Within a group, a new chunk is handled in this order:
+
+1. Reserve space from the in-memory free space (DESIGN-STORE-006).
+2. Write the chunk's bytes.
+3. Insert the chunk row into the open group.
+
+A chunk row is therefore inserted only after its bytes are written. The sync before the commit
+makes those bytes durable. A committed row always describes durable bytes, whatever order the
+operating system writes its caches in. The write-ahead log may reach the device before or after the
+data files. The guarantee does not depend on that order, because the commit record itself is only
+written after `sync()` has returned.
+
+An abrupt termination loses the open group. Its bytes were written into space that the committed
+metadata still knows as free, so they cost nothing and are overwritten later. The repository after
+the termination is the state of the last committed group (REQ-RELIABILITY-001).
+
+Readers on the session's own connection see the open group, including chunk rows that are not yet
+committed. Every other connection, including `dfs db-backup` in another process, sees only
+committed groups. A metadata backup therefore never references bytes that were not durable when it
+was taken.
+
+**Measured cost.** Against the same group commit without the sync, the sync cost between -12% and
++5% on a USB stick and a USB hard disk, with both Windows removal policies. Against one commit per
+operation, the group commit made the ingest of small files 4.5 to 10 times faster. The sync is
+cheap because the operating system writes most of the data in the background anyway. On a device
+with a write cache, the intermediate syncs even help: the device writes while the ingest still
+reads and chunks, instead of receiving the whole session at the final sync.
+
+### Alternative considered and rejected: a durability watermark
+
+The metadata would record the highest chunk id whose bytes are known to be durable. A chunk row
+would be committed before its bytes, and after an abrupt termination a recovery check would hash
+every chunk above the watermark. This finds damage instead of preventing it. It needs a set of
+chunk ids in flight, special handling of failed writes, an exclusion of unchecked chunks from
+deduplication, and a recovery check that runs after every abrupt termination. Each of these is a
+separate source of defects. It also does not make the intermediate commits cheaper, so it has no
+performance advantage over this decision.
+
+### Alternative considered and rejected: a sync for every commit
+
+One commit per operation with a sync before each was measured on an emulated slow device in
+[`../../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md).
+It is orders of magnitude too slow for REQ-RELIABILITY-002.
+
+## DESIGN-DURABILITY-002: When a group ends
+Status: draft
+
+A group ends at the first of these events:
+
+- **Amount:** 256 MiB of new chunk bytes since the group began.
+- **Time:** 30 s since the first change in the group.
+- **Idle:** 3 s without a new change while the group holds changes. This matters for a mount, where
+  short bursts of writes are followed by pauses.
+- **End of session:** a regular end of ingest or an unmount.
+
+A group that holds no changes does not end and costs nothing.
+
+These are starting values. The measurements support groups of tens of seconds. Groups of one second
+cost about 18% on a USB stick, mostly through the number of commits, not through the syncs. A
+shorter amount or time bound should therefore only be chosen after measuring it on such a device.
+The idle bound does not cost throughput, because it only applies when nothing is being written.
+
+## DESIGN-DURABILITY-003: A sync never blocks the database connection
+Status: draft
+
+A sync can take several seconds on a hard disk with a write cache. The measurements showed single
+syncs of seven to ten seconds. A mount must stay responsive during that time.
+
+Ending a group therefore has two phases:
+
+1. **Closing:** under the connection's lock, the group is marked as closing. From then on, no new
+   chunk row enters it. Then the lock is released and `sync()` runs.
+2. **Committing:** under the connection's lock, `COMMIT` and `BEGIN` run, and the closing mark is
+   removed.
+
+While a group is closing:
+
+- **Metadata changes continue** and enter the closing group: creating directories, renaming,
+  deleting and updating times. They do not reference new chunk bytes, so the sync does not need to
+  cover them.
+- **Reads continue** as usual.
+- **A settle job whose chunk bytes are written waits** before it inserts the chunk row, and before
+  it records anything that references the chunk, until the commit has run. Its row then enters the
+  next group, whose sync covers its bytes. Settle jobs run in the background, so this wait is not
+  visible to a mount client. The write cache and its backpressure absorb it.
+- **A settle job may still write bytes.** Bytes written during the sync are covered by the next
+  group's sync.
+
+Every chunk row in the closing group was inserted before the closing mark was set. Its bytes were
+written before its row was inserted, so they were written before the sync started, and the sync
+covers them.
+
+Because new chunk rows are held back while a group closes, two settle jobs can write the same new
+chunk without seeing each other. The second insert then meets the `UNIQUE (length, hash)` constraint.
+This is not an error: the job links to the existing chunk. The space it reserved stays unused until
+the session ends, like any reservation of a failed transaction under DESIGN-STORE-006.
+
+**Acceptance criterion for the mount:** on a USB hard disk with a write cache, no metadata
+operation of a mount client waits for a running sync. This is measured with the implementation.
+
+### Alternative considered and rejected: holding the connection during the sync
+
+Simpler, because no settle job ever has to wait. Every database access of the session would block
+for the duration of the sync, which is several seconds on a hard disk with a write cache. In a
+mount, every directory listing and every file creation would stall for that long.
+
+### Alternative considered and rejected: a second, short sync under the lock
+
+The first sync runs without the lock. A second sync under the lock covers the bytes written during
+the first one, and then the commit runs. The second sync is not short on a device with a write
+cache, because the first sync can take long enough for hundreds of megabytes to arrive.
+
+## DESIGN-DURABILITY-004: Freed space is durable before it is reused
+Status: draft
+
+A purge or reclaim frees byte ranges in a commit. With `synchronous = NORMAL`, a commit becomes
+durable at the next WAL checkpoint, not at commit time. A later session could therefore reuse freed
+ranges, write new bytes there and sync them, while the commit that freed them is still only in the
+operating system's cache. A power loss would then bring the old chunks back with overwritten bytes,
+and nothing would detect it.
+
+Every write session therefore runs `PRAGMA wal_checkpoint(FULL)` after acquiring the write lock
+and before it builds its free space (DESIGN-STORE-006). With `synchronous = NORMAL`, a checkpoint
+syncs the write-ahead log before it copies pages and syncs the database file after. A trace of the
+system calls confirmed both syncs for an explicit `wal_checkpoint(FULL)`. Every commit
+that freed space is then durable before any of that space can be handed out.
+
+Space freed during a session is never reused by the same session (DESIGN-STORE-006). The
+checkpoint at the start of the next session is therefore enough. It costs one checkpoint per
+session.
+
+## DESIGN-DURABILITY-005: Session state and the recovery check
+Status: draft
+
+On a device that honours flush requests, DESIGN-DURABILITY-001 leaves nothing to repair after an
+abrupt termination. Not every device does: some USB bridges and cheap flash devices report a flush
+as done before the data is on the medium. The recovery check is the safety net for those devices.
+It also gives the user the state of REQ-RELIABILITY-003.
+
+**Session state.** The repository settings hold a flag "write session open":
+
+- The first group of a write session sets it.
+- The final commit of a regular end clears it, after the final sync.
+- An abrupt termination leaves it set. The next session sees that the repository is possibly
+  damaged.
+- If a session ends abruptly before its first group was committed, the flag stays cleared. That is
+  correct, because nothing of that session reached the repository.
+
+The flag lives in the metadata, so every metadata backup carries it (REQ-RELIABILITY-003). Every
+command that opens a repository with the flag set says that the repository is possibly damaged and
+that the recovery check is due. The repository statistics show the flag at any time.
+
+**What the check examines.** Every group commit also records, in the same transaction, the
+smallest chunk id of that group. The settings keep the values of the last two committed groups.
+After an abrupt termination, the recovery check reads every chunk with an id from the smaller of
+the two values on and compares its BLAKE3 hash with the stored hash. This needs chunk ids that only grow, so
+`chunks.id` becomes `INTEGER PRIMARY KEY AUTOINCREMENT`. Without `AUTOINCREMENT`, SQLite may give a
+new chunk the id of a deleted one. Before the first release, this is a change to the `v1`
+migration in place.
+
+Two groups are a heuristic. A device that ignores flushes can lose whatever was still in its own
+cache, which is normally far smaller than one group of 256 MiB. Two groups cover that with margin
+and keep the check to seconds: 512 MiB read at 30 MB/s from a USB2 hard disk take about 17 s.
+
+**When it runs.** Automatically before the next write session on a possibly damaged repository
+starts, and as a command of its own. A read-only operation does not run it and does not change the
+state. The write lock is held while it runs. After the check has run and has dealt with what it
+found (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)), it clears the flag.
+
+**Deduplication before the check.** No write session starts before the check has run, so no
+deduplication can link to data that is still unchecked. This satisfies REQ-INTEGRITY-004 for
+recently written data without any change to the deduplication lookups.
+
+## DESIGN-DURABILITY-006: Failed writes and failed syncs
+Status: draft
+
+**A failed chunk write** fails only its own file, as today. No chunk row exists for it yet, so
+nothing in the metadata refers to the bytes that could not be written. The group continues. The
+reserved space stays unused until the session ends.
+
+**A failed sync or a failed commit** means the group cannot be made durable. Earlier groups are not
+affected, because each of them was committed only after its own sync succeeded. The session:
+
+1. rolls the open group back,
+2. stops writing, because `ByteStore::sync` never retries a failed flush (DESIGN-STORE-008), and
+3. reports every file whose changes were in the rolled-back group. A mount uses its failure log
+   for this. An ingest reports the files as not imported.
+
+The session keeps the "write session open" flag set, so that the recovery check runs before the
+next write session. A device that has failed a flush is not trusted blindly afterwards.
+
+A full device most often shows up this way: as a failed write, or as a failed sync when the file
+system allocates space late. Both cases are covered above, which is REQ-RELIABILITY-006. The
+recovery check itself reads and does not need free space. Its repairs write only a little metadata.
+
+The in-memory state of the session has to match the rolled-back database. The name cache in
+`Locked` and the set of pending files of a mount must not keep entries that the rollback removed.
+Stopping the session after a rollback keeps this simple: nothing is written after the rollback.
+
+## DESIGN-DURABILITY-007: How crash safety is tested
+Status: draft
+
+Three levels, from cheap and automatic to manual:
+
+1. **Unit and integration tests** in `cargo test`: the order of bytes, row and commit; the closing
+   phase; the checkpoint before the free space is built; a failed write and a failed sync, with a
+   fault-injecting store; the session flag and the recovery check.
+2. **Power-loss simulation on Linux** with the device-mapper target `dm-log-writes`. It records
+   every write and every flush of a test run on a loop device. A replay tool can then restore the
+   device to the state at any flush or any write, which is exactly what a power loss at that moment
+   leaves behind. After each replayed point, the test opens the repository and checks that it is
+   consistent and that every referenced chunk matches its hash. This needs root and device-mapper,
+   so it runs on a developer machine, not in `cargo test`. The scripts belong next to the existing
+   slow-disk scripts in `performance/scripts/slow-disk/`.
+3. **Unplug tests on real devices** on Windows: a USB stick and a USB hard disk with each removal
+   policy, unplugged during an ingest and during a mount. These are manual and confirm that real
+   devices honour flushes.
+
+## Left to the implementation
+
+These points do not change the design and are decided while implementing it:
+
+- The names of the recovery check command, of its options, and of the repository setting that
+  keeps damaged files in the tree.
+- How the idle bound of DESIGN-DURABILITY-002 is timed, for example by a timer thread, so that the
+  last group of a burst does not wait for the next change.
+- How the smallest chunk id of a group is recorded for DESIGN-DURABILITY-005. One option is the
+  value of `sqlite_sequence` for `chunks` when the group begins.
+- The Scala migration tool keeps its own batches. It registers chunks whose bytes already exist and
+  writes no chunk bytes, so DESIGN-DURABILITY-001 does not apply to it.
+
+## Hazards the design closes
+
+These hazards were found while comparing earlier plans with the write path. Each is closed by one of
+the decisions above.
+
+- **A failed chunk write left a chunk row that deduplication kept finding.** Closed by
+  DESIGN-DURABILITY-001: the row is only inserted after the bytes are written.
+- **A chunk could be found while its bytes were still being written.** Closed by
+  DESIGN-DURABILITY-001 for the same reason.
+- **Unchecked data was available to deduplication after an abrupt termination.** Closed by
+  DESIGN-DURABILITY-005: no write session starts before the check.
+- **Freed space could be overwritten before the freeing commit was durable.** Closed by
+  DESIGN-DURABILITY-004.
+- **A clean point needed more than a store sync.** In a mount, files still wait in the write cache,
+  in memory or in a temporary spill file. Under DESIGN-DURABILITY-001, a file is in the repository
+  once the group holding its settled content is committed. Before that, it is lost by an abrupt
+  termination like any other part of the open group.
+- **The order of chunk rows and bytes was decided twice, differently.** Settled by
+  DESIGN-DURABILITY-001 for ingest and mount alike.

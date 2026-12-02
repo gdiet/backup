@@ -1,15 +1,16 @@
-# Stale Backup Detection After Reclamation Or Compaction
+# Backup Validity After Overwrites
 
-Open design question for REQ-MAINTENANCE-007 in
-[`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md):
-restoring a metadata backup must warn the user if an operation that may have physically relocated
-or invalidated stored bytes has run against the repository since that backup was taken. How the
-repository actually detects this - and what "since that backup was taken" gets compared against -
-is not yet decided.
+Design for REQ-MAINTENANCE-007, and for the draft requirements REQ-MAINTENANCE-009 to
+REQ-MAINTENANCE-011 that refine it, in
+[`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md).
+Restoring a metadata backup is safe only if no stored bytes that the backup references were
+overwritten since it was taken. The decisions DESIGN-MAINTENANCE-004 to DESIGN-MAINTENANCE-006 at
+the end of this document detect exactly that. The coarser idea that comes first is kept for its
+reasoning and is superseded.
 
 ## Not yet decided: how staleness is detected
 
-Status: idea
+Status: superseded-by DESIGN-MAINTENANCE-004
 
 No design decision recorded here yet. The gap this leaves is real: metadata backup and restore
 (REQ-MAINTENANCE-001/002), space reclamation (`dfs reclaim`, REQ-STORAGE-004) and purge (`dfs del
@@ -131,54 +132,149 @@ This gets a `DESIGN-...` ID once an approach is actually decided, per this direc
 [`README.md`](README.md) ID scheme ("assign IDs only once a decision is actually settled") - not
 before.
 
-## The rejected fine-grained alternative needs a second look
+### Why the counter idea above is superseded
 
-The draft requirement REQ-MAINTENANCE-010 in
-[`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md) asks
-that a backup is reported as invalid only when data it references was actually overwritten. That is
-the fine-grained tracking that "Reclamation is the natural arming point" above rejects. The
-rejection rests on two assumptions that do not hold for the draft:
+A counter bumped at every reclaim or purge reports every older backup as stale, even when none of
+the freed space was ever reused. REQ-MAINTENANCE-010 asks for the opposite: a backup is reported as
+invalid only when data it references was actually overwritten. The reasoning above rejected
+fine-grained tracking for two reasons. It held that false alarms are cheap, but a user who sees
+frequent false alarms learns to ignore them. It also held that fine-grained tracking couples the
+write path to the backups, but DESIGN-MAINTENANCE-004 below needs no knowledge of backups at all.
+The reasoning above about arming points and about bumping in the same transaction as the freeing
+work remains correct for a counter. It is just no longer needed.
 
-- **False positives are cheap.** The draft requirement treats them as a real cost, because a user
-  who sees frequent false alarms learns to ignore them.
-- **Fine-grained tracking couples the write path to the backups.** It does not have to. The
-  allocator can record which freed ranges it hands out again, together with a monotonic sequence
-  number, without knowing anything about backups. The validity check of REQ-MAINTENANCE-009 then
-  compares a backup's extents with the ranges reused after the backup was taken. That comparison
-  needs the current metadata, which is why REQ-MAINTENANCE-009 has the answer "unknown".
+## DESIGN-MAINTENANCE-004: A record of overwritten store ranges, kept next to the store
+Status: draft
 
-A fine-grained record has to be durable before the bytes it describes are overwritten. Otherwise a
-power loss can lose the record while the overwrite survives. This is the same ordering problem as
-the one described for freed space in
-[`crash-recovery-durability-watermark.md`](crash-recovery-durability-watermark.md).
+The repository keeps a record of which byte ranges of the store were overwritten, and when. A range
+is overwritten when bytes are written below the **high-water mark**, the highest store position
+ever written. Writing above the high-water mark overwrites nothing and only raises the mark.
 
-Two properties apply to any mechanism here, whether a counter or a record of reused ranges:
+**What the record holds:**
 
-- **The danger starts with the first overwrite, not with the reclaim.** A reclaim or purge only
-  makes ranges eligible for reuse. A backup becomes unsafe only once bytes it references are
-  written again. Writes at the end of the store are reuse too, if the end was lowered by a purge of
-  the last chunks. "Reuse" therefore means a write below the highest position ever written, which
-  has to be tracked as a value that never decreases.
-- **The record belongs to the physical store, not to a metadata state.** A restore replaces the
-  metadata with an older state. If the record of overwrites lived only in the metadata, the restore
-  would roll it back, and backups that are already invalid would look valid again. The restore
-  therefore has to keep the newer record, or the record has to live next to the store, outside the
-  database. Outside the database, it also survives the loss of the metadata, which is the
-  situation in which a restore is most needed.
+- A list of non-overlapping ranges `[start, stop)` of the store's address space, the same
+  positions as in `chunk_extents`. Each range carries the sequence number of its latest overwrite.
+- The high-water mark.
+- The highest sequence number handed out so far, and a time stamp for each sequence number.
+- The horizon H, explained below.
 
-### The record keeps a horizon instead of growing forever
+A new entry replaces the parts of older entries that it overlaps. Neighbouring entries with the same
+sequence number merge. Repeated overwrites of the same place therefore do not make the record grow.
 
-An entry with sequence number n only matters for backups taken before n. For every later backup it
-describes an overwrite that happened before the backup and is irrelevant. The record therefore
-keeps a horizon H and drops every entry with a number up to H. A backup taken at H or later still
-gets an exact answer. A backup taken before H gets the answer "unknown" of REQ-MAINTENANCE-009.
+**Who writes it.** Only the allocator (DESIGN-STORE-006 in [`byte-store.md`](byte-store.md)). Before
+it hands out space below the high-water mark, it announces a block of that gap, at most 64 MiB, with
+a new sequence number. It appends the announcement to the record and syncs the record. Only then
+does it hand out space from the block. Later reservations inside an announced block need no new
+entry. One sync per announced block keeps the cost low, at the price of some precision: the part of
+a block that is announced but never written counts as overwritten.
+
+**The high-water mark is durable before it is relied on.** A group commit that references bytes
+above the recorded high-water mark first raises the mark in the record and syncs it. This step
+belongs to the end of a group (DESIGN-DURABILITY-001 in
+[`durable-group-commit.md`](durable-group-commit.md)), after the store sync and before the commit.
+Otherwise a lost update could let a later write into that region count as fresh, although committed
+data was there.
+
+**Why next to the store and not in the database:**
+
+- A restore replaces the metadata with an older state. A record inside the database would be rolled
+  back with it, and backups that are already invalid would look valid again. The record describes
+  the physical store, which a restore does not change.
+- The record survives the loss of the metadata, which is the situation in which a restore is most
+  needed.
+
+**Crash safety.** Every announcement is synced before any byte of its block is written, so the
+record never misses an overwrite. Entries carry a checksum. A torn entry at the end of the record is
+dropped: its block was never handed out, because handing out waits for the sync. Making the record
+compact rewrites it into a new file, syncs it, renames it over the old one and syncs the directory.
+
+**Freed space must be durable before it is announced.** The checkpoint of DESIGN-DURABILITY-004
+runs before the free space is built, so every commit that freed the space is durable before an
+announcement can cover it.
+
+**The horizon.** An entry with sequence number n only matters for backups taken before n. For every
+later backup, it describes an overwrite that happened before the backup and is irrelevant. The
+record therefore keeps a horizon H and drops every entry with a number up to H:
 
 - **By age, by default:** H moves so that the record covers the last six months, the period of
-  REQ-MAINTENANCE-010. The period can be changed. This needs a time stamp per sequence number, one
-  per session or per reserved block, which is negligible.
-- **By size, as a safety net:** if the record exceeds an upper limit, H rises until it fits
-  again. This only happens after unusually large purges, and the software reports it.
+  REQ-MAINTENANCE-010. The period is a setting.
+- **By size, as a safety net:** if the record exceeds an upper limit, H rises until it fits again.
+  This only happens after unusually large purges, and the software reports it.
 
-An alternative of merging neighbouring entries and keeping the higher number was considered and
-rejected. It makes the answers for backups between the two numbers imprecise. The horizon keeps
-every answer within it exact and only limits how old a backup can be.
+A backup taken at H or later still gets an exact answer. A backup taken before H gets the answer
+"unknown".
+
+**Initial high-water mark.** A new repository starts at zero. The Scala migration tool registers
+chunks whose bytes already exist. When it finishes, it sets the high-water mark to the end of the
+highest migrated extent.
+
+**Other writers below the high-water mark.** A future compaction of the store (REQ-STORAGE-005)
+moves live data into freed space. It announces its target ranges in the same way.
+
+### Alternative considered and rejected: merging neighbouring entries to bound the size
+
+Merging neighbours and keeping the higher number bounds the record, but it makes the answers for
+backups between the two numbers imprecise. The horizon keeps every answer within it exact and only
+limits how old a backup can be.
+
+### Alternative considered and rejected: a counter bumped at the first reuse
+
+A counter bumped when a session first reuses freed space is barely more precise than a counter
+bumped at the reclaim. The allocator takes the first gap, so the next write session after a purge
+almost always reuses freed space. It also cannot name the affected files, which a partial restore
+needs.
+
+## DESIGN-MAINTENANCE-005: The validity check
+Status: draft
+
+The repository settings hold the **overwrite counter**: the highest sequence number of the record
+known to this metadata state. Every group commit writes the record's highest sequence number into
+it, in the same transaction. A metadata backup is a snapshot of committed metadata, so it carries
+the counter value c of its own state.
+
+The check of a backup with counter value c:
+
+1. If the record is missing or unreadable, the answer is **unknown**.
+2. If c is lower than the horizon H, the answer is **unknown**.
+3. Otherwise, the check intersects the backup's `chunk_extents` with the record's entries whose
+   sequence number is greater than c. Both are sorted by position, so this is one merge pass.
+4. No overlap: **valid**. Otherwise: **invalid**, and the overlapping extents lead to the affected
+   chunks, contents and live files of the backup.
+
+The answer also reports the backup's "write session open" flag (DESIGN-DURABILITY-005), which tells
+whether the backup was taken from a clean repository.
+
+**Why no overwrite is missed.** A backup references a range with its old bytes only if it was taken
+before that range was freed. Every announcement that covers the range comes after the freeing, so
+its sequence number is greater than every number the backup's state can know. A backup that
+references the new bytes of an announced block does so through chunk rows that were committed in a
+group, and that group commit wrote a counter value at least as high as the announcement.
+
+**Why the counter is in the database.** `dfs db-backup` may run in another process while a mount
+writes. A value read from the record separately from the snapshot would race with it: read before
+the snapshot, it causes false alarms, and read after it, it can miss an overwrite. The counter in the
+same transaction as the chunk rows is always consistent with the snapshot.
+
+**After a restore,** the restored counter is lower than the record's highest number. New
+announcements continue from the record, not from the counter, and the next group commit sets the
+counter again. The high-water mark stays in the record and does not move back.
+
+## DESIGN-MAINTENANCE-006: Restoring a partly invalid backup
+Status: draft
+
+A restore runs the validity check before it replaces anything. It accepts a maximum number of
+affected files, zero by default. A backup whose answer is "unknown" is restored only with an
+explicit option.
+
+If the backup is invalid and affects no more files than the maximum, the restore replaces the
+metadata and, before the repository is used, in one transaction:
+
+- marks the affected chunks and contents as damaged (DESIGN-INTEGRITY-001 in
+  [`damaged-data.md`](damaged-data.md)),
+- replaces the affected files by placeholders and records them as damage events
+  (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)).
+
+If more files are affected, the restore changes nothing and reports the number.
+
+The affected chunks stay referenced by the soft-deleted originals, so the allocator does not hand
+out their ranges again until a purge frees them.

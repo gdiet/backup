@@ -6,8 +6,8 @@ around the whole ingest). The next step is a realistic group size, and that need
 (see "Open design questions").
 **Size**: medium/large. **Do not start without talking to the developer first.**
 **Opened**: 2026-10-25, by the Linux/WSL2 session on `3327`
-**Context**: [`performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md)
-(results and method), [`ingest-on-slow-removable-media.md`](ingest-on-slow-removable-media.md)
+**Context**: [`performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md)
+(results and method), [`ingest-on-slow-removable-media.md`](../ingest-on-slow-removable-media.md)
 (the candidate this belongs to), `REQ-RELIABILITY-001` and `REQ-RELIABILITY-002` in
 `requirements/non-functional/reliability.md`, `REQ-PERFORMANCE-007` in
 `requirements/non-functional/performance.md`, `Repository::migration_begin_batch` and
@@ -21,7 +21,7 @@ The written volume dropped by about 48 times with write cache. The cause is that
 rewrites the same few pages of the write-ahead log.
 
 The experiment patch is stored as
-[`performance/scripts/slow-disk/experiment-outer-transaction.patch`](../performance/scripts/slow-disk/experiment-outer-transaction.patch).
+[`performance/scripts/slow-disk/experiment-outer-transaction.patch`](../../performance/scripts/slow-disk/experiment-outer-transaction.patch).
 It applies to `crates/cli/src/ingest.rs` with `git apply`. With the environment variable
 `DFS_EXPERIMENT_OUTER_TX` set, the whole run is one transaction. It is throwaway code. It has no
 rollback on failure and no ordering guarantee between chunk rows and chunk bytes.
@@ -89,3 +89,21 @@ run loses its open transaction.
 - **Scope.** Ingest and the migration tool are restartable and can use a group commit. Operations
   that delete or move bytes after the database state is fixed cannot. The read-write mount needs
   its own decision.
+
+## Done
+
+**Completed**: 2026-12-02, by the cloud session "cloud rust Superpowers", with the measurements run
+by the julius session "julius rust Superpowers".
+
+The group commit was prototyped on branch `spike/group-commit-sync` (throwaway, not merged), with a
+store sync before every group commit as the variant of interest. Groups were bounded by bytes and
+time instead of a number of operations. It was measured on julius with a USB stick and a USB hard
+disk under both Windows removal policies, instead of the emulated device. Results and method are in
+[`../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
+
+The open design questions of this item are answered by the draft decisions in
+[`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md): the order
+of rows and bytes (DESIGN-DURABILITY-001), when to commit (DESIGN-DURABILITY-002), the sync before
+the commit and its interaction with concurrent writers (DESIGN-DURABILITY-001 and -003), rollback
+(DESIGN-DURABILITY-006), and the scope, which covers ingest and the read-write mount alike.
+Implementing the group commit is now part of that design's implementation, not a separate task.
