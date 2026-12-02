@@ -102,7 +102,7 @@ soft-deleted entry immediately. A purged entry cannot be recovered.
 `reclaim` keeps soft-deleted entries whose content a check found damaged, and every soft-deleted
 directory that contains one. Such an entry can hold the only remaining copy of a file's intact
 parts. `--include-damaged` purges them as well. To purge one of them on its own, run
-`dfs del --purge` on its `[deleted]` path. `dfs damage-events` lists the damaged files.
+`dfs del --purge` on its `[deleted]` path. `dfs damage-events` lists the findings.
 
 ## Repository maintenance
 
@@ -111,8 +111,11 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
 - `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
   lock that is still held.
-- `dfs damage-events` lists every file that a check found damaged, with the time, the check, what
-  was done to the file, and its path at that time. `--utc` shows the times in UTC.
+- `dfs damage-events` lists every finding of damaged data: the time, the check that found it, what
+  was done to the file, and the file's path at that time (`-` if no file used the data). `--utc`
+  shows the times in UTC. A file listed as replaced by a placeholder at `/d/a.txt` is kept as
+  `/d/[deleted]/a.txt`. If that name was deleted again later, `dfs list /d/[deleted]/[all]` shows
+  every deleted version with its deletion time.
 
 ## Potentially dangerous options
 

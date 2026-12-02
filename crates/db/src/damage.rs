@@ -3,7 +3,9 @@
 //! hash and therefore never finds such a row, so no deduplication and no reference ingest reuses
 //! it (REQ-INTEGRITY-004).
 //!
-//! `pub(crate)` only, reached exclusively through [`crate::Repository`] (DESIGN-METADATA-006).
+//! The functions are `pub(crate)` and reached only through [`crate::Repository`]
+//! (DESIGN-METADATA-006). [`DamageCheck`], [`DamageAction`] and [`DamageEvent`] are public, as the
+//! vocabulary of [`crate::Repository::record_damage`] and [`crate::Repository::damage_events`].
 
 use std::collections::BTreeSet;
 
@@ -135,8 +137,9 @@ pub struct DamageEvent {
     /// The entry's repository path at the time of the finding. `None` for
     /// [`DamageAction::NoEntry`].
     pub path: Option<String>,
-    /// The damaged content. A record only: the content may be reclaimed later.
-    pub content_id: Option<i64>,
+    /// The damaged content. A record only: the content may be reclaimed later, and its id reused
+    /// for an unrelated content.
+    pub content_id: i64,
 }
 
 impl DamageCheck {
@@ -196,7 +199,7 @@ pub(crate) fn record_damage(
                 found_by,
                 action: DamageAction::NoEntry,
                 path: None,
-                content_id: Some(content_id),
+                content_id,
             });
         }
         for (entry_id, soft_deleted) in entries {
@@ -220,7 +223,7 @@ pub(crate) fn record_damage(
                 found_by,
                 action,
                 path: Some(path),
-                content_id: Some(content_id),
+                content_id,
             });
         }
     }
@@ -470,7 +473,7 @@ mod tests {
             found_by,
             action,
             path: path.map(str::to_string),
-            content_id: Some(content_id),
+            content_id,
         }
     }
 
@@ -728,5 +731,85 @@ mod tests {
             "got: {err:?}"
         );
         assert_eq!(repo.find_chunk(10, &[0x7D; 20]).unwrap(), Some(chunk));
+    }
+
+    #[test]
+    fn one_call_records_every_content_and_sorts_an_entryless_one_last() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (shared, _) = crate::test_chunk(&repo, 10, &[0x81; 20]).unwrap();
+        let orphan = repo
+            .find_or_create_content(10, &[0x82; 20], &[shared])
+            .unwrap();
+        let used = repo
+            .find_or_create_content(20, &[0x83; 20], &[shared, shared])
+            .unwrap();
+        repo.settle_file(0, "z", 100, used).unwrap();
+        let d = repo.mkdir(0, "d", 100).unwrap();
+        repo.settle_file(d, "a", 100, used).unwrap();
+
+        let events = repo
+            .record_damage(&[shared], DamageCheck::Verification, 500, empty)
+            .unwrap();
+
+        let expected = vec![
+            event(
+                DamageCheck::Verification,
+                DamageAction::KeptInTree,
+                Some("/d/a"),
+                used,
+                500,
+            ),
+            event(
+                DamageCheck::Verification,
+                DamageAction::KeptInTree,
+                Some("/z"),
+                used,
+                500,
+            ),
+            event(
+                DamageCheck::Verification,
+                DamageAction::NoEntry,
+                None,
+                orphan,
+                500,
+            ),
+        ];
+        assert_eq!(events, expected);
+        assert_eq!(repo.damage_events().unwrap(), expected);
+    }
+
+    #[test]
+    fn record_damage_in_group_mode_becomes_visible_when_the_group_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        let empty = empty_content(&repo);
+        let (_, chunk, _) = file(&repo, 0, "a", 0x84);
+        let other =
+            rusqlite::Connection::open(crate::meta_dir(&repo_root).join(crate::META_DB_FILE))
+                .unwrap();
+        let committed_events = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM damage_events", [], |row| row.get(0))
+                .unwrap()
+        };
+        repo.begin_groups().unwrap();
+
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            committed_events(&other),
+            0,
+            "the open group is not committed"
+        );
+
+        repo.end_group(|| Ok(())).unwrap();
+
+        assert_eq!(committed_events(&other), 1);
+        let placeholder = repo.resolve_path("/a").unwrap().unwrap();
+        assert_eq!(placeholder.content_id, Some(empty));
     }
 }

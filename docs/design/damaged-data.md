@@ -36,8 +36,9 @@ The properties this gives:
   equal. This also holds when the same bytes are damaged more than once: a damaged chunk is
   marked, an intact copy is stored again under the original hash, and that copy is damaged later.
   Both damaged rows then carry the same original 20 bytes, but different ids.
-- **Reading is unchanged.** Extents, reference counts and reclaim do not look at the hash. A file
-  that uses damaged data stays readable as far as its data is intact.
+- **Reading is unchanged.** Extents, reference counts and the reclaim cascade of a purge do not
+  look at the hash. A file that uses damaged data stays readable as far as its data is intact. Only
+  the choice of which soft-deleted entries a bulk purge removes looks at it (DESIGN-INTEGRITY-004).
 
 A content that uses a damaged chunk is marked damaged as well. Its hash describes the original
 file, which its chunks no longer reproduce, so whole-file deduplication must not link to it either.
@@ -96,7 +97,9 @@ replaces it together with the tree it describes.
 The verification of REQ-INTEGRITY-001 marks damaged data in the same way, but leaves the files in
 the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table.
 
-The placeholders and the table live in `crates/db/src/damage.rs` (`Repository::record_damage`).
+The findings are handled by `damage::record_damage` in `crates/db/src/damage.rs`, reached through
+`Repository::record_damage`. The placeholder itself is `tree::replace_with_placeholder` in
+`crates/db/src/tree.rs`.
 
 ### Alternative considered and rejected: a setting that keeps such files unchanged
 

@@ -283,6 +283,8 @@ Both `chunks.hash` and `contents.hash` truncate BLAKE3's extendable-output funct
 bytes rather than storing its full 256-bit output. Truncating costs nothing in compute (the XOF
 already computes enough internal state to extract more output; extracting less is not cheaper), so
 the only real trade-off is a smaller stored/indexed value against a smaller collision margin.
+A damaged chunk or content carries 28 bytes instead: the original hash, then its own row id
+(DESIGN-INTEGRITY-001 in [`damaged-data.md`](damaged-data.md)).
 
 Accidental collisions are not a realistic concern at this width, at any repository size this
 project could plausibly reach: the birthday-bound collision probability for n hashed items in a
@@ -313,8 +315,9 @@ against a bug elsewhere silently inserting malformed data that would otherwise s
 if at all:
 
 ```sql
--- on chunks and contents:
-CONSTRAINT chk_..._hash_length CHECK (length(hash) = 20)
+-- on chunks and contents: 20 bytes, or 28 for a damaged row (DESIGN-INTEGRITY-001 in
+-- damaged-data.md)
+CONSTRAINT chk_..._hash_length CHECK (length(hash) IN (20, 28))
 
 -- on chunk_extents:
 CONSTRAINT chk_chunk_extents_range CHECK (stop > start)

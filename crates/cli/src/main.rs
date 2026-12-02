@@ -336,7 +336,7 @@ enum Commands {
         repository: Option<PathBuf>,
     },
     // REQ-RELIABILITY-005.
-    /// Lists every file that a check found damaged, and what was done to it.
+    /// Lists every finding of damaged data, and what was done about it.
     DamageEvents {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.

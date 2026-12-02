@@ -228,6 +228,11 @@ Scope which checks apply by what actually changed, not by how large the change l
 - While iterating mid-task, before actually proposing a commit, `cargo check` is a fine faster
   substitute for `cargo build` to get a quick compile signal. It is not a substitute for the full
   suite below, which still has to run once before proposing a commit.
+- A superpowers plan's `task-done` script records the last `test result` line of the test command
+  it runs. Without `--lib`, that line belongs to the last test binary cargo runs (integration tests
+  or doc tests), not to the unit tests. Pass `--lib` (e.g. `cargo test -p db --lib damage`), or
+  `--bin dfs` for the `cli` crate, which has no library target. The ledger then shows the tests that
+  actually ran.
 
 Full suite:
 - `cargo build`

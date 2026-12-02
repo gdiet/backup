@@ -95,7 +95,7 @@ mod tests {
             found_by,
             action,
             path: path.map(str::to_string),
-            content_id: Some(7),
+            content_id: 7,
         }
     }
 

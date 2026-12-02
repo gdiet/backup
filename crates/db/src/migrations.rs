@@ -115,7 +115,8 @@ CREATE INDEX chunk_extents_start_idx ON chunk_extents(start);
 
 -- Every finding of damaged data and what was done about it (DESIGN-INTEGRITY-002 in
 -- damaged-data.md). A record, not a reference: path is the entry's repository path at the time of
--- the finding, and content_id has no foreign key, because the content may be reclaimed later.
+-- the finding, and content_id has no foreign key, because the content may be reclaimed later and
+-- its id reused.
 CREATE TABLE damage_events (
   id         INTEGER PRIMARY KEY,
   -- Unix epoch milliseconds.
@@ -126,7 +127,7 @@ CREATE TABLE damage_events (
   action     INTEGER NOT NULL,
   -- NULL if no entry used the content.
   path       TEXT,
-  content_id INTEGER
+  content_id INTEGER NOT NULL
 );
 
 -- Chunk-level ref-counting.
