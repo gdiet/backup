@@ -182,6 +182,13 @@ pub enum Error {
     /// The operation commits on its own or needs the connection outside a transaction, so it is
     /// refused while the write session commits in groups (`Repository::begin_groups`).
     InGroupMode,
+    /// [`Repository::reclaim`] failed after it had already purged entries. Those purges are
+    /// committed and stay done.
+    ReclaimStopped {
+        purged: u64,
+        reclaimed_bytes: u64,
+        source: Box<Error>,
+    },
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
@@ -336,6 +343,15 @@ impl std::fmt::Display for Error {
             Error::InGroupMode => write!(
                 f,
                 "this operation is not possible while a write session commits its changes in groups"
+            ),
+            Error::ReclaimStopped {
+                purged,
+                reclaimed_bytes,
+                source,
+            } => write!(
+                f,
+                "{source} (the reclaim stopped after it purged {purged} soft-deleted entries, \
+                 {reclaimed_bytes} bytes)"
             ),
             Error::Io(err) => write!(f, "{err}"),
             Error::Sqlite(err) => write!(f, "{err}"),
@@ -969,6 +985,9 @@ impl Repository {
     /// holds the chunks of its files in progress unlinked, so no write session may run meanwhile:
     /// the caller holds the repository's write lock, and this repository must not commit in groups
     /// ([`Error::InGroupMode`]).
+    ///
+    /// Every purge commits on its own. An error after the first purge therefore comes as
+    /// [`Error::ReclaimStopped`], which reports the purges already done.
     pub fn reclaim(
         &self,
         now_millis: i64,
@@ -988,10 +1007,11 @@ impl Repository {
 
         let mut result = ReclaimResult::default();
         for id in ids {
-            if !include_damaged
+            let damaged = !include_damaged
                 && self
-                    .with_connection(|conn, _cache| damage::subtree_has_damaged_content(conn, id))?
-            {
+                    .with_connection(|conn, _cache| damage::subtree_has_damaged_content(conn, id))
+                    .map_err(|err| result.stopped(err))?;
+            if damaged {
                 result.kept_damaged += 1;
                 continue;
             }
@@ -1001,10 +1021,12 @@ impl Repository {
                     result.reclaimed_bytes += purge.reclaimed_bytes;
                 }
                 Err(Error::NoSuchEntry(_)) => {}
-                Err(err) => return Err(err),
+                Err(err) => return Err(result.stopped(err)),
             }
         }
-        result.unlinked_bytes = self.delete_unlinked_chunks()?;
+        result.unlinked_bytes = self
+            .delete_unlinked_chunks()
+            .map_err(|err| result.stopped(err))?;
         Ok(result)
     }
 
@@ -1781,6 +1803,21 @@ pub struct ReclaimResult {
     /// The bytes of the chunks that no content linked, freed as well (DESIGN-STORE-009 in
     /// `docs/design/byte-store.md`). Not part of `reclaimed_bytes`.
     pub unlinked_bytes: u64,
+}
+
+impl ReclaimResult {
+    /// `err` as the error of a reclaim that got this far: wrapped in [`Error::ReclaimStopped`] once
+    /// entries were purged, because those purges are committed and the caller has to learn of them.
+    fn stopped(&self, err: Error) -> Error {
+        if self.purged == 0 {
+            return err;
+        }
+        Error::ReclaimStopped {
+            purged: self.purged,
+            reclaimed_bytes: self.reclaimed_bytes,
+            source: Box::new(err),
+        }
+    }
 }
 
 /// The database's current on-disk size, in bytes (`page_count * page_size`) - matches

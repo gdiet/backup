@@ -41,4 +41,15 @@ foreign key. The error context is deferred:
 
 ## Decision
 
-Not decided yet.
+2026-12-03, by the developer: fix both.
+
+## Done
+
+2026-12-03, by a native Windows session (Desktop app). Finding 6: commit `89946664` adds the tests
+`freeing_unlinked_chunks_checks_for_groups_under_its_own_lock_hold`,
+`reclaim_counts_every_extent_of_an_unlinked_chunk`,
+`reclaim_frees_a_damaged_chunk_that_no_content_links` and
+`a_reclaim_before_the_check_keeps_the_check_working`. Each failed when its part of the code was
+broken on purpose. Finding 7: `Repository::reclaim` returns `Error::ReclaimStopped` for an error
+after the first purge. It names the purged entries and bytes, tested by
+`a_reclaim_that_fails_after_purges_reports_them`.

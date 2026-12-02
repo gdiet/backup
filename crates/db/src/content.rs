@@ -764,6 +764,51 @@ mod tests {
     }
 
     #[test]
+    fn a_reclaim_that_fails_after_purges_reports_them() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        let (old_chunk, _) = crate::test_chunk(&repo, 10, HASH_A).unwrap();
+        let old = repo
+            .find_or_create_content(10, CONTENT_HASH, &[old_chunk])
+            .unwrap();
+        let old_entry = repo.settle_file(0, "old", 100, old).unwrap();
+        repo.unlink_file(old_entry, 200).unwrap();
+        let (kept_chunk, _) = crate::test_chunk(&repo, 25, HASH_B).unwrap();
+        let kept = repo
+            .find_or_create_content(25, &[0xDDu8; 20], &[kept_chunk])
+            .unwrap();
+        repo.settle_file(0, "kept", 100, kept).unwrap();
+        // A drifted count makes the last step fail on the foreign key.
+        repo.with_connection(|conn, _cache| {
+            Ok(conn.execute(
+                "UPDATE chunks SET ref_count = 0 WHERE id = ?1",
+                params![kept_chunk],
+            )?)
+        })
+        .unwrap();
+
+        let err = repo
+            .reclaim(10_000, 0, false)
+            .expect_err("the last step fails on the foreign key");
+
+        let crate::Error::ReclaimStopped {
+            purged,
+            reclaimed_bytes,
+            ..
+        } = &err
+        else {
+            panic!("got: {err:?}");
+        };
+        assert_eq!((*purged, *reclaimed_bytes), (1, 10));
+        assert!(
+            err.to_string()
+                .contains("stopped after it purged 1 soft-deleted entries, 10 bytes"),
+            "got: {err}"
+        );
+        assert!(repo.deleted_entry_by_id(old_entry).unwrap().is_none());
+    }
+
+    #[test]
     fn reclaim_counts_every_extent_of_an_unlinked_chunk() {
         let (repo, _dir) = repo();
         repo.load_free_space().unwrap();
