@@ -385,6 +385,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reclaim_before_the_check_keeps_the_check_working() {
+        let f = Fixture::new();
+        let ranges = {
+            let repo = db::open_repository(&f.root).unwrap();
+            repo.load_free_space().unwrap();
+            repo.begin_groups().unwrap();
+            let store = f.store();
+            let a = write_file(&repo, &store, "a");
+            let b = write_file(&repo, &store, "b");
+            // The newest chunk belongs to a file whose import did not finish.
+            let unlinked = repo.reserve_chunk_space(CHUNK as i64).unwrap();
+            repo.insert_chunk(CHUNK as i64, &[0x5A; HASH_WIDTH], &unlinked)
+                .unwrap();
+            repo.end_group(|| store.sync()).unwrap();
+            vec![a, b]
+        };
+        f.damage(&ranges[1]);
+
+        let result = db::open_repository(&f.root)
+            .unwrap()
+            .reclaim(NOW, 0, false)
+            .unwrap();
+
+        assert_eq!(result.unlinked_bytes, CHUNK as u64);
+        let outcome = f.check().unwrap().expect("a check is due");
+        assert_eq!(paths(&outcome), vec!["/b"]);
+        assert_eq!(outcome.chunks_read, 2);
+        assert_eq!(f.flag(), None);
+    }
+
+    #[test]
     fn a_chunk_already_marked_is_skipped() {
         let f = Fixture::new();
         let ranges = f.session(&["a", "b"], false);

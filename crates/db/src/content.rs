@@ -746,6 +746,40 @@ mod tests {
     }
 
     #[test]
+    fn freeing_unlinked_chunks_checks_for_groups_under_its_own_lock_hold() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        crate::test_chunk(&repo, 25, HASH_B).unwrap();
+
+        // Called directly, past the check that `reclaim` makes before its purges, so only the
+        // check under the lock hold of the deletion can refuse.
+        let result = repo.delete_unlinked_chunks();
+
+        assert!(
+            matches!(result, Err(crate::Error::InGroupMode)),
+            "got: {result:?}"
+        );
+        assert!(repo.find_chunk(25, HASH_B).unwrap().is_some());
+    }
+
+    #[test]
+    fn reclaim_counts_every_extent_of_an_unlinked_chunk() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        let ranges = repo.reserve_chunk_space(25).unwrap();
+        assert_eq!(ranges.len(), 1, "a fresh store hands out one range");
+        let (start, stop) = ranges[0];
+        // The same 25 bytes, recorded as two extents.
+        repo.insert_chunk(25, HASH_B, &[(start, start + 10), (start + 10, stop)])
+            .unwrap();
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert_eq!(result.unlinked_bytes, 25);
+    }
+
+    #[test]
     fn freeing_unlinked_chunks_keeps_a_linked_chunk_whose_count_drifted() {
         let (repo, _dir) = repo();
         repo.load_free_space().unwrap();

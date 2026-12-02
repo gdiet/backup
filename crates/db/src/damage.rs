@@ -680,6 +680,32 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_frees_a_damaged_chunk_that_no_content_links() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (chunk, _) = crate::test_chunk(&repo, 10, &[0x7C; 20]).unwrap();
+        let events = repo
+            .record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+        assert_eq!(events, Vec::new(), "a chunk without a content has no event");
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert_eq!(result.unlinked_bytes, 10);
+        assert_eq!(result.kept_damaged, 0);
+        let remaining: i64 = repo
+            .with_connection(|conn, _cache| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM chunks WHERE id = ?1",
+                    [chunk],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn reclaim_with_include_damaged_purges_them_as_well() {
         let (repo, _dir) = repo();
         let empty = empty_content(&repo);
