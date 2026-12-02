@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -35,6 +36,8 @@ struct PoolCtx {
     repo: Arc<db::Repository>,
     store: Arc<store::ByteStore>,
     cdc_target_size_bits: u32,
+    /// Set once the run is to stop: no further chunk is read.
+    stop: Arc<AtomicBool>,
 }
 
 /// One file ready to be read, chunked, and settled.
@@ -157,6 +160,8 @@ impl Drop for FileJobPool {
 struct Ctx {
     repo: Arc<db::Repository>,
     pool: FileJobPool,
+    /// Set once the run is to stop: no further source or directory entry is submitted.
+    stop: Arc<AtomicBool>,
 }
 
 /// Accumulates one ingest run's result: how many files actually landed in the repository, plus a
@@ -182,6 +187,10 @@ impl Outcome {
     }
 }
 
+// `stop` is the one parameter `run` creates itself rather than passing through from the command
+// line; grouping it with an unrelated option into a struct only to stay under the threshold would
+// be its own premature abstraction, so `#[allow]` instead.
+#[allow(clippy::too_many_arguments)]
 fn try_run(
     repo_path: &Path,
     default_path_used: bool,
@@ -190,6 +199,7 @@ fn try_run(
     reference: Option<&str>,
     force_reference: bool,
     ram_budget_gross_bytes: u64,
+    stop: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
@@ -264,11 +274,13 @@ fn try_run(
             repo: Arc::clone(&repo),
             store: Arc::clone(&store),
             cdc_target_size_bits,
+            stop: Arc::clone(stop),
         },
     );
     let ctx = Ctx {
         repo: Arc::clone(&repo),
         pool,
+        stop: Arc::clone(stop),
     };
     // The pool must be gone before the last group ends, so that every write its workers made has
     // returned and is covered by the final sync (DESIGN-STORE-008 in `docs/design/byte-store.md`).
@@ -281,14 +293,23 @@ fn try_run(
             None => message,
         }
     });
-    match check_report {
+    let result = match check_report {
         Some(report) => match result {
             Ok(message) => Ok(format!("{report}\n{message}")),
             Err(message) => Err(format!("{report}\n{message}")),
         },
         None => result,
+    };
+    // An interrupted run ended its session regularly above, but it is not a success: the files
+    // it had not imported yet were skipped.
+    if stop.load(Ordering::SeqCst) {
+        let (Ok(message) | Err(message)) = result;
+        return Err(format!("{INTERRUPTED}\n{message}"));
     }
+    result
 }
+
+const INTERRUPTED: &str = "interrupted: files not yet imported were skipped";
 
 /// The files of the group a stopped write session rolled back (DESIGN-DURABILITY-006 in
 /// `docs/design/durable-group-commit.md`), `None` if it held none. Directories are not listed: a
@@ -353,6 +374,9 @@ fn ingest_all(
 
     let mut outcome = Outcome::default();
     for source_path in &source_paths {
+        if ctx.stop.load(Ordering::SeqCst) {
+            break;
+        }
         let Some(name) = source_path.file_name().and_then(|n| n.to_str()) else {
             outcome.warnings.push(format!(
                 "{}: has no usable file name - skipped",
@@ -518,6 +542,9 @@ fn ingest_dir(
     let mut file_jobs = Vec::new();
 
     for entry in entries {
+        if ctx.stop.load(Ordering::SeqCst) {
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -670,7 +697,11 @@ fn ingest_file_job(
         size,
         {
             use std::io::Read;
+            let stop = Arc::clone(&ctx.stop);
             move |_pos, len| {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                }
                 let mut buf = vec![0u8; len as usize];
                 file.read_exact(&mut buf)?;
                 Ok(buf)
@@ -690,6 +721,12 @@ fn ingest_file_job(
                 }),
                 Err(err) => Err(format!("{}: {err}", source_path.display())),
             }
+        }
+        Err(SettleError::Read(err)) if err.kind() == io::ErrorKind::Interrupted => {
+            Ok(Outcome::warning(format!(
+                "{}: not imported: interrupted",
+                source_path.display()
+            )))
         }
         Err(SettleError::Read(err)) => Ok(Outcome::warning(format!(
             "{}: {err}",
@@ -856,6 +893,23 @@ pub fn run(
     force_reference: bool,
     ram_budget_gross_bytes: u64,
 ) {
+    // The first Ctrl+C lets the run end its session regularly, so the repository is not left
+    // possibly damaged (DESIGN-DURABILITY-005). The second one exits at once and leaves the
+    // "write session open" flag set, so the recovery check runs before the next write session.
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = Arc::clone(&stop);
+        if let Err(err) = ctrlc::set_handler(move || {
+            if stop.swap(true, Ordering::SeqCst) {
+                std::process::exit(INTERRUPTED_EXIT_CODE);
+            }
+            eprintln!(
+                "stopping: files not yet imported are skipped; press Ctrl+C again to stop at once"
+            );
+        }) {
+            eprintln!("warning: Ctrl+C cannot stop this run cleanly: {err}");
+        }
+    }
     match try_run(
         repo_path,
         default_path_used,
@@ -864,14 +918,24 @@ pub fn run(
         reference,
         force_reference,
         ram_budget_gross_bytes,
+        &stop,
     ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
-            std::process::exit(1);
+            let code = if stop.load(Ordering::SeqCst) {
+                INTERRUPTED_EXIT_CODE
+            } else {
+                1
+            };
+            std::process::exit(code);
         }
     }
 }
+
+/// The exit code of a run that Ctrl+C stopped: 128 plus the number of `SIGINT`, the shell
+/// convention.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
 
 #[cfg(test)]
 mod tests {
@@ -954,6 +1018,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect_err("must fail - repo_path holds no repository");
         assert!(
@@ -979,6 +1044,7 @@ mod tests {
             None,
             false,
             1024,
+            &no_stop(),
         )
         .expect_err("the RAM budget cannot fit even one chunk of this repository's chunk size");
         assert!(message.contains("RAM budget too small"), "got: {message}");
@@ -998,6 +1064,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect_err("must fail - the target does not exist");
         assert!(message.contains("no such repository path"));
@@ -1020,6 +1087,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed - the target path is creatable");
         assert!(message.contains("imported"));
@@ -1047,17 +1115,11 @@ mod tests {
         let file_path = source_root.path().join("a.txt");
         fs::write(&file_path, b"hello world").unwrap();
         let repo = Arc::new(repo);
-        let ctx = Ctx {
-            repo: Arc::clone(&repo),
-            pool: FileJobPool::new(
-                1,
-                PoolCtx {
-                    repo: Arc::clone(&repo),
-                    store: Arc::new(store::ByteStore::new(db::data_dir(&repo_root), false)),
-                    cdc_target_size_bits: 20,
-                },
-            ),
-        };
+        let ctx = ctx_with_store(
+            &repo,
+            store::ByteStore::new(db::data_dir(&repo_root), false),
+            &no_stop(),
+        );
 
         let err = ingest_all(ctx, &[file_path.display().to_string()], "/", None, false)
             .expect_err("a stopped session must abort the run");
@@ -1065,18 +1127,138 @@ mod tests {
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
     }
 
+    #[test]
+    fn a_stop_before_the_run_imports_nothing_and_ends_regularly() {
+        let (repo, repo_dir, source_root) = setup();
+        drop(repo);
+        let repo_root = repo_dir.path().join("repo");
+        fs::write(source_root.path().join("a.txt"), b"hello").unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let err = try_run(
+            &repo_root,
+            false,
+            &[source_root.path().join("a.txt").display().to_string()],
+            "/",
+            None,
+            false,
+            default_ram_budget(),
+            &stop,
+        )
+        .expect_err("an interrupted run must not report success");
+
+        assert!(err.starts_with("interrupted:"), "got: {err}");
+        let repo = db::open_repository(&repo_root).unwrap();
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+        assert_eq!(repo.write_session_open().unwrap(), None);
+    }
+
+    #[test]
+    fn a_stop_during_a_file_read_does_not_import_that_file() {
+        let (repo, repo_dir, source_root) = setup();
+        let data_dir = db::data_dir(&repo_dir.path().join("repo"));
+        repo.load_free_space().unwrap();
+        let repo = Arc::new(repo);
+        let file_path = source_root.path().join("a.txt");
+        fs::write(&file_path, b"not empty").unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let ctx = pool_ctx(&repo, store::ByteStore::new(data_dir, false), &stop);
+
+        let outcome = ingest_file_job(
+            &ctx,
+            &file_path,
+            &fs::metadata(&file_path).unwrap(),
+            0,
+            "a.txt",
+            None,
+        )
+        .expect("an interrupted read is not a backend failure");
+
+        assert_eq!(outcome.imported, 0);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(
+            outcome.warnings[0].ends_with("not imported: interrupted"),
+            "got: {:?}",
+            outcome.warnings
+        );
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn files_settled_before_a_stop_are_committed() {
+        let (repo, repo_dir, source_root) = setup();
+        let repo_root = repo_dir.path().join("repo");
+        let data_dir = db::data_dir(&repo_root);
+        repo.load_free_space().unwrap();
+        let repo = Arc::new(repo);
+        let store = Arc::new(store::ByteStore::new(data_dir.clone(), false));
+        let committer = GroupCommitter::start(
+            Arc::clone(&repo),
+            {
+                let store = Arc::clone(&store);
+                Arc::new(move || store.sync())
+            },
+            db::GroupBounds::DEFAULT,
+        )
+        .unwrap();
+        fs::write(source_root.path().join("a.txt"), b"first").unwrap();
+        fs::write(source_root.path().join("b.txt"), b"second").unwrap();
+        let stop = no_stop();
+
+        ingest_all(
+            ctx_with_store(&repo, store::ByteStore::new(data_dir.clone(), false), &stop),
+            &[source_root.path().join("a.txt").display().to_string()],
+            "/",
+            None,
+            false,
+        )
+        .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        ingest_all(
+            ctx_with_store(&repo, store::ByteStore::new(data_dir, false), &stop),
+            &[source_root.path().join("b.txt").display().to_string()],
+            "/",
+            None,
+            false,
+        )
+        .unwrap();
+        committer.finish().unwrap();
+
+        let fresh = db::open_repository(&repo_root).unwrap();
+        assert!(fresh.resolve_path("/a.txt").unwrap().is_some());
+        assert!(fresh.resolve_path("/b.txt").unwrap().is_none());
+        assert_eq!(fresh.write_session_open().unwrap(), None);
+    }
+
+    /// A stop flag that is never set.
+    fn no_stop() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    /// The [`PoolCtx`] of one ingest run over `store`.
+    fn pool_ctx(
+        repo: &Arc<db::Repository>,
+        store: store::ByteStore,
+        stop: &Arc<AtomicBool>,
+    ) -> PoolCtx {
+        PoolCtx {
+            repo: Arc::clone(repo),
+            store: Arc::new(store),
+            cdc_target_size_bits: 20,
+            stop: Arc::clone(stop),
+        }
+    }
+
     /// A [`Ctx`] with a one-worker pool over `store`.
-    fn ctx_with_store(repo: &Arc<db::Repository>, store: store::ByteStore) -> Ctx {
+    fn ctx_with_store(
+        repo: &Arc<db::Repository>,
+        store: store::ByteStore,
+        stop: &Arc<AtomicBool>,
+    ) -> Ctx {
         Ctx {
             repo: Arc::clone(repo),
-            pool: FileJobPool::new(
-                1,
-                PoolCtx {
-                    repo: Arc::clone(repo),
-                    store: Arc::new(store),
-                    cdc_target_size_bits: 20,
-                },
-            ),
+            pool: FileJobPool::new(1, pool_ctx(repo, store, stop)),
+            stop: Arc::clone(stop),
         }
     }
 
@@ -1091,7 +1273,11 @@ mod tests {
         fs::create_dir(&seed).unwrap();
         fs::write(seed.join("stored.txt"), b"already stored").unwrap();
         ingest_all(
-            ctx_with_store(&repo, store::ByteStore::new(data_dir.clone(), false)),
+            ctx_with_store(
+                &repo,
+                store::ByteStore::new(data_dir.clone(), false),
+                &no_stop(),
+            ),
             &[seed.display().to_string()],
             "/",
             None,
@@ -1106,7 +1292,7 @@ mod tests {
         // A read-only store fails every write, as a failing device does. The write failure aborts
         // the run (REQ-INGEST-004); a.txt, imported before it without a write, stays.
         let err = ingest_all(
-            ctx_with_store(&repo, store::ByteStore::new(data_dir, true)),
+            ctx_with_store(&repo, store::ByteStore::new(data_dir, true), &no_stop()),
             &[
                 sources.join("a.txt").display().to_string(),
                 sources.join("b.txt").display().to_string(),
@@ -1133,7 +1319,7 @@ mod tests {
         fs::create_dir(source_root.path().join("d")).unwrap();
         fs::write(source_root.path().join("d").join("b.txt"), b"second").unwrap();
         ingest_all(
-            ctx_with_store(&repo, store::ByteStore::new(data_dir, false)),
+            ctx_with_store(&repo, store::ByteStore::new(data_dir, false), &no_stop()),
             &[
                 source_root.path().join("a.txt").display().to_string(),
                 source_root.path().join("d").display().to_string(),
@@ -1179,6 +1365,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1210,6 +1397,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
         assert!(message.contains("imported 1 file"));
@@ -1251,6 +1439,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
         assert!(message.contains("imported 2 file"));
@@ -1293,6 +1482,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
         assert!(message.contains("imported 50 file"), "got: {message}");
@@ -1327,6 +1517,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1356,6 +1547,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1392,6 +1584,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1427,6 +1620,7 @@ mod tests {
             None,
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed overall - only one item was unreadable");
         assert!(message.contains("imported 1 file"));
@@ -1479,6 +1673,7 @@ mod tests {
             Some("/reference"),
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1537,6 +1732,7 @@ mod tests {
             Some("/reference"),
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1592,6 +1788,7 @@ mod tests {
             Some("/reference"),
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect("must succeed");
 
@@ -1625,6 +1822,7 @@ mod tests {
             Some("/"),
             false,
             default_ram_budget(),
+            &no_stop(),
         )
         .expect_err("must fail - the reference does not correspond to the sources");
         assert!(message.contains("does not correspond closely enough"));
@@ -1650,6 +1848,7 @@ mod tests {
             Some("/"),
             true,
             default_ram_budget(),
+            &no_stop(),
         );
         assert!(
             message.is_ok(),

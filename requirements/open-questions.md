@@ -77,17 +77,17 @@ identifier. Is a separate, repository-wide listing (every soft-deleted entry any
 command, not scoped to a location a caller already suspects) still worth having on top of that, for
 a caller who does not know or suspect where a deleted entry used to live?
 
-### Graceful interrupt during a long-running ingest or restore run
+### Graceful interrupt during a long-running restore run
 
 Status: idea
 
-Should `dfs ingest`/`dfs restore` catch an interrupt signal (Ctrl+C/SIGTERM) during a long,
-multi-item run and stop cleanly after the item currently in progress, rather than terminating
-immediately mid-item? REQ-RESTORE's/REQ-INGEST's own crash-safety (temp-file-then-rename writes,
-REQ-INGEST-004's per-item resilience) already means an abrupt kill leaves no corrupted output -
-only an incomplete run, some items done and some not, which is not itself unsafe. So this is purely
-a UX question - a clean "stopped after N of M items" outcome and exit code versus none - not a
-data-safety gap the way it was for the predecessor's own equivalent mechanism.
+Should `dfs restore` catch an interrupt signal (Ctrl+C/SIGTERM) during a long, multi-item run and
+stop cleanly after the item currently in progress, rather than terminating immediately mid-item?
+Every restored file is written to a temporary file first and then renamed. An abrupt kill therefore
+leaves no corrupted output, only an incomplete run with some items done and some not. So this is
+purely a UX question: a clean "stopped after N of M items" outcome and exit code versus none.
+`dfs ingest` already stops cleanly on the first interrupt, because an abrupt end of its write
+session leaves the repository possibly damaged until the recovery check has run.
 
 ### Default mountpoint when none is given
 

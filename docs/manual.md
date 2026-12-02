@@ -41,6 +41,11 @@ cannot be written to the repository, the import stops. If the storage device fai
 written data is stored, the import stops as well, and the command lists the files whose import was
 not yet confirmed as not imported. Files imported before that stay in the repository.
 
+Ctrl+C stops an import cleanly. A file whose import has not finished is not imported. Every file
+imported before stays, and the command ends with exit code 130. A second Ctrl+C stops at once. The
+repository then counts as possibly damaged until the recovery check has run (see "After an abrupt
+end" below).
+
 ### Browse without mounting
 
 ```
