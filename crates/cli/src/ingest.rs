@@ -1236,7 +1236,8 @@ mod tests {
         let data_dir = db::data_dir(&repo_root);
         repo.load_free_space().unwrap();
         let repo = Arc::new(repo);
-        let store = Arc::new(store::ByteStore::new(data_dir.clone(), false));
+        // One store for the writes and the sync, so that the sync covers the writes.
+        let store = Arc::new(store::ByteStore::new(data_dir, false));
         let committer = GroupCommitter::start(
             Arc::clone(&repo),
             {
@@ -1251,7 +1252,7 @@ mod tests {
         let stop = no_stop();
 
         ingest_all(
-            ctx_with_store(&repo, store::ByteStore::new(data_dir.clone(), false), &stop),
+            ctx_with_store(&repo, Arc::clone(&store), &stop),
             &[source_root.path().join("a.txt").display().to_string()],
             "/",
             None,
@@ -1260,7 +1261,7 @@ mod tests {
         .unwrap();
         stop.store(true, Ordering::SeqCst);
         ingest_all(
-            ctx_with_store(&repo, store::ByteStore::new(data_dir, false), &stop),
+            ctx_with_store(&repo, Arc::clone(&store), &stop),
             &[source_root.path().join("b.txt").display().to_string()],
             "/",
             None,
@@ -1283,12 +1284,12 @@ mod tests {
     /// The [`PoolCtx`] of one ingest run over `store`.
     fn pool_ctx(
         repo: &Arc<db::Repository>,
-        store: store::ByteStore,
+        store: impl Into<Arc<store::ByteStore>>,
         stop: &Arc<AtomicBool>,
     ) -> PoolCtx {
         PoolCtx {
             repo: Arc::clone(repo),
-            store: Arc::new(store),
+            store: store.into(),
             cdc_target_size_bits: 20,
             stop: Arc::clone(stop),
         }
@@ -1297,7 +1298,7 @@ mod tests {
     /// A [`Ctx`] with a one-worker pool over `store`.
     fn ctx_with_store(
         repo: &Arc<db::Repository>,
-        store: store::ByteStore,
+        store: impl Into<Arc<store::ByteStore>>,
         stop: &Arc<AtomicBool>,
     ) -> Ctx {
         Ctx {
