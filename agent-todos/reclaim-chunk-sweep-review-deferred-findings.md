@@ -27,8 +27,9 @@ Reviewer text, without the first point, which is fixed by the test
 
 ## Finding 7 (Minor): if the final step fails, the report of the purges is lost
 
-Reviewer text. The comment that the foreign key must stay non-cascading is added in
-`content::delete_unlinked_chunks`; the error context is deferred:
+Reviewer text. A comment in `content::delete_unlinked_chunks` and the test
+`freeing_unlinked_chunks_keeps_a_linked_chunk_whose_count_drifted` now guard the non-cascading
+foreign key. The error context is deferred:
 
 > **What is wrong:** the per-entry purges are already committed when the step runs. If
 > `delete_unlinked_chunks` fails, for example with a FOREIGN KEY error after a `ref_count` drift,

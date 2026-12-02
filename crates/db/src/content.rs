@@ -349,8 +349,8 @@ pub(crate) fn delete_unlinked_chunks(conn: &Connection) -> Result<u64, Error> {
     )?;
     // `content_chunks.chunk_id` references `chunks` without `ON DELETE CASCADE`. If `ref_count`
     // ever drifted to 0 for a chunk that a content still links, this statement fails on that
-    // foreign key instead of deleting data that a file needs. That reference has to stay
-    // non-cascading.
+    // foreign key instead of deleting data that a file needs. The test
+    // `freeing_unlinked_chunks_keeps_a_linked_chunk_whose_count_drifted` checks this.
     conn.execute("DELETE FROM chunks WHERE ref_count = 0", [])?;
     Ok(bytes as u64)
 }
@@ -743,6 +743,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(extents, vec![linked]);
+    }
+
+    #[test]
+    fn freeing_unlinked_chunks_keeps_a_linked_chunk_whose_count_drifted() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        let (linked, _) = crate::test_chunk(&repo, 10, HASH_A).unwrap();
+        repo.find_or_create_content(10, CONTENT_HASH, &[linked])
+            .unwrap();
+
+        let result = repo.with_connection(|conn, _cache| {
+            conn.execute(
+                "UPDATE chunks SET ref_count = 0 WHERE id = ?1",
+                params![linked],
+            )?;
+            super::delete_unlinked_chunks(conn)
+        });
+
+        assert!(result.is_err(), "got: {result:?}");
+        let links: i64 = repo
+            .with_connection(|conn, _cache| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM content_chunks WHERE chunk_id = ?1",
+                    params![linked],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(links, 1);
+        assert_eq!(repo.find_chunk(10, HASH_A).unwrap(), Some(linked));
     }
 
     #[test]
