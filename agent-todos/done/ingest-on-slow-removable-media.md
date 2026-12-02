@@ -7,7 +7,7 @@ causes but no change was requested yet. Each candidate below needs a decision fi
 below are theirs, and the first step is a measurement on the device that matters (see the next
 paragraph).
 **Opened**: 2026-10-06, by the Windows desktop session on `julius`
-**Context**: [`performance/notes/2026-10-06-julius-ingest-on-usb2-stick.md`](../performance/notes/2026-10-06-julius-ingest-on-usb2-stick.md)
+**Context**: [`performance/notes/2026-10-06-julius-ingest-on-usb2-stick.md`](../../performance/notes/2026-10-06-julius-ingest-on-usb2-stick.md)
 (numbers and method), `performance/measurements/2026-10-06-julius-ingest-*-usb.md`,
 `crates/cli/src/ingest.rs`, `crates/cli/src/settle.rs`, `crates/store/src/lib.rs`
 
@@ -57,7 +57,7 @@ SQLite's `synchronous` setting do not matter.
    An emulated-device experiment gives an upper bound for this candidate. One transaction around
    a whole ingest of 400 files of 100 B was 30 times faster without device write cache, 6 times
    faster with write cache and 2 times faster on a local SSD. See
-   [`performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md).
+   [`performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`](../../performance/notes/2026-10-07-ingest-commit-batching-on-throttled-device.md).
    The effect of a group commit with a realistic group size is not measured yet.
 
    Estimated gain on the stick, from the 100 B experiment: the metadata costs 22-30 ms per file
@@ -70,10 +70,35 @@ SQLite's `synchronous` setting do not matter.
    registered but not yet written. Probably not worth it, in particular if the relevant device is a
    hard disk. Measured on the developer's external USB hard disk, 10 MB writes were about 5% slower
    than 1.2 MB writes, so a write buffer would not help there (see
-   [`2026-10-25-julius-write-size-on-usb-hard-disk.md`](../performance/notes/2026-10-25-julius-write-size-on-usb-hard-disk.md)).
+   [`2026-10-25-julius-write-size-on-usb-hard-disk.md`](../../performance/notes/2026-10-25-julius-write-size-on-usb-hard-disk.md)).
 
 Do not pursue: a setting for the number of ingest workers, or a change of SQLite `synchronous`.
 Neither had a measurable effect on the stick.
 
 Whatever is chosen, check the effect on an SSD as well, because a change must not make that case
 slower.
+
+## Done (2026-12-02, Windows desktop session on julius)
+
+Closed. Each candidate is settled:
+
+1. **A relocatable metadata directory: dropped by the developer.** Keeping `meta/` apart from
+   `data/` would open new classes of problems, for example backups, `dfs db-restore`, and the two
+   directories going out of step. Its motivation is also much weaker now: group commit removed
+   most of the metadata cost that the separation addressed (candidate 2). Its benefit with the
+   current code is not measured.
+2. **Fewer database commits: implemented.** The durable group commit
+   ([`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md),
+   DESIGN-DURABILITY-001 to -004) commits ingest in groups of up to 256 MiB of new chunks or 30 s.
+   Chunk bytes are written and synced before their rows are committed, which answers the question
+   of the order of row and bytes. An abrupt termination loses the running group, as
+   DESIGN-DURABILITY-001 states. Implemented on branch `crash-recovery-requirements`, commits
+   `5ab7ec50` to `ac2a9636`. Measured on the USB stick and the external USB hard disk with the prototype
+   (same group bounds), in
+   [`../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md):
+   small files 4.5 times faster on the stick and 5 to 10 times faster on the hard disk, large
+   files 1.1 to 1.8 times faster. The implemented code itself is not measured on these devices
+   yet.
+3. **Write combining for chunk bytes: not pursued.** On the external USB hard disk, 10 MB writes
+   were about 5% slower than 1.2 MB writes, so a write buffer would not help there (see the
+   2026-10-25 note linked above).
