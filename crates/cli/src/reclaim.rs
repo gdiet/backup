@@ -40,6 +40,13 @@ fn try_run(
         "reclaimed {} soft-deleted entries, {} bytes",
         result.purged, result.reclaimed_bytes
     );
+    // DESIGN-STORE-009 in `docs/design/byte-store.md`.
+    if result.unlinked_bytes > 0 {
+        message.push_str(&format!(
+            "\nfreed {} bytes of stored data that no file referred to",
+            result.unlinked_bytes
+        ));
+    }
     // DESIGN-INTEGRITY-004 in `docs/design/damaged-data.md`.
     if result.kept_damaged > 0 {
         message.push_str(&format!(
@@ -137,6 +144,22 @@ mod tests {
             .unwrap()
             .is_none(),
             "a reclaimed entry must no longer be addressable at all"
+        );
+    }
+
+    #[test]
+    fn try_run_reports_the_freed_data_that_no_file_referred_to() {
+        let (repo, dir) = setup();
+        crate::test_support::test_chunk(&repo, 25, &[0xCC; 20]).unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+
+        let message =
+            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
+
+        assert!(
+            message.contains("freed 25 bytes of stored data that no file referred to"),
+            "got: {message}"
         );
     }
 

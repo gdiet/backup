@@ -113,6 +113,10 @@ Space is freed only when soft-deleted entries are purged. `reclaim` purges every
 been soft-deleted for at least `--min-age-days`. The default is 0, which purges **every**
 soft-deleted entry immediately. A purged entry cannot be recovered.
 
+`reclaim` also frees stored data that no file refers to. Such data is left behind by a file whose
+import did not finish, for example after a read error or a Ctrl+C. Until `reclaim` frees it, a
+later import of the same file uses that data again.
+
 `reclaim` keeps soft-deleted entries whose content a check found damaged, and every soft-deleted
 directory that contains one. Such an entry can hold the only remaining copy of a file's intact
 parts. `--include-damaged` purges them as well. To purge one of them on its own, run

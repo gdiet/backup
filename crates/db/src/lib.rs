@@ -963,12 +963,19 @@ impl Repository {
     /// Unless `include_damaged` is `true`, a qualifying entry is kept if it or one of its
     /// descendants has content marked damaged (DESIGN-INTEGRITY-004 in
     /// `docs/design/damaged-data.md`), and counted in [`ReclaimResult::kept_damaged`].
+    ///
+    /// Afterwards, it deletes every chunk that no content links (DESIGN-STORE-009 in
+    /// `docs/design/byte-store.md`), counted in [`ReclaimResult::unlinked_bytes`]. A write session
+    /// holds the chunks of its files in progress unlinked, so no write session may run meanwhile:
+    /// the caller holds the repository's write lock, and this repository must not commit in groups
+    /// ([`Error::InGroupMode`]).
     pub fn reclaim(
         &self,
         now_millis: i64,
         min_age_millis: i64,
         include_damaged: bool,
     ) -> Result<ReclaimResult, Error> {
+        self.refuse_in_group_mode()?;
         let cutoff = now_millis - min_age_millis;
         let ids: Vec<i64> = self.with_connection(|conn, _cache| {
             conn.prepare(
@@ -997,7 +1004,23 @@ impl Repository {
                 Err(err) => return Err(err),
             }
         }
+        result.unlinked_bytes = self.delete_unlinked_chunks()?;
         Ok(result)
+    }
+
+    /// The last step of [`Self::reclaim`]. Checks for group mode under the same lock hold as the
+    /// deletion, so no write session can begin in between.
+    fn delete_unlinked_chunks(&self) -> Result<u64, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnlyRepository);
+        }
+        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        if locked.group.is_some() {
+            return Err(Error::InGroupMode);
+        }
+        Self::run_locked(&mut locked, |conn, _cache| {
+            content::delete_unlinked_chunks(conn)
+        })
     }
 
     /// Looks up the live entry by its own id, rather than by path - `Ok(None)` if it does not
@@ -1755,6 +1778,9 @@ pub struct ReclaimResult {
     pub reclaimed_bytes: u64,
     /// Qualifying entries kept because they or a descendant have damaged content.
     pub kept_damaged: u64,
+    /// The bytes of the chunks that no content linked, freed as well (DESIGN-STORE-009 in
+    /// `docs/design/byte-store.md`). Not part of `reclaimed_bytes`.
+    pub unlinked_bytes: u64,
 }
 
 /// The database's current on-disk size, in bytes (`page_count * page_size`) - matches

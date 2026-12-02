@@ -36,3 +36,17 @@ Questions to settle first:
 - Should `dfs stats` show the amount of such space?
 - The freed space is reused only by the next session (DESIGN-STORE-006), and only after the
   checkpoint of DESIGN-DURABILITY-004. That needs no change, but the test should cover it.
+
+## Done
+
+2026-12-02, by the same native Windows session, with the developer's agreement. `dfs reclaim` now
+ends with deleting every chunk that has `ref_count = 0`, reported as "freed N bytes of stored data
+that no file referred to". The decision and its reasoning are DESIGN-STORE-009 in
+`docs/design/byte-store.md`. On the open questions:
+
+- No chunk row with `ref_count = 0` has to be kept outside a running write session. A placeholder
+  has no chunks. A damaged chunk that no content links belongs to no file, and its damage event
+  does not refer to the chunk row. Rows that an interrupted Scala migration left behind are
+  registered again by a resumed migration.
+- `dfs stats` does not show the amount. Not needed for the fix, left out.
+- `Repository::reclaim` refuses to run while its own repository commits in groups.

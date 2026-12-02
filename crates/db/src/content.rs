@@ -335,6 +335,22 @@ pub(crate) fn reclaim_content(conn: &Connection, content_id: i64) -> Result<u64,
     Ok(reclaimed_bytes)
 }
 
+/// Deletes every chunk that no content links, cascading to its `chunk_extents` rows, and returns
+/// the bytes they held (DESIGN-STORE-009 in `docs/design/byte-store.md`). Must not run while a
+/// write session runs: that session holds the chunks of its files in progress unlinked.
+pub(crate) fn delete_unlinked_chunks(conn: &Connection) -> Result<u64, Error> {
+    let bytes: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(ce.stop - ce.start), 0) \
+         FROM chunks c \
+         JOIN chunk_extents ce ON ce.chunk_id = c.id \
+         WHERE c.ref_count = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute("DELETE FROM chunks WHERE ref_count = 0", [])?;
+    Ok(bytes as u64)
+}
+
 /// Finds or creates the `contents` row for the whole-content `(length, hash)`, linking
 /// `chunk_ids` (in order) via `content_chunks` if it did not already exist - an empty `chunk_ids`
 /// is valid (a zero-length content). Returns the content id.
@@ -695,6 +711,51 @@ mod tests {
         assert_eq!(newest[0].location.length, 10);
         assert_eq!(newest[0].location.hash, vec![5u8; 20]);
         assert_eq!(newest[0].location.extents.len(), 1);
+    }
+
+    #[test]
+    fn reclaim_frees_chunks_that_no_content_links() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        let (linked, _) = crate::test_chunk(&repo, 10, HASH_A).unwrap();
+        crate::test_chunk(&repo, 25, HASH_B).unwrap();
+        // A content that no entry uses still holds its chunks.
+        repo.find_or_create_content(10, CONTENT_HASH, &[linked])
+            .unwrap();
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert_eq!(result.unlinked_bytes, 25);
+        assert_eq!(repo.find_chunk(25, HASH_B).unwrap(), None);
+        assert_eq!(repo.find_chunk(10, HASH_A).unwrap(), Some(linked));
+        // The freed range is gone from the extents, which the free space is built from.
+        let extents: Vec<i64> = repo
+            .with_connection(|conn, _cache| {
+                let mut stmt = conn.prepare("SELECT chunk_id FROM chunk_extents")?;
+                let ids = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ids)
+            })
+            .unwrap();
+        assert_eq!(extents, vec![linked]);
+    }
+
+    #[test]
+    fn reclaim_is_refused_while_a_write_session_commits_in_groups() {
+        let (repo, _dir) = repo();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        // The chunk of a file in progress: no content links it yet.
+        crate::test_chunk(&repo, 25, HASH_B).unwrap();
+
+        let result = repo.reclaim(10_000, 0, false);
+
+        assert!(
+            matches!(result, Err(crate::Error::InGroupMode)),
+            "got: {result:?}"
+        );
+        assert!(repo.find_chunk(25, HASH_B).unwrap().is_some());
     }
 
     #[test]

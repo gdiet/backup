@@ -553,3 +553,48 @@ Settle jobs already run asynchronously behind the write cache. Delaying their fi
 until the list is ready would fit that model. The scan would need its own read-only connection,
 because running it on the shared connection would block every read. This is not implemented because
 the startup delay of a few seconds does not yet justify the additional code.
+
+## DESIGN-STORE-009: A bulk purge also frees chunks that no content links
+Status: implemented
+
+A chunk row is inserted as soon as its bytes are written, with `ref_count` 0. It is linked to a
+content only when its whole file is settled. A file that is never settled leaves its chunks
+unlinked, for example after a read error in the middle of the file, after a Ctrl+C of an ingest,
+or after an interrupted migration from Scala. Their `chunk_extents` keep the byte ranges occupied.
+
+The purge cascade of REQ-STORAGE-004 in
+[`../../requirements/functional/storage.md`](../../requirements/functional/storage.md) does not
+reach such a chunk. It walks from soft-deleted entries to their contents, and from there to the
+chunks. `Repository::reclaim` in `crates/db/src/lib.rs` therefore ends with one more step: it
+deletes every chunk with `ref_count = 0`, which cascades to its `chunk_extents` rows, and reports
+the bytes separately.
+
+**No write session may run meanwhile.** A running write session holds the chunks of its files in
+progress unlinked, and deleting them would leave a settled file without data. The caller holds the
+repository's write lock, so no other process writes. `Repository::reclaim` refuses to run while
+its own repository commits in groups.
+
+**Damaged chunks are deleted as well.** A bulk purge keeps soft-deleted entries with damaged content,
+because they can hold the only intact parts of a file (DESIGN-INTEGRITY-004 in
+[`damaged-data.md`](damaged-data.md)). An unlinked chunk belongs to no file, so there is nothing
+to keep it for. Its damage event stays, because that record does not refer to the chunk row.
+
+**An interrupted migration is not affected.** A resumed migration registers a chunk again by its
+hash, so it finds the deleted chunk missing and records it once more at the same place.
+
+The step scans the whole `chunks` table, because no index covers `ref_count`. It runs only in this
+maintenance command, so the scan does not slow down any write.
+
+### Alternative considered and rejected: deleting the chunks of a file at the moment it fails
+
+Would free the space without a separate step. A failed file can share chunks with other files in
+progress whose rows are not committed yet, and with chunks that deduplication links to later in the
+same session. Deciding which chunks are safe to delete would repeat the reference counting the
+database already does. A Ctrl+C or a crash would also leave chunks behind, so the separate step is
+needed anyway.
+
+### Alternative considered and rejected: keeping the chunks for a later import of the same file
+
+The deduplication lookup ignores `ref_count`, so a later import of the same file links the unlinked
+chunks again. That already happens until the next purge. Keeping them for good would let space grow
+without bound for files that never come again, which REQ-STORAGE-004 rules out.
