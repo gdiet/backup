@@ -28,6 +28,8 @@ mod settle;
 mod settle_pool;
 mod stats;
 mod target_path;
+#[cfg(test)]
+mod test_support;
 mod time_format;
 mod unlock;
 mod usage_log;

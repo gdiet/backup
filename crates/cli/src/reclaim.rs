@@ -65,7 +65,7 @@ mod tests {
     }
 
     fn create_and_delete_file(repo: &db::Repository, deleted_at: i64) {
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_support::test_chunk(repo, 10, &[0xAA; 20]).unwrap();
         let content_id = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();

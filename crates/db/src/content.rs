@@ -1,7 +1,7 @@
 //! Deduplication-index bookkeeping - `contents`/`chunks`/`content_chunks` (REQ-STORAGE-001/002 in
 //! `requirements/functional/storage.md`): find-or-create lookups by `(length, hash)`, and
 //! recording a newly-resolved chunk's byte range(s). Byte positions for an ordinary new chunk come
-//! from [`crate::allocation`] ([`reserve_and_insert_chunk`]); [`insert_chunk_at`] is the one
+//! from [`crate::allocation`] and are recorded by [`insert_chunk`]; [`insert_chunk_at`] is the one
 //! exception, taking caller-supplied positions instead (temporary, migration-only - see its own
 //! doc comment). Either way this module never touches `crates/store` itself, only records where a
 //! chunk's bytes belong (DESIGN-STORE-002/003 in `docs/design/byte-store.md`) - actually writing
@@ -12,7 +12,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Error;
-use crate::allocation::FreeSpace;
 
 /// Looks up an existing content by its whole-content `(length, hash)` - DESIGN-METADATA-007's
 /// hash-of-chunk-hashes, not a hash of the content's raw bytes.
@@ -45,27 +44,28 @@ pub(crate) fn find_chunk(
     .map_err(Error::from)
 }
 
-/// Reserves storage for a chunk not already known (caller already checked [`find_chunk`] returned
-/// `None`) and records it: a fresh `chunks` row plus the `chunk_extents` row(s) covering the
-/// reserved byte range(s). Returns the new chunk id and the exact `(start, stop)` ranges to write
-/// `length` bytes into through `crates/store`, in order.
+/// Records a chunk whose bytes the caller has already written to `ranges`, which it reserved from
+/// the free space: a fresh `chunks` row plus the `chunk_extents` row(s) covering `ranges`. Returns
+/// the new chunk id.
 ///
-/// Recording the reservation before the caller has actually written the bytes through `store` is
-/// safe: the new chunk's `ref_count` stays `0` (nothing links it into any content yet via
-/// `content_chunks`) until [`find_or_create_content`] does so, and nothing else can reserve the
-/// same range in the meantime - the only operation that could (REQ-STORAGE-004's reclaim) never
-/// hands a range back to `free_space` while the session runs (DESIGN-STORE-006).
-pub(crate) fn reserve_and_insert_chunk(
+/// If a chunk with the same `(length, hash)` already exists, nothing is inserted and its id is
+/// returned instead. Two writers can both miss [`find_chunk`] and write the same new chunk; the
+/// second one then links to the first, and its reserved ranges stay unused until the session ends
+/// (DESIGN-STORE-006).
+pub(crate) fn insert_chunk(
     conn: &Connection,
-    free_space: &mut FreeSpace,
     length: i64,
     hash: &[u8],
-) -> Result<(i64, Vec<(u64, u64)>), Error> {
-    let ranges = free_space.reserve(length as u64);
-    conn.execute(
-        "INSERT INTO chunks (length, hash) VALUES (?1, ?2)",
+    ranges: &[(u64, u64)],
+) -> Result<i64, Error> {
+    let inserted = conn.execute(
+        "INSERT INTO chunks (length, hash) VALUES (?1, ?2) ON CONFLICT (length, hash) DO NOTHING",
         params![length, hash],
     )?;
+    if inserted == 0 {
+        return find_chunk(conn, length, hash)?
+            .ok_or_else(|| Error::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+    }
     let chunk_id = conn.last_insert_rowid();
     for (seq, &(start, stop)) in ranges.iter().enumerate() {
         conn.execute(
@@ -73,7 +73,7 @@ pub(crate) fn reserve_and_insert_chunk(
             params![chunk_id, seq as i64, start as i64, stop as i64],
         )?;
     }
-    Ok((chunk_id, ranges))
+    Ok(chunk_id)
 }
 
 /// Records a chunk not already known (caller already checked [`find_chunk`] returned `None`) whose
@@ -315,9 +315,28 @@ mod tests {
     }
 
     #[test]
-    fn reserve_and_insert_chunk_creates_a_findable_chunk_with_extents_at_position_zero() {
+    fn insert_chunk_of_an_already_known_chunk_returns_the_existing_id() {
         let (repo, _dir) = repo();
-        let (chunk_id, ranges) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
+        let first_ranges = repo.reserve_chunk_space(100).unwrap();
+        let second_ranges = repo.reserve_chunk_space(100).unwrap();
+        let first = repo.insert_chunk(100, HASH_A, &first_ranges).unwrap();
+        let second = repo.insert_chunk(100, HASH_A, &second_ranges).unwrap();
+        assert_eq!(first, second);
+        let extents: Vec<(i64, i64)> = repo
+            .with_connection(|conn, _cache| {
+                let mut stmt =
+                    conn.prepare("SELECT start, stop FROM chunk_extents ORDER BY start")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(extents, vec![(0, 100)]);
+    }
+
+    #[test]
+    fn test_chunk_creates_a_findable_chunk_with_extents_at_position_zero() {
+        let (repo, _dir) = repo();
+        let (chunk_id, ranges) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
         assert_eq!(ranges, vec![(0, 100)]);
 
         let found = repo
@@ -327,10 +346,10 @@ mod tests {
     }
 
     #[test]
-    fn reserve_and_insert_chunk_a_second_time_extends_past_the_first() {
+    fn reserving_a_second_chunk_extends_past_the_first() {
         let (repo, _dir) = repo();
-        repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
-        let (_id, ranges) = repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
+        crate::test_chunk(&repo, 100, HASH_A).unwrap();
+        let (_id, ranges) = crate::test_chunk(&repo, 50, HASH_B).unwrap();
         assert_eq!(ranges, vec![(100, 150)]);
     }
 
@@ -388,15 +407,15 @@ mod tests {
         repo.with_connection(|conn, _cache| super::insert_chunk_at(conn, 100, HASH_A, &[(0, 100)]))
             .unwrap();
 
-        let (_id, ranges) = repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
+        let (_id, ranges) = crate::test_chunk(&repo, 50, HASH_B).unwrap();
         assert_eq!(ranges, vec![(100, 150)]);
     }
 
     #[test]
     fn find_or_create_content_creates_a_new_content_linking_its_chunks_in_order() {
         let (repo, _dir) = repo();
-        let (chunk_a, _) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
-        let (chunk_b, _) = repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
+        let (chunk_a, _) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
+        let (chunk_b, _) = crate::test_chunk(&repo, 50, HASH_B).unwrap();
 
         let content_id = repo
             .with_connection(|conn, _cache| {
@@ -421,8 +440,8 @@ mod tests {
     #[test]
     fn resolve_extents_returns_ranges_in_content_chunk_order_not_insertion_order() {
         let (repo, _dir) = repo();
-        let (chunk_a, ranges_a) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
-        let (chunk_b, ranges_b) = repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
+        let (chunk_a, ranges_a) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
+        let (chunk_b, ranges_b) = crate::test_chunk(&repo, 50, HASH_B).unwrap();
 
         // Content order is deliberately the reverse of chunk-creation order, so this only passes
         // if resolve_extents actually follows content_chunks.seq rather than chunk id/insertion
@@ -491,7 +510,7 @@ mod tests {
     #[test]
     fn find_or_create_content_returns_the_same_id_for_an_already_known_content() {
         let (repo, _dir) = repo();
-        let (chunk_a, _) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
+        let (chunk_a, _) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
 
         let first = repo
             .with_connection(|conn, _cache| {
@@ -534,9 +553,9 @@ mod tests {
     }
 
     #[test]
-    fn reserve_and_insert_chunk_leaves_ref_count_at_zero_until_linked() {
+    fn a_new_chunk_leaves_ref_count_at_zero_until_linked() {
         let (repo, _dir) = repo();
-        let (chunk_id, _) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
+        let (chunk_id, _) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
 
         let ref_count: i64 = repo
             .with_connection(|conn, _cache| {

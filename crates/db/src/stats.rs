@@ -238,9 +238,7 @@ mod tests {
         length: i64,
         hash_byte: u8,
     ) -> i64 {
-        let (chunk_id, _ranges) = repo
-            .reserve_and_insert_chunk(length, &[hash_byte; 20])
-            .unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(repo, length, &[hash_byte; 20]).unwrap();
         let content_id = repo
             .find_or_create_content(length, &[hash_byte.wrapping_add(1); 20], &[chunk_id])
             .unwrap();
@@ -271,7 +269,7 @@ mod tests {
     #[test]
     fn stats_counts_shared_content_once_per_file_logically_but_once_overall_physically() {
         let (repo, _dir) = repo();
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
         let content_id = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();
@@ -320,7 +318,7 @@ mod tests {
     #[test]
     fn stats_counts_distinct_chunks_empty_files_and_the_file_time_range() {
         let (repo, _dir) = repo();
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
         let shared = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();

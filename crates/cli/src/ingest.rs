@@ -1225,7 +1225,7 @@ mod tests {
         // real source file holds below - REQ-INGEST-003 says a size/mtime match reuses the
         // reference's own content "without re-reading" the source, so if acceleration actually
         // happened, the reference's bytes (not the source's real, different bytes) end up stored.
-        let (chunk_id, ranges) = repo.reserve_and_insert_chunk(3, &[1u8; 20]).unwrap();
+        let (chunk_id, ranges) = crate::test_support::test_chunk(&repo, 3, &[1u8; 20]).unwrap();
         store.write(ranges[0].0, b"REF").unwrap();
         let reference_content_id = repo
             .find_or_create_content(3, &[2u8; 20], &[chunk_id])
@@ -1273,7 +1273,7 @@ mod tests {
     fn try_run_reads_a_file_normally_when_reference_mtime_does_not_match() {
         let (repo, repo_dir, source_root) = setup();
         let repo_root = repo_dir.path().join("repo");
-        let (chunk_id, ranges) = repo.reserve_and_insert_chunk(3, &[1u8; 20]).unwrap();
+        let (chunk_id, ranges) = crate::test_support::test_chunk(&repo, 3, &[1u8; 20]).unwrap();
         let store = store::ByteStore::new(db::data_dir(&repo_root), false);
         store.write(ranges[0].0, b"REF").unwrap();
         let reference_content_id = repo

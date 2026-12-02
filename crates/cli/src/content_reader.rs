@@ -121,9 +121,8 @@ mod tests {
     #[test]
     fn reads_a_single_chunk_content_at_an_offset() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_id, ranges) = repo
-            .reserve_and_insert_chunk(11, b"01234567890123456789")
-            .unwrap();
+        let (chunk_id, ranges) =
+            crate::test_support::test_chunk(&repo, 11, b"01234567890123456789").unwrap();
         store.write(ranges[0].0, b"hello world").unwrap();
         let content_id = repo
             .find_or_create_content(11, b"ABCDEFGHIJKLMNOPQRST", &[chunk_id])
@@ -136,13 +135,11 @@ mod tests {
     #[test]
     fn reads_across_a_chunk_boundary() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_a, ranges_a) = repo
-            .reserve_and_insert_chunk(5, b"aaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
+        let (chunk_a, ranges_a) =
+            crate::test_support::test_chunk(&repo, 5, b"aaaaaaaaaaaaaaaaaaaa").unwrap();
         store.write(ranges_a[0].0, b"hello").unwrap();
-        let (chunk_b, ranges_b) = repo
-            .reserve_and_insert_chunk(6, b"bbbbbbbbbbbbbbbbbbbb")
-            .unwrap();
+        let (chunk_b, ranges_b) =
+            crate::test_support::test_chunk(&repo, 6, b"bbbbbbbbbbbbbbbbbbbb").unwrap();
         store.write(ranges_b[0].0, b" world").unwrap();
         let content_id = repo
             .find_or_create_content(11, b"CCCCCCCCCCCCCCCCCCCC", &[chunk_a, chunk_b])
@@ -160,9 +157,8 @@ mod tests {
     #[test]
     fn a_read_reaching_past_the_end_returns_a_short_result() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_id, ranges) = repo
-            .reserve_and_insert_chunk(5, b"aaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
+        let (chunk_id, ranges) =
+            crate::test_support::test_chunk(&repo, 5, b"aaaaaaaaaaaaaaaaaaaa").unwrap();
         store.write(ranges[0].0, b"hello").unwrap();
         let content_id = repo
             .find_or_create_content(5, b"BBBBBBBBBBBBBBBBBBBB", &[chunk_id])
@@ -196,9 +192,8 @@ mod tests {
     #[test]
     fn zero_fill_policy_returns_zero_value_bytes_for_never_written_store_data() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_id, _ranges) = repo
-            .reserve_and_insert_chunk(5, b"aaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
+        let (chunk_id, _ranges) =
+            crate::test_support::test_chunk(&repo, 5, b"aaaaaaaaaaaaaaaaaaaa").unwrap();
         let content_id = repo
             .find_or_create_content(5, b"BBBBBBBBBBBBBBBBBBBB", &[chunk_id])
             .unwrap();
@@ -213,15 +208,13 @@ mod tests {
     #[test]
     fn zero_fill_policy_keeps_the_real_bytes_and_zero_fills_only_the_short_part() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_a, ranges_a) = repo
-            .reserve_and_insert_chunk(5, b"aaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
+        let (chunk_a, ranges_a) =
+            crate::test_support::test_chunk(&repo, 5, b"aaaaaaaaaaaaaaaaaaaa").unwrap();
         store.write(ranges_a[0].0, b"hello").unwrap();
         // Reserved right after the first chunk in the same data file, but never written, so the
         // file is too short for it.
-        let (chunk_b, _ranges_b) = repo
-            .reserve_and_insert_chunk(5, b"bbbbbbbbbbbbbbbbbbbb")
-            .unwrap();
+        let (chunk_b, _ranges_b) =
+            crate::test_support::test_chunk(&repo, 5, b"bbbbbbbbbbbbbbbbbbbb").unwrap();
         let content_id = repo
             .find_or_create_content(10, b"CCCCCCCCCCCCCCCCCCCC", &[chunk_a, chunk_b])
             .unwrap();
@@ -239,9 +232,8 @@ mod tests {
         store: &store::ByteStore,
         store_dir: &tempfile::TempDir,
     ) -> i64 {
-        let (chunk_id, ranges) = repo
-            .reserve_and_insert_chunk(11, b"01234567890123456789")
-            .unwrap();
+        let (chunk_id, ranges) =
+            crate::test_support::test_chunk(repo, 11, b"01234567890123456789").unwrap();
         store.write(ranges[0].0, b"hello world").unwrap();
         let data_file = store_dir.path().join("00/00/0000000000");
         std::fs::remove_file(&data_file).unwrap();
@@ -280,9 +272,8 @@ mod tests {
     #[test]
     fn zero_fill_policy_leaves_complete_reads_alone_and_unreported() {
         let (repo, _repo_dir, store, _store_dir) = setup();
-        let (chunk_id, ranges) = repo
-            .reserve_and_insert_chunk(11, b"01234567890123456789")
-            .unwrap();
+        let (chunk_id, ranges) =
+            crate::test_support::test_chunk(&repo, 11, b"01234567890123456789").unwrap();
         store.write(ranges[0].0, b"hello world").unwrap();
         let content_id = repo
             .find_or_create_content(11, b"ABCDEFGHIJKLMNOPQRST", &[chunk_id])
@@ -299,9 +290,8 @@ mod tests {
     fn missing_backing_store_data_fails_visibly_instead_of_returning_wrong_bytes() {
         let (repo, _repo_dir, store, _store_dir) = setup();
         // Reserved and recorded in the metadata, but never actually written to the store.
-        let (chunk_id, _ranges) = repo
-            .reserve_and_insert_chunk(5, b"aaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
+        let (chunk_id, _ranges) =
+            crate::test_support::test_chunk(&repo, 5, b"aaaaaaaaaaaaaaaaaaaa").unwrap();
         let content_id = repo
             .find_or_create_content(5, b"BBBBBBBBBBBBBBBBBBBB", &[chunk_id])
             .unwrap();

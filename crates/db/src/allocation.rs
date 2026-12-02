@@ -173,8 +173,8 @@ mod tests {
         init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
         let repo = open_repository(&repo_root).unwrap();
         repo.load_free_space().unwrap();
-        let (first_chunk, _) = repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
-        repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
+        let (first_chunk, _) = crate::test_chunk(&repo, 100, HASH_A).unwrap();
+        crate::test_chunk(&repo, 50, HASH_B).unwrap();
         let content_id = repo
             .find_or_create_content(100, &[0x11; 20], &[first_chunk])
             .unwrap();
@@ -183,7 +183,7 @@ mod tests {
         let purged = repo.purge_deleted_entry(file_id, false).unwrap();
         assert_eq!(purged.reclaimed_bytes, 100);
 
-        let (_, ranges) = repo.reserve_and_insert_chunk(100, &[0xCC; 20]).unwrap();
+        let (_, ranges) = crate::test_chunk(&repo, 100, &[0xCC; 20]).unwrap();
         assert_eq!(
             ranges,
             vec![(150, 250)],
@@ -192,30 +192,26 @@ mod tests {
         drop(repo);
 
         let next_session = open_repository(&repo_root).unwrap();
-        let (_, ranges) = next_session
-            .reserve_and_insert_chunk(100, &[0xDD; 20])
-            .unwrap();
+        let (_, ranges) = crate::test_chunk(&next_session, 100, &[0xDD; 20]).unwrap();
         assert_eq!(ranges, vec![(0, 100)], "the purged range is free again");
     }
 
     #[test]
-    fn a_failed_reservation_leaves_a_gap_that_only_the_next_session_reuses() {
+    fn an_unrecorded_reservation_leaves_a_gap_that_only_the_next_session_reuses() {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = dir.path().join("repo");
         init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
         let repo = open_repository(&repo_root).unwrap();
-        repo.reserve_and_insert_chunk(100, HASH_A).unwrap();
-        // Same (length, hash): reserves 100..200 in memory, then violates the chunks table's
-        // uniqueness constraint, so the transaction rolls back and nothing is recorded for it.
-        assert!(repo.reserve_and_insert_chunk(100, HASH_A).is_err());
-        let (_, ranges) = repo.reserve_and_insert_chunk(50, HASH_B).unwrap();
-        assert_eq!(ranges, vec![(200, 250)], "the failed range is skipped");
+        crate::test_chunk(&repo, 100, HASH_A).unwrap();
+        // Reserved but never recorded, as after a failed chunk write: 100..200 stays taken in
+        // memory, and nothing in the database refers to it.
+        repo.reserve_chunk_space(100).unwrap();
+        let (_, ranges) = crate::test_chunk(&repo, 50, HASH_B).unwrap();
+        assert_eq!(ranges, vec![(200, 250)], "the unrecorded range is skipped");
         drop(repo);
 
         let next_session = open_repository(&repo_root).unwrap();
-        let (_, ranges) = next_session
-            .reserve_and_insert_chunk(60, &[0xCC; 20])
-            .unwrap();
+        let (_, ranges) = crate::test_chunk(&next_session, 60, &[0xCC; 20]).unwrap();
         assert_eq!(
             ranges,
             vec![(100, 160)],

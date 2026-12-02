@@ -147,13 +147,18 @@ impl<'a> Settler<'a> {
         {
             Some(id) => id,
             None => {
-                let (id, ranges) = self
+                // The bytes are written before the chunk row exists, so no row ever describes
+                // bytes that were not written (DESIGN-DURABILITY-001 in
+                // `docs/design/durable-group-commit.md`).
+                let ranges = self
                     .repo
-                    .reserve_and_insert_chunk(length, chunk_hash)
+                    .reserve_chunk_space(length)
                     .map_err(SettleError::Db)?;
                 write_ranges(self.store, &self.chunk_buffer, &ranges)
                     .map_err(SettleError::Write)?;
-                id
+                self.repo
+                    .insert_chunk(length, chunk_hash, &ranges)
+                    .map_err(SettleError::Db)?
             }
         };
 
@@ -316,6 +321,31 @@ mod tests {
         assert!(
             extent_count > 1,
             "expected more than one chunk, got {extent_count}"
+        );
+    }
+
+    #[test]
+    fn a_failed_chunk_write_leaves_no_chunk_row() {
+        let (repo, _rd, _store, _sd) = repo_and_store();
+        let failing_dir = tempfile::tempdir().unwrap();
+        // A read-only store refuses every write.
+        let failing_store = store::ByteStore::new(failing_dir.path(), true);
+        let content = b"hello world".to_vec();
+        let err = settle(
+            &repo,
+            &failing_store,
+            12,
+            content.len() as u64,
+            |pos, len| Ok(content[pos as usize..(pos as usize + len as usize)].to_vec()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, SettleError::Write(_)), "got: {err:?}");
+        let hash = blake3::hash(&content);
+        assert_eq!(
+            repo.find_chunk(content.len() as i64, &hash.as_bytes()[..HASH_WIDTH])
+                .unwrap(),
+            None
         );
     }
 

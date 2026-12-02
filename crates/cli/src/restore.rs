@@ -549,9 +549,9 @@ mod tests {
         name: &str,
         content: &[u8],
     ) {
-        let (chunk_id, ranges) = repo
-            .reserve_and_insert_chunk(content.len() as i64, &real_hash(content))
-            .unwrap();
+        let (chunk_id, ranges) =
+            crate::test_support::test_chunk(repo, content.len() as i64, &real_hash(content))
+                .unwrap();
         store.write(ranges[0].0, content).unwrap();
         // The content-level hash is never verified by restore (only chunk hashes are - see
         // read_chunk), so a cheap, distinct placeholder is fine here.
@@ -851,9 +851,8 @@ mod tests {
     fn try_run_fails_that_item_on_missing_data_by_default() {
         let (repo, repo_dir, store, target_dir) = setup();
         // Reserved and recorded in the metadata, but never actually written to the store.
-        let (chunk_id, _ranges) = repo
-            .reserve_and_insert_chunk(5, &real_hash(b"hello"))
-            .unwrap();
+        let (chunk_id, _ranges) =
+            crate::test_support::test_chunk(&repo, 5, &real_hash(b"hello")).unwrap();
         let content_id = repo
             .find_or_create_content(5, &real_hash(b"content-hash"), &[chunk_id])
             .unwrap();
@@ -880,9 +879,8 @@ mod tests {
     #[test]
     fn try_run_zero_fills_missing_data_under_best_effort_and_warns() {
         let (repo, repo_dir, store, target_dir) = setup();
-        let (chunk_id, _ranges) = repo
-            .reserve_and_insert_chunk(5, &real_hash(b"hello"))
-            .unwrap();
+        let (chunk_id, _ranges) =
+            crate::test_support::test_chunk(&repo, 5, &real_hash(b"hello")).unwrap();
         let content_id = repo
             .find_or_create_content(5, &real_hash(b"content-hash"), &[chunk_id])
             .unwrap();

@@ -1319,7 +1319,7 @@ mod tests {
         let (repo, _dir) = repo();
         let old_content = insert_content(&repo, 1, 0xCC);
         let base_id = repo.settle_file(0, "a.txt", 100, old_content).unwrap();
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
         let new_content = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();
@@ -1770,7 +1770,7 @@ mod tests {
     #[test]
     fn purge_deleted_entry_reclaims_bytes_for_content_nothing_else_references() {
         let (repo, _dir) = repo();
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
         let content_id = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
     #[test]
     fn purge_deleted_entry_does_not_reclaim_content_still_referenced_elsewhere() {
         let (repo, _dir) = repo();
-        let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &[0xAA; 20]).unwrap();
+        let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
         let content_id = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();

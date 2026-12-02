@@ -709,31 +709,35 @@ impl Repository {
         self.with_connection(|conn, _cache| content::find_chunk(conn, length, hash))
     }
 
-    /// Reserves storage for a chunk not already known (caller already checked [`Self::find_chunk`]
-    /// returned `None`) and records it - DESIGN-STORE-003 in `docs/design/byte-store.md`. Returns
-    /// the new chunk id and the exact `(start, stop)` ranges to write `length` bytes into through
-    /// `crates/store`, in order.
-    pub fn reserve_and_insert_chunk(
-        &self,
-        length: i64,
-        hash: &[u8],
-    ) -> Result<(i64, Vec<(u64, u64)>), Error> {
+    /// Reserves storage for `length` bytes of a chunk not already known (caller already checked
+    /// [`Self::find_chunk`] returned `None`) - DESIGN-STORE-003 in `docs/design/byte-store.md`.
+    /// Returns the exact `(start, stop)` ranges to write the bytes into through `crates/store`, in
+    /// order. Changes nothing in the database: the caller writes the bytes first and then records
+    /// the chunk with [`Self::insert_chunk`] (DESIGN-DURABILITY-001 in
+    /// `docs/design/durable-group-commit.md`). Ranges that are never recorded stay unused until the
+    /// session ends (DESIGN-STORE-006).
+    pub fn reserve_chunk_space(&self, length: i64) -> Result<Vec<(u64, u64)>, Error> {
         if self.read_only {
             return Err(Error::ReadOnlyRepository);
         }
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
         let Locked {
-            conn,
-            free_space,
-            batch_ops,
-            ..
+            conn, free_space, ..
         } = &mut *locked;
-        let free_space = ensure_free_space(conn, free_space)?;
-        // If the transaction fails, the ranges already taken from `free_space` stay taken until
-        // the next session (DESIGN-STORE-006).
-        run_in_transaction(conn, batch_ops, |tx| {
-            content::reserve_and_insert_chunk(tx, free_space, length, hash)
-        })
+        Ok(ensure_free_space(conn, free_space)?.reserve(length as u64))
+    }
+
+    /// Records a chunk whose bytes were already written to `ranges` from
+    /// [`Self::reserve_chunk_space`]. Returns its id. If a chunk with the same `(length, hash)`
+    /// exists by now, for example because another writer stored the same bytes concurrently,
+    /// returns that chunk's id and leaves `ranges` unused.
+    pub fn insert_chunk(
+        &self,
+        length: i64,
+        hash: &[u8],
+        ranges: &[(u64, u64)],
+    ) -> Result<i64, Error> {
+        self.with_transaction(|conn, _cache| content::insert_chunk(conn, length, hash, ranges))
     }
 
     /// Records a chunk not already known whose bytes already exist at `extents`, rather than
@@ -849,7 +853,7 @@ impl Repository {
 
     /// Finds or creates the whole-content `(length, hash)` row (DESIGN-METADATA-007's
     /// hash-of-chunk-hashes), linking `chunk_ids` (in order, from [`Self::find_chunk`]/
-    /// [`Self::reserve_and_insert_chunk`]) if it did not already exist. Returns the content id.
+    /// [`Self::insert_chunk`]) if it did not already exist. Returns the content id.
     pub fn find_or_create_content(
         &self,
         length: i64,
@@ -2182,7 +2186,7 @@ mod tests {
         for n in 0u32..2000 {
             let mut hash = [0u8; 20];
             hash[..4].copy_from_slice(&n.to_le_bytes());
-            let (chunk_id, _ranges) = repo.reserve_and_insert_chunk(10, &hash).unwrap();
+            let (chunk_id, _ranges) = crate::test_chunk(&repo, 10, &hash).unwrap();
             let content_id = repo.find_or_create_content(10, &hash, &[chunk_id]).unwrap();
             ids.push(
                 repo.settle_file(0, &format!("file-{n}.txt"), 100, content_id)
@@ -2273,4 +2277,18 @@ mod checkpoint_tests {
         let err = second.load_free_space().unwrap_err();
         assert!(matches!(err, Error::CheckpointIncomplete), "got: {err:?}");
     }
+}
+
+/// Reserves space for a chunk and records it at once, without writing its bytes - tests set up
+/// chunk rows this way. Production code writes the bytes between the two steps
+/// (DESIGN-DURABILITY-001 in `docs/design/durable-group-commit.md`).
+#[cfg(test)]
+pub(crate) fn test_chunk(
+    repo: &Repository,
+    length: i64,
+    hash: &[u8],
+) -> Result<(i64, Vec<(u64, u64)>), Error> {
+    let ranges = repo.reserve_chunk_space(length)?;
+    let id = repo.insert_chunk(length, hash, &ranges)?;
+    Ok((id, ranges))
 }
