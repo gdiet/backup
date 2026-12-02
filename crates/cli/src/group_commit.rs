@@ -1,6 +1,7 @@
 //! Ends the groups of a write session (DESIGN-DURABILITY-002 in
 //! `docs/design/durable-group-commit.md`): a background thread ends the open group once it reaches
-//! a bound, and [`GroupCommitter::finish`] ends the last one when the session ends.
+//! a bound, and [`GroupCommitter::finish`] ends the last one and with it the session
+//! (DESIGN-DURABILITY-005).
 
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,8 +73,8 @@ impl GroupCommitter {
         })
     }
 
-    /// Stops the thread, then ends the last group. Returns the first failure: the thread's, or
-    /// that of the last group end.
+    /// Stops the thread, then ends the last group and the session, which clears the "write session
+    /// open" flag. Returns the first failure: the thread's, or that of the last group end.
     pub(crate) fn finish(mut self) -> Result<(), db::Error> {
         // Joining waits for a group end the thread is running, so the final one below never
         // overlaps it.
@@ -82,7 +83,7 @@ impl GroupCommitter {
             Some(Ok(Err(err))) => return Err(err),
             Some(Err(panic)) => std::panic::resume_unwind(panic),
         }
-        self.repo.end_group(|| (self.sync)())
+        self.repo.end_session(|| (self.sync)())
     }
 
     /// Sets the stop flag and joins the thread. `None` if it was already joined.
@@ -320,5 +321,18 @@ mod tests {
         repo.mkdir(0, "a", 1).unwrap();
         let err = committer.finish().unwrap_err();
         assert!(matches!(err, db::Error::GroupSyncFailed(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn finish_ends_the_session_and_clears_the_flag() {
+        let (_dir, repo_root, repo) = repo();
+        let (sync, _count) = counting_sync();
+        let committer =
+            GroupCommitter::start(Arc::clone(&repo), sync, db::GroupBounds::DEFAULT).unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        committer.finish().unwrap();
+        let fresh = db::open_repository_read_only(&repo_root).unwrap();
+        assert_eq!(fresh.write_session_open().unwrap(), None);
+        assert!(committed(&repo_root, "a"));
     }
 }

@@ -31,7 +31,7 @@ that schema, not a restatement of it.
 
 ## Why `tree_entries.id` is `AUTOINCREMENT`
 
-Unlike every other table's `id`, `tree_entries.id` uses `INTEGER PRIMARY KEY AUTOINCREMENT` rather
+Unlike every other table's `id` except `chunks.id` (see below), `tree_entries.id` uses `INTEGER PRIMARY KEY AUTOINCREMENT` rather
 than a bare `INTEGER PRIMARY KEY` (SQLite rowid alias). Without `AUTOINCREMENT`, SQLite picks a new
 rowid as "current max + 1" - if a row holding the table's current maximum id is ever hard-deleted (a
 purge) before any later row is inserted, the next insert can reuse that same id. `tree_entries.id`
@@ -42,7 +42,16 @@ guaranteed disambiguation fallback REQ-MOUNT-008 in
 [`../../requirements/functional/mount.md`](../../requirements/functional/mount.md) relies on - a
 reused id there would let one history entry's id silently start referring to an unrelated later
 entry. No other table's id is ever exposed to a caller as a stable, cross-session identity the way
-`tree_entries.id` is, so none of them need the same guarantee.
+`tree_entries.id` is, so none of them need the same guarantee for this reason.
+
+## Why `chunks.id` is `AUTOINCREMENT`
+
+`chunks.id` uses `AUTOINCREMENT` for a different reason: its ids must only grow. The recovery check
+examines the chunks of one write session, and it finds them as every chunk from the session's
+first chunk id upwards (DESIGN-DURABILITY-005 in
+[`durable-group-commit.md`](durable-group-commit.md)). Without `AUTOINCREMENT`, a new chunk could
+get the id of a deleted chunk below that first id, and the check would miss it. The session reads
+its first chunk id from `sqlite_sequence`, which holds the largest id ever given out.
 
 ## Why `kind` is a separate column
 
@@ -140,6 +149,13 @@ currently call for: `cdc_target_size_bits` and `creation_time`. REQ-STORAGE-003 
 the target chunk size to be configurable at repository creation and fixed for the repository's
 lifetime, within a fixed range; REQ-STORAGE-008 in the same file requires a repository's creation
 date to be reliably determinable, the same way.
+
+The same row holds the state of the write session, which is not a setting and changes with every
+write session: `write_session_open` and `session_first_chunk_id` (DESIGN-DURABILITY-005 in
+[`durable-group-commit.md`](durable-group-commit.md)). They live in the metadata because every metadata
+backup must carry them.
+`chk_repository_settings_write_session` keeps the two consistent: the first chunk id is set exactly
+while the flag is.
 
 `cdc_target_size_bits` is `NOT NULL`: REQ-STORAGE-003 no longer offers a separate whole-file
 chunking mode, so every repository always uses content-defined chunking

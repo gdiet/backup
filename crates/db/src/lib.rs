@@ -18,6 +18,7 @@ mod lock;
 mod migration;
 mod migrations;
 mod name_cache;
+mod session;
 mod settings;
 mod stats;
 mod tree;
@@ -430,6 +431,16 @@ fn run_in_group<T>(
         Some(_) => {}
         None => {
             conn.execute_batch("BEGIN")?;
+            // The first group of a session sets the flag, so it becomes durable with that group's
+            // commit (DESIGN-DURABILITY-005).
+            if !group.session_marked {
+                if let Err(err) = session::mark_open(conn) {
+                    // Nothing else is in this group yet.
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+                group.session_marked = true;
+            }
             group.open = Some(group::OpenGroup::new(Instant::now()));
         }
     }
@@ -617,6 +628,24 @@ impl Repository {
     /// If `sync` or the commit fails, the group is rolled back, and every later change of this
     /// session fails with [`Error::WriteSessionFailed`].
     pub fn end_group(&self, sync: impl FnOnce() -> std::io::Result<()>) -> Result<(), Error> {
+        self.end_group_or_session(sync, false)
+    }
+
+    /// Ends the write session regularly: like [`Self::end_group`], and the commit also clears the
+    /// "write session open" flag that the first group of this session set (DESIGN-DURABILITY-005).
+    /// Without an open group, the flag is cleared in a commit of its own, without calling `sync`:
+    /// every earlier group was synced before it was committed. A later change of this repository
+    /// begins a new session, whose first group sets the flag again.
+    pub fn end_session(&self, sync: impl FnOnce() -> std::io::Result<()>) -> Result<(), Error> {
+        self.end_group_or_session(sync, true)
+    }
+
+    /// [`Self::end_group`], and with `end_session` also [`Self::end_session`].
+    fn end_group_or_session(
+        &self,
+        sync: impl FnOnce() -> std::io::Result<()>,
+        end_session: bool,
+    ) -> Result<(), Error> {
         let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
         while locked.group.as_ref().is_some_and(|group| group.closing) {
             locked = self
@@ -633,6 +662,10 @@ impl Repository {
                 return Err(err);
             }
             if group.open.is_none() {
+                if end_session && group.session_marked {
+                    session::clear(conn)?;
+                    group.session_marked = false;
+                }
                 return Ok(());
             }
             if conn.is_autocommit() {
@@ -663,12 +696,21 @@ impl Repository {
         let result = match (sync_result, group.stopped_error()) {
             // Another change found the closing group discarded by SQLite while the sync ran.
             (_, Some(err)) => Err(err),
+            // The flag is cleared only after the final sync succeeded, in the same commit
+            // (DESIGN-DURABILITY-005).
+            (Ok(()), None) if end_session => session::clear(conn)
+                .and_then(|()| conn.execute_batch("COMMIT").map_err(Error::from)),
             (Ok(()), None) => conn.execute_batch("COMMIT").map_err(Error::from),
             (Err(err), None) => Err(Error::GroupSyncFailed(err)),
         };
         group.closing = false;
         match &result {
-            Ok(()) => group.open = None,
+            Ok(()) => {
+                group.open = None;
+                if end_session {
+                    group.session_marked = false;
+                }
+            }
             Err(err) => {
                 if !conn.is_autocommit() {
                     // A failed rollback leaves nothing better to do: the session stops anyway,
@@ -682,6 +724,22 @@ impl Repository {
         drop(locked);
         self.group_changed.notify_all();
         result
+    }
+
+    /// The id of the first chunk of the open write session, `None` while no write session is open
+    /// (DESIGN-DURABILITY-005). The flag is set by the first commit of a write session and cleared
+    /// by its regular end, so outside a running session `Some` means that the last session did not
+    /// end regularly.
+    pub fn write_session_open(&self) -> Result<Option<i64>, Error> {
+        self.with_connection(|conn, _cache| session::first_chunk_id(conn))
+    }
+
+    /// Clears the "write session open" flag once the recovery check has dealt with what it found
+    /// (DESIGN-DURABILITY-005). Fails with [`Error::InGroupMode`] once [`Self::begin_groups`] was
+    /// called.
+    pub fn clear_write_session(&self) -> Result<(), Error> {
+        self.refuse_in_group_mode()?;
+        self.with_transaction(|conn, _cache| session::clear(conn))
     }
 
     /// Builds the byte store's free-space list (DESIGN-STORE-006) now if it does not exist yet,
@@ -2993,5 +3051,140 @@ mod group_failure_tests {
             })
             .unwrap_err();
         assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod session_flag_tests {
+    use super::*;
+
+    /// A fresh repository, its root, and a second, plain connection that sees only what is
+    /// committed.
+    fn repo() -> (tempfile::TempDir, PathBuf, Repository, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        let other = Connection::open(repo_root.join(META_DIR).join(META_DB_FILE)).unwrap();
+        (dir, repo_root, repo, other)
+    }
+
+    /// The flag as a fresh read-only open sees it.
+    fn committed_flag(repo_root: &Path) -> Option<i64> {
+        open_repository_read_only(repo_root)
+            .unwrap()
+            .write_session_open()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_first_group_sets_the_flag_with_the_first_chunk_id() {
+        let (_dir, repo_root, repo, _other) = repo();
+        let (before, _) = test_chunk(&repo, 10, &[0x01; 20]).unwrap();
+        repo.begin_groups().unwrap();
+        test_chunk(&repo, 10, &[0x02; 20]).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        assert_eq!(committed_flag(&repo_root), Some(before + 1));
+    }
+
+    #[test]
+    fn a_regular_end_clears_the_flag_after_the_sync() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        repo.mkdir(0, "b", 1).unwrap();
+        let mut seen_during_sync = None;
+        repo.end_session(|| {
+            seen_during_sync = Some(committed_flag(&repo_root));
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(seen_during_sync, Some(Some(_))));
+        assert_eq!(committed_flag(&repo_root), None);
+    }
+
+    #[test]
+    fn a_session_without_changes_never_sets_the_flag() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.end_session(|| panic!("nothing to sync")).unwrap();
+        assert_eq!(committed_flag(&repo_root), None);
+    }
+
+    #[test]
+    fn a_session_ended_before_its_first_commit_leaves_the_flag_cleared() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        drop(repo);
+        assert_eq!(committed_flag(&repo_root), None);
+        let reopened = open_repository(&repo_root).unwrap();
+        assert!(reopened.resolve_path("/a").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_group_keeps_the_flag_set() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        repo.mkdir(0, "b", 1).unwrap();
+        repo.end_group(|| Err(std::io::Error::other("device gone")))
+            .unwrap_err();
+        drop(repo);
+        assert!(committed_flag(&repo_root).is_some());
+    }
+
+    #[test]
+    fn end_session_without_an_open_group_clears_the_flag_without_a_sync() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        repo.end_session(|| panic!("every group was synced already"))
+            .unwrap();
+        assert_eq!(committed_flag(&repo_root), None);
+    }
+
+    #[test]
+    fn a_later_group_sets_the_flag_again_after_a_regular_end() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_session(|| Ok(())).unwrap();
+        repo.mkdir(0, "b", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        assert!(committed_flag(&repo_root).is_some());
+    }
+
+    #[test]
+    fn clear_write_session_clears_the_flag_outside_group_mode() {
+        let (_dir, repo_root, repo, _other) = repo();
+        repo.begin_groups().unwrap();
+        repo.mkdir(0, "a", 1).unwrap();
+        repo.end_group(|| Ok(())).unwrap();
+        drop(repo);
+        let repo = open_repository(&repo_root).unwrap();
+        assert!(repo.write_session_open().unwrap().is_some());
+        repo.clear_write_session().unwrap();
+        assert_eq!(committed_flag(&repo_root), None);
+        repo.begin_groups().unwrap();
+        assert!(matches!(
+            repo.clear_write_session(),
+            Err(Error::InGroupMode)
+        ));
+    }
+
+    #[test]
+    fn a_chunk_id_is_never_reused_after_its_chunk_was_deleted() {
+        let (_dir, _repo_root, repo, other) = repo();
+        let (first, _) = test_chunk(&repo, 10, &[0x01; 20]).unwrap();
+        other
+            .execute("DELETE FROM chunks WHERE id = ?1", [first])
+            .unwrap();
+        let (second, _) = test_chunk(&repo, 10, &[0x02; 20]).unwrap();
+        assert!(second > first, "{second} must be larger than {first}");
     }
 }

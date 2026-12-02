@@ -34,6 +34,9 @@ pub(crate) struct GroupState {
     pub(crate) closing: bool,
     /// The first cause, once a group could not be made durable. The session writes nothing more.
     pub(crate) failure: Option<String>,
+    /// Whether a group of this session set the "write session open" flag (DESIGN-DURABILITY-005).
+    /// Its regular end clears the flag and this.
+    pub(crate) session_marked: bool,
     /// How often a chunk insert started waiting for a closing group. Lets tests act only once an
     /// insert is really waiting.
     #[cfg(test)]

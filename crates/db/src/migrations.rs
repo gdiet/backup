@@ -9,26 +9,37 @@
 use rusqlite_migration::{M, Migrations};
 
 const V1: &str = r#"
--- Single-row (id = 1) settings fixed at repository creation - see DESIGN-METADATA-009
--- (Repository settings) in metadata-schema-with-contents-table.md.
+-- Single-row (id = 1) settings fixed at repository creation - see DESIGN-METADATA-009 (Repository
+-- settings) in metadata-schema-with-contents-table.md - and the state of the write session.
 CREATE TABLE repository_settings (
-  id                   INTEGER PRIMARY KEY,
+  id                     INTEGER PRIMARY KEY,
   -- REQ-STORAGE-003: content-defined chunking's target size, 6 to 23 bits - narrower than
   -- cdc::ChunkerConfig's own general 6-to-30 validation, per DESIGN-MEMORY-001's RAM-budget
   -- ceiling (docs/design/ram-budget.md).
-  cdc_target_size_bits INTEGER NOT NULL,
+  cdc_target_size_bits   INTEGER NOT NULL,
   -- Unix epoch milliseconds, matching tree_entries.time's own unit - REQ-STORAGE-008. The actual
   -- creation moment for a natively created repository; a migrated repository's source root tree
   -- entry's own time for one adopted from Scala.
-  creation_time        INTEGER NOT NULL,
+  creation_time          INTEGER NOT NULL,
+  -- DESIGN-DURABILITY-005 in durable-group-commit.md: 1 from the first commit of a write session
+  -- until its regular end, which commits it back to 0. Unlike the two settings above, this is
+  -- session state and changes with every write session.
+  write_session_open     INTEGER NOT NULL DEFAULT 0,
+  -- The id the first new chunk of the open write session gets. The recovery check never reads a
+  -- chunk below it. NULL while no write session is open.
+  session_first_chunk_id INTEGER,
   CONSTRAINT chk_repository_settings_id CHECK (id = 1),
   CONSTRAINT chk_repository_settings_cdc_target_size_bits CHECK (
     cdc_target_size_bits BETWEEN 6 AND 23
+  ),
+  CONSTRAINT chk_repository_settings_write_session CHECK (
+    (write_session_open = 0 AND session_first_chunk_id IS NULL)
+    OR (write_session_open = 1 AND session_first_chunk_id IS NOT NULL)
   )
 );
 
--- The directory/file tree. AUTOINCREMENT (unlike every other table's id): a purged entry's id must
--- never be reused by a later insert - see "Why tree_entries.id is AUTOINCREMENT" in
+-- The directory/file tree. AUTOINCREMENT (like chunks.id, unlike every other table's id): a purged
+-- entry's id must never be reused by a later insert - see "Why tree_entries.id is AUTOINCREMENT" in
 -- metadata-schema-with-contents-table.md.
 CREATE TABLE tree_entries (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,8 +100,10 @@ CREATE INDEX content_chunks_chunk_id_idx ON content_chunks(chunk_id);
 -- Each chunk id is for a unique (length, hash) *chunk* (as opposed to file). A chunk, while a
 -- logical entity, can still be physically spread across multiple extents (see chunk_extents
 -- below).
+-- AUTOINCREMENT: chunk ids only grow, so the chunks of a write session are exactly those from its
+-- first chunk id upwards (DESIGN-DURABILITY-005 in durable-group-commit.md).
 CREATE TABLE chunks (
-  id        INTEGER PRIMARY KEY,
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
   length    INTEGER NOT NULL,
   -- BLAKE3 of the chunk's raw bytes, truncated to 20 bytes (same width as contents.hash - see
   -- "Hash width" in metadata-schema-with-contents-table.md's "Magic values"). 28 bytes for a
