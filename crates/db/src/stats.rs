@@ -419,7 +419,7 @@ mod tests {
         let first = create_file(&repo, 0, "first.txt", 10, 0xAA);
         create_file(&repo, 0, "second.txt", 20, 0xBB);
         repo.unlink_file(first, 200).unwrap();
-        repo.reclaim(1_000, 0).unwrap();
+        repo.reclaim(1_000, 0, false).unwrap();
 
         let stats = repo.repository_stats().unwrap();
         assert_eq!(stats.chunks, 1);

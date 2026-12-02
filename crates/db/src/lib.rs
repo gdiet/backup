@@ -845,7 +845,16 @@ impl Repository {
     /// directory would - REQ-TREE-008 already guarantees they are all soft-deleted too. A qualifying
     /// entry found to already be gone by the time its own turn comes (purged earlier in this same
     /// sweep, as another qualifying entry's descendant) is skipped rather than treated as an error.
-    pub fn reclaim(&self, now_millis: i64, min_age_millis: i64) -> Result<ReclaimResult, Error> {
+    ///
+    /// Unless `include_damaged` is `true`, a qualifying entry is kept if it or one of its
+    /// descendants has content marked damaged (DESIGN-INTEGRITY-004 in
+    /// `docs/design/damaged-data.md`), and counted in [`ReclaimResult::kept_damaged`].
+    pub fn reclaim(
+        &self,
+        now_millis: i64,
+        min_age_millis: i64,
+        include_damaged: bool,
+    ) -> Result<ReclaimResult, Error> {
         let cutoff = now_millis - min_age_millis;
         let ids: Vec<i64> = self.with_connection(|conn, _cache| {
             conn.prepare(
@@ -858,6 +867,13 @@ impl Repository {
 
         let mut result = ReclaimResult::default();
         for id in ids {
+            if !include_damaged
+                && self
+                    .with_connection(|conn, _cache| damage::subtree_has_damaged_content(conn, id))?
+            {
+                result.kept_damaged += 1;
+                continue;
+            }
             match self.purge_deleted_entry(id, true) {
                 Ok(purge) => {
                     result.purged += 1 + purge.descendants;
@@ -1594,6 +1610,8 @@ pub struct CompactionResult {
 pub struct ReclaimResult {
     pub purged: u64,
     pub reclaimed_bytes: u64,
+    /// Qualifying entries kept because they or a descendant have damaged content.
+    pub kept_damaged: u64,
 }
 
 /// The database's current on-disk size, in bytes (`page_count * page_size`) - matches

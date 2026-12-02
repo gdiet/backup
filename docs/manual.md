@@ -99,6 +99,11 @@ Space is freed only when soft-deleted entries are purged. `reclaim` purges every
 been soft-deleted for at least `--min-age-days`. The default is 0, which purges **every**
 soft-deleted entry immediately. A purged entry cannot be recovered.
 
+`reclaim` keeps soft-deleted entries whose content a check found damaged, and every soft-deleted
+directory that contains one. Such an entry can hold the only remaining copy of a file's intact
+parts. `--include-damaged` purges them as well. To purge one of them on its own, run
+`dfs del --purge` on its `[deleted]` path. `dfs damage-events` lists the damaged files.
+
 ## Repository maintenance
 
 - `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata.

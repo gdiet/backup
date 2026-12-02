@@ -359,6 +359,10 @@ enum Commands {
         /// Defaults to 0 (purged the next time this command runs at all).
         #[arg(long, default_value_t = 0)]
         min_age_days: u32,
+        /// Also purge soft-deleted entries whose content is damaged. Without this option, they are
+        /// kept.
+        #[arg(long)]
+        include_damaged: bool,
     },
     // REQ-MAINTENANCE-001.
     /// Backs up a repository's metadata to a fresh, timestamped, self-contained file.
@@ -709,10 +713,17 @@ fn main() {
         Commands::Reclaim {
             repository,
             min_age_days,
+            include_damaged,
         } => {
             let (repository, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
-            reclaim::run(&repository, default_path_used, min_age_days, time_millis);
+            reclaim::run(
+                &repository,
+                default_path_used,
+                min_age_days,
+                include_damaged,
+                time_millis,
+            );
         }
         Commands::DbBackup {
             repository,

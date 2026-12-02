@@ -116,7 +116,7 @@ Without this check, a damaged file would be copied into every later backup that 
 one as its reference.
 
 ## DESIGN-INTEGRITY-004: A bulk purge keeps soft-deleted entries with damaged content
-Status: decided
+Status: implemented
 
 `dfs reclaim` (REQ-STORAGE-004 in
 [`../../requirements/functional/storage.md`](../../requirements/functional/storage.md)) skips every
@@ -125,6 +125,7 @@ any of its descendants is such an entry. A directory cannot be purged while one 
 stays, so keeping the entry means keeping the directory. The mark is the extended hash of
 DESIGN-INTEGRITY-001, so no further column is needed. The option `--include-damaged` purges these
 entries too. The command prints how many entries it kept for this reason and names that option.
+It lives in `Repository::reclaim` in `crates/db/src/lib.rs`.
 
 A specific entry is purged with `dfs del --purge` on its `[deleted]` path, or through
 `[purge-deleted]` in a mount. Neither looks at the mark, since the caller already chose that entry.

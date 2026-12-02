@@ -59,6 +59,26 @@ pub(crate) fn is_content_damaged(conn: &Connection, content_id: i64) -> Result<b
     }
 }
 
+/// Whether the tree entry `id` or one of its descendants has content marked damaged.
+pub(crate) fn subtree_has_damaged_content(conn: &Connection, id: i64) -> Result<bool, Error> {
+    conn.query_row(
+        "WITH RECURSIVE subtree(id) AS ( \
+           SELECT ?1 \
+           UNION ALL \
+           SELECT t.id FROM tree_entries t JOIN subtree s ON t.parent_id = s.id WHERE t.id != 0 \
+         ) \
+         SELECT EXISTS ( \
+           SELECT 1 FROM subtree s \
+           JOIN tree_entries e ON e.id = s.id \
+           JOIN contents c ON c.id = e.content_id \
+           WHERE length(c.hash) = ?2 \
+         )",
+        params![id, DAMAGED_HASH_WIDTH as i64],
+        |row| row.get(0),
+    )
+    .map_err(Error::from)
+}
+
 /// Extends the hash of row `id` in `table` (`chunks` or `contents`) if it is not extended yet.
 fn extend_hash(conn: &Connection, table: &str, id: i64) -> Result<(), Error> {
     let hash: Option<Vec<u8>> = conn
@@ -593,5 +613,59 @@ mod tests {
 
         let repo = open_repository(&repo_root).unwrap();
         assert_eq!(repo.damage_events().unwrap(), events);
+    }
+
+    #[test]
+    fn reclaim_keeps_a_soft_deleted_file_with_damaged_content() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (original, chunk, _) = file(&repo, 0, "a.txt", 0x77);
+        repo.record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert!(repo.deleted_entry_by_id(original).unwrap().is_some());
+        assert_eq!(result.kept_damaged, 1);
+        assert_eq!(result.purged, 0);
+    }
+
+    #[test]
+    fn reclaim_keeps_a_soft_deleted_directory_with_a_damaged_descendant() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let d = repo.mkdir(0, "d", 100).unwrap();
+        let (old, _, _) = file(&repo, d, "old.txt", 0x78);
+        let (original, chunk, _) = file(&repo, d, "new.txt", 0x79);
+        repo.record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+        let placeholder = repo.resolve_path("/d/new.txt").unwrap().unwrap().id;
+        repo.unlink_file(old, 600).unwrap();
+        repo.unlink_file(placeholder, 600).unwrap();
+        repo.rmdir(d, 600).unwrap();
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert!(repo.deleted_entry_by_id(d).unwrap().is_some());
+        assert!(repo.deleted_entry_by_id(original).unwrap().is_some());
+        assert!(repo.deleted_entry_by_id(old).unwrap().is_none());
+        assert!(repo.deleted_entry_by_id(placeholder).unwrap().is_none());
+        assert_eq!(result.kept_damaged, 2);
+        assert_eq!(result.purged, 2);
+    }
+
+    #[test]
+    fn reclaim_with_include_damaged_purges_them_as_well() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (original, chunk, _) = file(&repo, 0, "a.txt", 0x7A);
+        repo.record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+
+        let result = repo.reclaim(10_000, 0, true).unwrap();
+
+        assert!(repo.deleted_entry_by_id(original).unwrap().is_none());
+        assert_eq!(result.kept_damaged, 0);
+        assert_eq!(result.purged, 1);
     }
 }

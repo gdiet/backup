@@ -1,6 +1,8 @@
 //! `dfs reclaim` - REQ-STORAGE-004 in `requirements/functional/storage.md`. Bulk-purges every
 //! soft-deleted entry that has stayed soft-deleted for at least a caller-chosen minimum age,
-//! reclaiming the storage each purge frees along the way, without mounting.
+//! reclaiming the storage each purge frees along the way, without mounting. Entries with damaged
+//! content are kept unless the caller includes them (DESIGN-INTEGRITY-004 in
+//! `docs/design/damaged-data.md`).
 
 use std::path::Path;
 
@@ -10,6 +12,7 @@ fn try_run(
     repo_path: &Path,
     default_path_used: bool,
     min_age_days: u32,
+    include_damaged: bool,
     now_millis: i64,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
@@ -30,16 +33,37 @@ fn try_run(
 
     let min_age_millis = i64::from(min_age_days) * MILLIS_PER_DAY;
     let result = repo
-        .reclaim(now_millis, min_age_millis)
+        .reclaim(now_millis, min_age_millis, include_damaged)
         .map_err(|err| format!("error: {err}"))?;
-    Ok(format!(
+    let mut message = format!(
         "reclaimed {} soft-deleted entries, {} bytes",
         result.purged, result.reclaimed_bytes
-    ))
+    );
+    // DESIGN-INTEGRITY-004 in `docs/design/damaged-data.md`.
+    if result.kept_damaged > 0 {
+        message.push_str(&format!(
+            "\nkept {} soft-deleted entries with damaged content; pass --include-damaged to purge \
+             them as well",
+            result.kept_damaged
+        ));
+    }
+    Ok(message)
 }
 
-pub fn run(repo_path: &Path, default_path_used: bool, min_age_days: u32, now_millis: i64) {
-    match try_run(repo_path, default_path_used, min_age_days, now_millis) {
+pub fn run(
+    repo_path: &Path,
+    default_path_used: bool,
+    min_age_days: u32,
+    include_damaged: bool,
+    now_millis: i64,
+) {
+    match try_run(
+        repo_path,
+        default_path_used,
+        min_age_days,
+        include_damaged,
+        now_millis,
+    ) {
         Ok(message) => println!("{message}"),
         Err(message) => {
             eprintln!("{message}");
@@ -79,7 +103,7 @@ mod tests {
     fn try_run_gives_an_actionable_message_when_the_default_path_holds_no_repository() {
         let repo_path = std::env::temp_dir().join("dfs-reclaim-test-no-default-repository-here");
 
-        let message = try_run(&repo_path, true, 0, 1_700_000_100_000)
+        let message = try_run(&repo_path, true, 0, false, 1_700_000_100_000)
             .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
@@ -95,7 +119,7 @@ mod tests {
         let repo_root = dir.path().join("repo");
 
         let message =
-            try_run(&repo_root, false, 0, 1_700_000_200_000).expect("reclaim must succeed");
+            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
         assert!(
             message.contains("reclaimed 1 soft-deleted entries"),
             "got: {message}"
@@ -124,7 +148,7 @@ mod tests {
 
         // Deleted only 100_000ms before "now" - well under a 1-day minimum age.
         let message =
-            try_run(&repo_root, false, 1, 1_700_000_200_000).expect("reclaim must succeed");
+            try_run(&repo_root, false, 1, false, 1_700_000_200_000).expect("reclaim must succeed");
         assert!(
             message.contains("reclaimed 0 soft-deleted entries"),
             "got: {message}"
@@ -142,6 +166,44 @@ mod tests {
                 Some(crate::deleted::Resolved::Deleted(_))
             ),
             "an entry younger than the minimum age must be left alone"
+        );
+    }
+
+    #[test]
+    fn try_run_reports_kept_damaged_entries_and_names_the_option() {
+        let (repo, dir) = setup();
+        let (chunk_id, _ranges) = crate::test_support::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
+        let content_id = repo
+            .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
+            .unwrap();
+        repo.settle_file(0, "a.txt", 1_700_000_000_000, content_id)
+            .unwrap();
+        let empty = repo
+            .find_or_create_content(0, &crate::settle::empty_content_hash(), &[])
+            .unwrap();
+        repo.record_damage(
+            &[chunk_id],
+            db::DamageCheck::RecoveryCheck,
+            1_700_000_100_000,
+            empty,
+        )
+        .unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+
+        let message =
+            try_run(&repo_root, false, 0, false, 1_700_000_200_000).expect("reclaim must succeed");
+
+        assert!(
+            message.contains("reclaimed 0 soft-deleted entries"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains(
+                "kept 1 soft-deleted entries with damaged content; pass --include-damaged to purge \
+                 them as well"
+            ),
+            "got: {message}"
         );
     }
 }
