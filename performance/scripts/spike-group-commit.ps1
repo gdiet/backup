@@ -5,7 +5,8 @@
 #   spike-group-commit.ps1 -SourceRoot <dir> -RepoBase <dir> [-Runs 5] [-SmallCount 4000] [-LargeCount 100]
 #
 # Modes: baseline (one commit per operation), nosync (group commit without store sync), sync (store
-# sync before every group commit), sync-secs1 (as sync, with groups of at most one second).
+# sync before every group commit), nosync-secs1 and sync-secs1 (as nosync and sync, with groups of at
+# most one second, which separates the cost of a commit from the cost of a sync).
 
 param(
     [Parameter(Mandatory = $true)][string]$SourceRoot,
@@ -22,6 +23,7 @@ $modes = @(
     @{ Name = "baseline"; Group = $null; Secs = $null },
     @{ Name = "nosync"; Group = "nosync"; Secs = $null },
     @{ Name = "sync"; Group = "sync"; Secs = $null },
+    @{ Name = "nosync-secs1"; Group = "nosync"; Secs = "1" },
     @{ Name = "sync-secs1"; Group = "sync"; Secs = "1" }
 )
 $workloads = @(
