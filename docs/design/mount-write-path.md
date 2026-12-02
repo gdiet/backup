@@ -41,7 +41,7 @@ DESIGN-MOUNT-010 below.
 ### The delay formula (`crates/cli/src/backpressure.rs`)
 
 The delay grows linearly with `bytesInPersistQueue` - the total bytes across every closed
-(`release()`d), not-yet-durably-persisted generation in the session, whether that content is
+(`release()`d), not-yet-persisted generation in the session, whether that content is
 currently resident in memory or has spilled to disk (DESIGN-MOUNT-010 below) - and, deliberately,
 with the size of the `write()` call it is being added to:
 
@@ -104,7 +104,7 @@ answer at this level at all - see DESIGN-MOUNT-008 below.
 Status: implemented (crates/cli/src/pending_files.rs, crates/cli/src/dedup_fs.rs)
 
 Within the same mount session, any read of a file whose content has been written but not yet
-durably committed sees that content - not only a second read handle already open while the write
+committed sees that content - not only a second read handle already open while the write
 is happening, but also a handle opened fresh after `release()`, for as long as the corresponding
 background chunking/hashing/storage-write/`chunk_extents`-commit job (DESIGN-MOUNT-006) has not yet
 finished. This is ordinary POSIX same-process read-after-write behavior, the same immediacy
@@ -115,10 +115,14 @@ client is actively writing. REQ-TREE-006 in
 the same-session case to the mount's own implementation ("either is acceptable"); this picks the
 more permissive end of that range for the whole window, not just the actively-writing part of it.
 
+Committed, in this document, means recorded through the session's database connection. Every
+later call of the session sees such a change. It becomes durable when its group ends
+(DESIGN-DURABILITY-002 in [`durable-group-commit.md`](durable-group-commit.md)).
+
 Keeping this correct means the mount looks up a file's not-yet-persisted state by file identity,
 not by open handle - a fresh `open()` on a file with a background job still running for it needs to
 find the same pending state a handle that stayed open throughout would have seen, falling back to
-the durably committed state (`chunk_extents` via `db`, bytes via `store`) only once nothing is
+the committed state (`chunk_extents` via `db`, bytes via `store`) only once nothing is
 still pending for that file. DESIGN-MOUNT-010 below settles the concrete write cache this state
 lives in - here, only its externally visible behavior matters, not how it is implemented.
 
@@ -220,9 +224,9 @@ prerequisite for a first version.
 Status: implemented (crates/cli/src/write_cache.rs)
 
 DESIGN-MOUNT-007's not-yet-persisted state - a file's content from the moment it is written until
-DESIGN-MOUNT-006's background job durably commits it - lives in memory first. Memory usage is
+DESIGN-MOUNT-006's background job commits it - lives in memory first. Memory usage is
 bounded by a single budget shared across the whole mount session, not one budget per file: it
-covers every byte currently not durably committed anywhere in the session at once, both content
+covers every byte currently not committed anywhere in the session at once, both content
 still arriving through an open handle and content already released but still waiting on its
 background job. A session-wide budget is what actually bounds this mount's memory footprint - a
 per-file budget would let enough concurrent writers multiply it without limit, defeating the point
@@ -429,7 +433,7 @@ regardless of how often the metadata row itself gets replaced.
 
 ### Alternative considered and rejected: backpressure over all spilled bytes, including a still-open write
 
-Scaling the backpressure delay off every currently queued (not-yet-durably-persisted) byte in the
+Scaling the backpressure delay off every currently queued (not-yet-persisted) byte in the
 session, including a file still being actively written and not yet released, was considered and
 rejected: chunking/hashing for such a file has not started (DESIGN-MOUNT-006 starts it at
 `release()`), so nothing is draining its backlog yet - delaying its own `write()` calls could not
@@ -513,17 +517,17 @@ workload that rewrites the same file repeatedly and quickly (an editor's save, a
 rewritten log) onto the pool's own backlog instead of just adding another lightweight link.
 
 Correctness without blocking follows directly from DESIGN-MOUNT-012's fallback already being an
-open-ended resolver, not necessarily the durably committed content: a new generation's fallback is
+open-ended resolver, not necessarily the committed content: a new generation's fallback is
 the chain's next-older generation, resolved against the live chain at the moment of the read, not a
 copy taken when the new generation was created. Reading the newest generation therefore transparently
 sees every older generation's writes for any range it has not itself touched, however many
-generations are currently chained, terminating at the durably committed content
+generations are currently chained, terminating at the committed content
 (`crates/db`/`crates/store`) once nothing older remains. A new generation's own `original_size`
-(DESIGN-MOUNT-012) is likewise the next-older generation's size, not the durably committed size
+(DESIGN-MOUNT-012) is likewise the next-older generation's size, not the committed size
 directly, so the file's logical size stays correct while more than one generation is in flight.
 Resolving against the live chain rather than a snapshot also means a generation's memory is freed the
 moment its job settles and it is removed from the chain: a still-open hole that would have fallen
-through it instead falls through to the durably committed content the job just produced, which is
+through it instead falls through to the committed content the job just produced, which is
 exactly what removing that generation from the chain represents.
 
 DESIGN-MOUNT-010's backpressure already scales `write()`'s delay off the released-but-unsettled

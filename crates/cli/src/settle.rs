@@ -1,4 +1,4 @@
-//! Turns a not-yet-persisted generation's complete byte stream into a durably committed
+//! Turns a not-yet-persisted generation's complete byte stream into a committed
 //! `content_id` (DESIGN-METADATA-007 in `docs/design/metadata-schema-with-contents-table.md`,
 //! DESIGN-MOUNT-006 in `docs/design/mount-write-path.md`): the chunking, hashing, and
 //! `crates/store` write a background settle job runs once a generation is ready to persist. Used

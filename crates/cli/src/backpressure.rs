@@ -21,7 +21,7 @@ pub const DEFAULT_SLOPE_DIVISOR: u128 = 180_000_000_000;
 /// ```
 ///
 /// Grows smoothly with `bytes_in_persist_queue` (DESIGN-MOUNT-006's `bytesInPersistQueue`, the
-/// total bytes across every released, not-yet-durably-persisted generation, in memory or spilled)
+/// total bytes across every released, not-yet-persisted generation, in memory or spilled)
 /// once it exceeds `free_zone_bytes`, and, deliberately, with `data_len` - the size of the write
 /// call this delay is being added to.
 ///

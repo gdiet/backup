@@ -32,8 +32,8 @@ pub(crate) struct GroupState {
     /// Set while `Repository::end_group` syncs without holding the connection lock. No chunk row
     /// enters the group while it is set.
     pub(crate) closing: bool,
-    /// Set once a group could not be made durable. The session writes nothing more.
-    pub(crate) failed: bool,
+    /// The first cause, once a group could not be made durable. The session writes nothing more.
+    pub(crate) failure: Option<String>,
 }
 
 /// An open group: one transaction that holds every change since the last commit.
@@ -42,6 +42,17 @@ pub(crate) struct OpenGroup {
     pub(crate) started: Instant,
     pub(crate) last_change: Instant,
     pub(crate) new_chunk_bytes: u64,
+}
+
+impl GroupState {
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    /// The error for every change after a failure.
+    pub(crate) fn stopped_error(&self) -> Option<crate::Error> {
+        self.failure.clone().map(crate::Error::WriteSessionFailed)
+    }
 }
 
 impl OpenGroup {

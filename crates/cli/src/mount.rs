@@ -212,13 +212,24 @@ fn try_run(
     .map_err(|err| format!("error: {err}"))?;
     // Every change of a read-write session enters a group that is committed only after a store
     // sync (DESIGN-DURABILITY-001 in `docs/design/durable-group-commit.md`).
+    // A group that cannot be made durable stops the session's writes at once, not only at its
+    // end (DESIGN-DURABILITY-006): the failure log degrades writes and reports it.
     let committer = if read_write {
         let store = Arc::clone(&store);
+        let failure_log = fs.failure_log();
         Some(
-            GroupCommitter::start(
+            GroupCommitter::start_with_failure_hook(
                 fs.repository(),
                 Arc::new(move || store.sync()),
                 db::GroupBounds::DEFAULT,
+                Box::new(move |err: &db::Error| {
+                    if let Some(log) = &failure_log {
+                        log.report_writes_stopped_once(
+                            crate::dedup_fs::now_millis(),
+                            &err.to_string(),
+                        );
+                    }
+                }),
             )
             .map_err(|err| format!("error: {err}"))?,
         )

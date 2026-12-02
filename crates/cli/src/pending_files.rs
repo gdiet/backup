@@ -15,17 +15,17 @@ use crate::write_cache::{MemoryBudget, WriteCache};
 
 /// What a [`GenerationSlot`] falls back to for a byte range it does not itself track.
 enum Base {
-    /// The file's durably committed content at the moment its very first generation this session
+    /// The file's committed content at the moment its very first generation this session
     /// was created - `None` for a brand new file with nothing committed yet.
     Content(Option<i64>),
     /// The generation that came immediately before this one in the same file's chain, resolved
     /// live at read time rather than copied when this generation was created (DESIGN-MOUNT-013) -
     /// so once that generation settles and its own [`WriteCache`] is dropped, a read here starts
-    /// resolving directly against the durably committed content it produced instead.
+    /// resolving directly against the committed content it produced instead.
     Chain(Arc<GenerationSlot>),
 }
 
-/// Either still being written/settled in memory (or spilled to disk), already durably committed
+/// Either still being written/settled in memory (or spilled to disk), already committed
 /// under a `content_id`, or abandoned - DESIGN-MOUNT-013's per-generation state, transitioning out
 /// of `Cache` exactly once, when the background job (DESIGN-MOUNT-006) finishes one way or the
 /// other.
@@ -315,7 +315,7 @@ pub struct PendingFiles {
 pub struct NewGeneration<'a> {
     pub budget: &'a Arc<MemoryBudget>,
     pub temp_dir: &'a Path,
-    /// The file's durably committed content at the moment this session's first generation for it
+    /// The file's committed content at the moment this session's first generation for it
     /// is created - `None` for a brand new file with nothing committed yet.
     pub base_content_id: Option<i64>,
     pub base_size: u64,
@@ -396,10 +396,10 @@ impl PendingFiles {
     }
 
     /// The current logical size of `file_id`'s pending write-cache chain, if it has one - `None`
-    /// when nothing is pending, meaning the caller should use the durably committed size instead
+    /// when nothing is pending, meaning the caller should use the committed size instead
     /// (DESIGN-MOUNT-007/013's same-session visibility, extended to `getattr`). Also `None` for an
     /// abandoned generation ([`SlotState::Abandoned`]) - it never had a logical size of its own
-    /// worth reporting, and the durably committed size (whatever the file held before the
+    /// worth reporting, and the committed size (whatever the file held before the
     /// abandoned write) is the correct answer instead.
     pub fn current_size(&self, file_id: i64) -> Option<u64> {
         let inner = self.inner.lock().expect("not poisoned");
@@ -426,7 +426,7 @@ impl PendingFiles {
 
     /// Whether `file_id` currently has a generation still accepting writes. A caller about to
     /// call [`Self::write`]/[`Self::truncate`] can check this first to skip resolving the file's
-    /// durably committed content when it will not actually be needed - `new_generation`'s
+    /// committed content when it will not actually be needed - `new_generation`'s
     /// `base_content_id`/`base_size` are consulted only the first time a generation is created.
     pub fn has_writable(&self, file_id: i64) -> bool {
         let inner = self.inner.lock().expect("not poisoned");
@@ -437,7 +437,7 @@ impl PendingFiles {
 
     /// Writes `data` at `position` for `file_id`, creating a new writable generation first if
     /// none exists yet - either the file's first write this session, or every previous
-    /// write-intent handle already released. `new_generation` describes the file's durably
+    /// write-intent handle already released. `new_generation` describes the file's
     /// committed content, consulted only the very first time this session creates a generation
     /// for this file; every later generation chains to the one before it instead.
     pub fn write(
@@ -512,7 +512,7 @@ impl PendingFiles {
 
     /// Reads `len` bytes at `position` for `file_id` through its write-cache chain, if it has
     /// one - `None` when nothing is pending for this file at all, meaning the caller should read
-    /// the durably committed content directly instead. Sees every generation still in the chain,
+    /// the committed content directly instead. Sees every generation still in the chain,
     /// not only a currently-writable one, per DESIGN-MOUNT-007's whole-window same-session
     /// visibility.
     pub fn read(
@@ -544,7 +544,7 @@ mod tests {
     use std::sync::mpsc;
 
     fn no_content(_content_id: i64, _pos: u64, _len: u32) -> io::Result<Vec<u8>> {
-        panic!("resolve_content must not be called when nothing is durably committed yet")
+        panic!("resolve_content must not be called when nothing is committed yet")
     }
 
     fn budget_and_dir() -> (Arc<MemoryBudget>, tempfile::TempDir) {
@@ -554,7 +554,7 @@ mod tests {
         )
     }
 
-    /// None of these tests starts from a durably committed file, so `base_content_id` is always
+    /// None of these tests starts from a committed file, so `base_content_id` is always
     /// `None` here - only `base_size` (the size DESIGN-MOUNT-013's very first generation for a
     /// file needs, e.g. for a `truncate` up-front on an empty file) varies.
     fn params<'a>(
@@ -860,7 +860,7 @@ mod tests {
         let data = registry.read(1, 0, 10, &no_content).unwrap().unwrap();
         assert_eq!(data, b"01XX456789");
 
-        // Once the old generation settles, the same read now resolves via the durably committed
+        // Once the old generation settles, the same read now resolves via the committed
         // content instead - proving the fallback is live, not a snapshot taken at creation time.
         settling.mark_settled(99, 10, 999);
         let resolve_from_content = |content_id: i64, pos: u64, len: u32| {

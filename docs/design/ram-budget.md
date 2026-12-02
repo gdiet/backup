@@ -10,7 +10,7 @@ shared by the mount write path ([`mount-write-path.md`](mount-write-path.md)) an
 Status: implemented (crates/cli/src/ram_budget.rs, crates/db/src/connection.rs)
 
 The application computes one number once, at startup, and never recomputes it while running: the
-total bytes it may hold in caches and buffers for content not yet durably committed. It starts from
+total bytes it may hold in caches and buffers for content not yet committed. It starts from
 an operator-configurable gross limit - a sensible default requiring no configuration for typical use
 (256 MiB, matching `crates/cli/src/write_cache.rs`'s existing `DEFAULT_BUDGET_BYTES`) - and subtracts
 two reserves before anything is available for caching:

@@ -8,7 +8,7 @@
 //! recorded in [`crate::failure_log::FailureLog`] (DESIGN-MOUNT-009), degrading the session's
 //! future write-intent opens to read-only on a `crates/store` I/O failure specifically; a failure
 //! of the shared metadata connection itself, from either a background job or a synchronous call
-//! (`to_errno_reporting_connection_death`), is reported once instead of degrading a flag, since it
+//! (`to_errno_reporting`), is reported once instead of degrading a flag, since it
 //! affects every future call equally, reads included.
 
 use std::io;
@@ -184,7 +184,7 @@ impl DedupFs {
     }
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after the Unix epoch")
@@ -238,7 +238,7 @@ fn to_errno(err: db::Error) -> Errno {
         // A group of this session could not be made durable (DESIGN-DURABILITY-006): every later
         // change fails.
         | db::Error::GroupSyncFailed(_)
-        | db::Error::WriteSessionFailed
+        | db::Error::WriteSessionFailed(_)
         | db::Error::GroupLost
         | db::Error::Io(_)
         | db::Error::Sqlite(_)
@@ -367,7 +367,7 @@ impl DedupFs {
 
     fn resolve_mount_path_required(&self, path: &str) -> Result<MountPath, Errno> {
         self.resolve_mount_path(path)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?
+            .map_err(|e| self.to_errno_reporting(e))?
             .ok_or(Errno::ENOENT)
     }
 
@@ -398,7 +398,7 @@ impl DedupFs {
         let children = self
             .repo
             .list_deleted_children(parent_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         let mtime_millis = children
             .iter()
             .map(|(_, e)| e.deleted_at)
@@ -426,7 +426,7 @@ impl DedupFs {
     /// `utimens`) and `unlink` are unaffected: none of them need `crates/store` space, so none of
     /// them are doomed to repeat this same cause. A failure of the shared metadata connection
     /// itself (a poisoned lock and the like) does not degrade this flag either - see
-    /// [`Self::to_errno_reporting_connection_death`].
+    /// [`Self::to_errno_reporting`].
     fn require_not_degraded(&self) -> Result<(), Errno> {
         if self
             .failure_log
@@ -447,16 +447,27 @@ impl DedupFs {
     /// variant this classifies as systemic) rather than `EROFS`: unlike a `crates/store` failure,
     /// this affects every future call through the connection equally, reads included, so there is
     /// nothing to gate - only to report once.
-    fn to_errno_reporting_connection_death(&self, err: db::Error) -> Errno {
-        if let Some(log) = &self.failure_log
-            && crate::settle_pool::is_systemic_db_error(&err)
-        {
-            log.report_connection_dead_once(now_millis(), &err.to_string());
+    ///
+    /// If `err` means the session stopped writing after a failed group
+    /// (`crate::settle_pool::stops_writes`), this degrades writes and reports that once instead
+    /// ([`FailureLog::report_writes_stopped_once`]): reads keep working there.
+    fn to_errno_reporting(&self, err: db::Error) -> Errno {
+        if let Some(log) = &self.failure_log {
+            if crate::settle_pool::is_systemic_db_error(&err) {
+                log.report_connection_dead_once(now_millis(), &err.to_string());
+            } else if crate::settle_pool::stops_writes(&err) {
+                log.report_writes_stopped_once(now_millis(), &err.to_string());
+            }
         }
         to_errno(err)
     }
 
-    /// `file_id`'s durably committed content, as [`NewGeneration`]'s `base_content_id`/
+    /// The failure log of a read-write session, `None` for a read-only one.
+    pub fn failure_log(&self) -> Option<Arc<FailureLog>> {
+        self.failure_log.clone()
+    }
+
+    /// `file_id`'s committed content, as [`NewGeneration`]'s `base_content_id`/
     /// `base_size` need it - skipped (and left as the harmless `(None, 0)`, since unused) when a
     /// writable generation already exists, so a tight sequence of `write` calls on the same
     /// handle only ever pays for this lookup once.
@@ -467,7 +478,7 @@ impl DedupFs {
         let entry = self
             .repo
             .entry_by_id(file_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         Ok(entry.map_or((None, 0), |entry| (entry.content_id, entry.size)))
     }
 
@@ -519,7 +530,7 @@ impl DedupFs {
         let children = self
             .repo
             .list_deleted_children(parent_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         if !children.is_empty() {
             result.push(DirEntry {
                 name: deleted::DELETED_SEGMENT.to_string(),
@@ -541,7 +552,7 @@ impl DedupFs {
             let already_real = self
                 .repo
                 .resolve_path(&format!("/{segment}"))
-                .map_err(|e| self.to_errno_reporting_connection_death(e))?
+                .map_err(|e| self.to_errno_reporting(e))?
                 .is_some();
             if !already_real {
                 result.push(DirEntry {
@@ -562,7 +573,7 @@ impl DedupFs {
         let children = self
             .repo
             .list_deleted_children(parent_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         let mut result: Vec<DirEntry> = deleted::latest_by_name(&children)
             .into_iter()
             .map(|(name, entry)| DirEntry {
@@ -586,7 +597,7 @@ impl DedupFs {
         let children = self
             .repo
             .list_deleted_children(parent_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         let mut result: Vec<DirEntry> =
             deleted::display_names_within(&children, mountfs::MAX_NAME_BYTES)
                 .into_iter()
@@ -612,7 +623,7 @@ impl DedupFs {
         let children = self
             .repo
             .list_deleted_children(parent_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         Ok(deleted::timestamped_display_names(
             &children,
             Some(mountfs::MAX_NAME_BYTES),
@@ -667,7 +678,7 @@ impl MountFilesystem for DedupFs {
                 let children = self
                     .repo
                     .list_children(entry.id)
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+                    .map_err(|e| self.to_errno_reporting(e))?;
                 let mut result: Vec<DirEntry> = children
                     .into_iter()
                     .map(|(name, child)| DirEntry {
@@ -689,7 +700,7 @@ impl MountFilesystem for DedupFs {
                 let children = self
                     .repo
                     .list_children(entry.id)
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+                    .map_err(|e| self.to_errno_reporting(e))?;
                 // REQ-TREE-009: a real live entry already named `[deleted]` wins outright - it is
                 // already in `children` above, so the marker below is only added when nothing
                 // real occupies that name yet (matches `crate::list.rs`'s own convention).
@@ -799,7 +810,7 @@ impl MountFilesystem for DedupFs {
         let live_entry = self
             .repo
             .entry_by_id(file_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         // A `Handle` opened against a `MountPath::Deleted` entry (REQ-MOUNT-004) is registered
         // with `self.pending` the same as any other read-only handle (see `open`), but never
         // gains a `latest` generation there (nothing ever writes to it), so `self.pending.read`
@@ -811,7 +822,7 @@ impl MountFilesystem for DedupFs {
                 let deleted_entry = self
                     .repo
                     .deleted_entry_by_id(file_id)
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))?
+                    .map_err(|e| self.to_errno_reporting(e))?
                     .ok_or(Errno::EIO)?;
                 deleted_entry.entry.content_id
             }
@@ -851,7 +862,7 @@ impl MountFilesystem for DedupFs {
         let parent = self.resolve_live_parent(parent_path)?;
         self.repo
             .mkdir(parent.id, name, now_millis())
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         Ok(())
     }
 
@@ -875,7 +886,7 @@ impl MountFilesystem for DedupFs {
         let id = self
             .repo
             .settle_file(parent.id, name, now_millis(), empty_content_id)
-            .map_err(|e| self.to_errno_reporting_connection_death(e))?;
+            .map_err(|e| self.to_errno_reporting(e))?;
         // DESIGN-MOUNT-016: marks this row eligible for collapsing (hard delete instead of
         // history) once its first real write settles, still untouched.
         self.pending.open_freshly_created(id);
@@ -891,7 +902,7 @@ impl MountFilesystem for DedupFs {
                 }
                 self.repo
                     .unlink_file(entry.id, now_millis())
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))
+                    .map_err(|e| self.to_errno_reporting(e))
             }
             // Read-only mirror: never a delete target, regardless of what it mirrors.
             MountPath::MirroredLive(_) => Err(Errno::EACCES),
@@ -915,7 +926,7 @@ impl MountFilesystem for DedupFs {
                 self.repo
                     .purge_deleted_entry(entry.entry.id, false)
                     .map(|_| ())
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))
+                    .map_err(|e| self.to_errno_reporting(e))
             }
         }
     }
@@ -926,7 +937,7 @@ impl MountFilesystem for DedupFs {
             MountPath::Live(entry) => self
                 .repo
                 .rmdir(entry.id, now_millis())
-                .map_err(|e| self.to_errno_reporting_connection_death(e)),
+                .map_err(|e| self.to_errno_reporting(e)),
             MountPath::MirroredLive(_) => Err(Errno::EACCES),
             // REQ-MOUNT-007: the view itself is never a delete target.
             MountPath::DeletedChildren { .. }
@@ -948,7 +959,7 @@ impl MountFilesystem for DedupFs {
                 self.repo
                     .purge_deleted_entry(entry.entry.id, false)
                     .map(|_| ())
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))
+                    .map_err(|e| self.to_errno_reporting(e))
             }
         }
     }
@@ -976,7 +987,7 @@ impl MountFilesystem for DedupFs {
                     match self
                         .repo
                         .deleted_name_by_id(entry.entry.id)
-                        .map_err(|e| self.to_errno_reporting_connection_death(e))?
+                        .map_err(|e| self.to_errno_reporting(e))?
                     {
                         Some(true_name) => true_name,
                         None => new_name.to_string(),
@@ -992,7 +1003,7 @@ impl MountFilesystem for DedupFs {
                         no_replace,
                         now_millis(),
                     )
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))
+                    .map_err(|e| self.to_errno_reporting(e))
             }
             MountPath::Live(_) => {
                 let (old_parent_path, old_name) = split_path(old_path)?;
@@ -1007,7 +1018,7 @@ impl MountFilesystem for DedupFs {
                         no_replace,
                         now_millis(),
                     )
-                    .map_err(|e| self.to_errno_reporting_connection_death(e))
+                    .map_err(|e| self.to_errno_reporting(e))
             }
         }
     }
@@ -1018,7 +1029,7 @@ impl MountFilesystem for DedupFs {
             MountPath::Live(entry) => self
                 .repo
                 .set_mtime(entry.id, mtime_millis)
-                .map_err(|e| self.to_errno_reporting_connection_death(e)),
+                .map_err(|e| self.to_errno_reporting(e)),
             // REQ-MOUNT-007: nothing mutating is allowed against either synthetic root beyond the
             // recovery move-out (`rename`) and, under `[purge-deleted]`, purging (`unlink`/
             // `rmdir`).
@@ -2219,7 +2230,7 @@ mod tests {
 
     #[test]
     fn a_systemic_db_error_from_a_synchronous_call_is_reported_once_without_degrading_writes() {
-        // Exercises `to_errno_reporting_connection_death` directly with a synthetic
+        // Exercises `to_errno_reporting` directly with a synthetic
         // `db::Error::Poisoned`, the same way `tree.rs`'s own tests bypass a platform gate to
         // reach the logic underneath it: there is no way to actually poison `db::Repository`'s
         // internal lock through its public API from here, and doing so is `db`'s own concern, not
@@ -2228,7 +2239,7 @@ mod tests {
         let (fs, _verify_repo, _store, repo_dir) = setup(true);
         let repo_root = repo_dir.path().join("repo");
 
-        let errno = fs.to_errno_reporting_connection_death(db::Error::Poisoned);
+        let errno = fs.to_errno_reporting(db::Error::Poisoned);
         assert_eq!(errno, Errno::EIO);
         assert!(
             !fs.failure_log.as_ref().unwrap().is_degraded(),
@@ -2242,7 +2253,7 @@ mod tests {
         assert!(log.contains("connection dead"), "log contents: {log}");
 
         // A second occurrence still maps to the same errno, but must not add a second line.
-        let errno_again = fs.to_errno_reporting_connection_death(db::Error::Poisoned);
+        let errno_again = fs.to_errno_reporting(db::Error::Poisoned);
         assert_eq!(errno_again, Errno::EIO);
         let log_after_second = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(
@@ -2250,5 +2261,25 @@ mod tests {
             1,
             "log contents: {log_after_second}"
         );
+    }
+
+    #[test]
+    fn a_synchronous_change_after_a_failed_group_degrades_writes() {
+        let (fs, _verify_repo, _store, repo_dir) = setup(true);
+        let repo_root = repo_dir.path().join("repo");
+        let repo = fs.repository();
+        repo.begin_groups().unwrap();
+        fs.mkdir("/a").unwrap();
+        repo.end_group(|| Err(std::io::Error::other("device gone")))
+            .unwrap_err();
+
+        assert_eq!(fs.mkdir("/b"), Err(Errno::EIO));
+        assert!(fs.failure_log.as_ref().unwrap().is_degraded());
+        assert_eq!(fs.create("/c.txt"), Err(Errno::EROFS));
+        let log = std::fs::read_to_string(db::meta_dir(&repo_root).join("write-failures.log"))
+            .expect("the failure log file must exist");
+        assert_eq!(log.lines().count(), 1, "log contents: {log}");
+        assert!(log.contains("writes stopped"), "log contents: {log}");
+        assert!(log.contains("device gone"), "log contents: {log}");
     }
 }

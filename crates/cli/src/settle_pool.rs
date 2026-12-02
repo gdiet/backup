@@ -18,7 +18,7 @@ use std::thread;
 use crate::content_reader::MissingDataPolicy;
 use crate::pending_files::{ChainTarget, GenerationSlot};
 
-/// One generation ready to be durably committed - DESIGN-MOUNT-013's hand-off from `release()`.
+/// One generation ready to be committed - DESIGN-MOUNT-013's hand-off from `release()`.
 /// `parent_id`/`name` are a best-effort snapshot from whenever this job was submitted, never
 /// consulted for the commit itself (which re-resolves its actual target fresh, by id -
 /// DESIGN-MOUNT-015's fix, `GenerationSlot::resolve_or_defer`) - only for a failure-log message,
@@ -37,7 +37,7 @@ pub enum JobError {
     Settle(crate::settle::SettleError),
     /// The content settled successfully, but committing it into the tree
     /// ([`db::Repository::settle_pending_write`]) failed - the generation is left as-is, still
-    /// readable this session (DESIGN-MOUNT-007) but never marked settled, since nothing durably
+    /// readable this session (DESIGN-MOUNT-007) but never marked settled, since nothing
     /// committed under its own tree entry.
     Commit(db::Error),
 }
@@ -71,13 +71,19 @@ impl JobError {
     /// every read - unaffected, so read-only degradation is an accurate signal here. A systemic
     /// `db::Error` ([`Self::kills_connection`]) does not set this, since it is not that shape of
     /// failure at all.
+    ///
+    /// A write session that stopped writing after a failed group (DESIGN-DURABILITY-006 in
+    /// `docs/design/durable-group-commit.md`) degrades writes the same way: every later change
+    /// fails, while reads keep working.
     pub fn write_degrades_session(&self) -> bool {
-        matches!(
-            self,
+        match self {
             JobError::Settle(
-                crate::settle::SettleError::Read(_) | crate::settle::SettleError::Write(_)
-            )
-        )
+                crate::settle::SettleError::Read(_) | crate::settle::SettleError::Write(_),
+            ) => true,
+            JobError::Settle(crate::settle::SettleError::Db(err)) | JobError::Commit(err) => {
+                stops_writes(err)
+            }
+        }
     }
 
     /// The underlying [`db::Error`], if this failure means the single shared `Repository`
@@ -113,6 +119,15 @@ pub(crate) fn is_systemic_db_error(err: &db::Error) -> bool {
             // forever, dooming every future access through this same `db::Repository` - not
             // specific to this one settle attempt.
             | db::Error::Poisoned
+    )
+}
+
+/// Whether `err` means the write session stopped writing because a group could not be made
+/// durable (DESIGN-DURABILITY-006). Every later change fails; reads are unaffected.
+pub(crate) fn stops_writes(err: &db::Error) -> bool {
+    matches!(
+        err,
+        db::Error::GroupSyncFailed(_) | db::Error::WriteSessionFailed(_) | db::Error::GroupLost
     )
 }
 
@@ -366,6 +381,20 @@ mod tests {
             .is_systemic()
         );
         assert!(JobError::Commit(db::Error::Io(io::Error::other("disk full"))).is_systemic());
+    }
+
+    #[test]
+    fn a_stopped_write_session_degrades_writes_but_keeps_the_connection() {
+        let failures = [
+            JobError::Commit(db::Error::WriteSessionFailed("device gone".to_string())),
+            JobError::Settle(crate::settle::SettleError::Db(db::Error::GroupLost)),
+            JobError::Commit(db::Error::GroupSyncFailed(io::Error::other("device gone"))),
+        ];
+        for failure in failures {
+            assert!(failure.is_systemic(), "{failure}");
+            assert!(failure.write_degrades_session(), "{failure}");
+            assert!(failure.kills_connection().is_none(), "{failure}");
+        }
     }
 
     #[test]
@@ -697,10 +726,10 @@ mod tests {
         );
 
         assert_eq!(failures.lock().unwrap().len(), 1);
-        // Never durably committed - still readable this session (DESIGN-MOUNT-007), not settled.
+        // Never committed - still readable this session (DESIGN-MOUNT-007), not settled.
         let data = generation
             .read(0, 1, &|_, _, _| {
-                panic!("no durably committed content exists to fall back to")
+                panic!("no committed content exists to fall back to")
             })
             .unwrap();
         assert_eq!(data, b"x");

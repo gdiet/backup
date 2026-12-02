@@ -103,7 +103,7 @@ fn time_display(utc: bool) -> time_format::TimeDisplay {
 
 #[derive(Args)]
 struct BackpressureArgs {
-    /// Slows writes down once too much data is still waiting to be durably saved, so a slow or
+    /// Slows writes down once too much data is still waiting to be saved to the repository, so a slow or
     /// busy repository cannot build up an unbounded backlog of not-yet-saved content. Below this
     /// much backlog, in bytes, writes are never slowed down at all.
     #[arg(long, default_value_t = crate::backpressure::DEFAULT_FREE_ZONE_BYTES)]

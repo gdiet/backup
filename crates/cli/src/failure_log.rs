@@ -35,6 +35,7 @@ pub struct FailureLog {
     file: Mutex<File>,
     degraded: AtomicBool,
     connection_dead: AtomicBool,
+    writes_stopped: AtomicBool,
 }
 
 impl FailureLog {
@@ -51,6 +52,7 @@ impl FailureLog {
             file: Mutex::new(file),
             degraded: AtomicBool::new(false),
             connection_dead: AtomicBool::new(false),
+            writes_stopped: AtomicBool::new(false),
         })
     }
 
@@ -108,6 +110,28 @@ impl FailureLog {
              unmount and restart the process"
         );
     }
+
+    /// Reports, at most once per session, that the session stopped writing because a group could
+    /// not be made durable (DESIGN-DURABILITY-006 in `docs/design/durable-group-commit.md`).
+    /// Degrades the session ([`Self::is_degraded`]), since every later change fails. Reads keep
+    /// working, unlike in [`Self::report_connection_dead_once`].
+    pub fn report_writes_stopped_once(&self, time_millis: i64, message: &str) {
+        self.degraded.store(true, Ordering::Release);
+        if self.writes_stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let line = format!(
+            "{time_millis} writes stopped: {message} - changes since the last commit are lost; \
+             files can still be read; unmount and mount again to write\n"
+        );
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.write_all(line.as_bytes());
+        }
+        eprintln!(
+            "dfs: writes stopped: {message} - changes since the last commit are lost; files can \
+             still be read; unmount and mount again to write"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +156,18 @@ mod tests {
         assert!(contents.contains("parent_id=1"));
         assert!(contents.contains("\"a.txt\""));
         assert!(contents.contains("no such entry"));
+    }
+
+    #[test]
+    fn a_stopped_write_session_degrades_writes_and_is_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FailureLog::open(dir.path()).unwrap();
+        log.report_writes_stopped_once(100, "device gone");
+        log.report_writes_stopped_once(200, "device gone again");
+        assert!(log.is_degraded());
+        let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(contents.lines().count(), 1, "got: {contents}");
+        assert!(contents.contains("device gone"));
     }
 
     #[test]

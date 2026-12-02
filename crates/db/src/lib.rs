@@ -165,8 +165,8 @@ pub enum Error {
     /// back.
     GroupSyncFailed(std::io::Error),
     /// An earlier failure rolled back a group of this write session, which therefore writes
-    /// nothing more.
-    WriteSessionFailed,
+    /// nothing more. Carries the message of that first failure.
+    WriteSessionFailed(String),
     /// SQLite rolled back the open group on its own, after an error such as `SQLITE_FULL`.
     GroupLost,
     Io(std::io::Error),
@@ -308,9 +308,10 @@ impl std::fmt::Display for Error {
                 f,
                 "could not flush stored data to the storage device: {err}"
             ),
-            Error::WriteSessionFailed => write!(
+            Error::WriteSessionFailed(cause) => write!(
                 f,
-                "an earlier failure stopped this write session; nothing more is written"
+                "this write session stopped writing, and its changes since the last commit were \
+                 discarded, because of an earlier failure: {cause}"
             ),
             Error::GroupLost => write!(
                 f,
@@ -399,15 +400,15 @@ fn run_in_group<T>(
     group: &mut group::GroupState,
     f: impl FnOnce(&Connection) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    if group.failed {
-        return Err(Error::WriteSessionFailed);
+    if let Some(err) = group.stopped_error() {
+        return Err(err);
     }
     match group.open {
         // SQLite ends the whole transaction on its own after some errors (SQLITE_FULL,
         // SQLITE_IOERR and others), not only the failing statement. Opening a new group here would
         // silently drop every earlier change of the lost one.
         Some(_) if conn.is_autocommit() => {
-            lose_group(group);
+            lose_group(group, Error::GroupLost.to_string());
             return Err(Error::GroupLost);
         }
         Some(_) => {}
@@ -423,8 +424,9 @@ fn run_in_group<T>(
         Ok(result)
     })();
     if conn.is_autocommit() {
-        lose_group(group);
-        return Err(result.err().unwrap_or(Error::GroupLost));
+        let err = result.err().unwrap_or(Error::GroupLost);
+        lose_group(group, err.to_string());
+        return Err(err);
     }
     if result.is_ok()
         && let Some(open) = group.open.as_mut()
@@ -434,11 +436,11 @@ fn run_in_group<T>(
     result
 }
 
-/// Marks the session failed after its open group was rolled back. The caller empties the name
-/// cache, which may hold entries that the rollback removed.
-fn lose_group(group: &mut group::GroupState) {
+/// Marks the session failed for `cause` after its open group was rolled back. The first cause is
+/// kept. The caller empties the name cache, which may hold entries that the rollback removed.
+fn lose_group(group: &mut group::GroupState, cause: String) {
     group.open = None;
-    group.failed = true;
+    group.failure.get_or_insert(cause);
 }
 
 /// Returns the byte store's free space (DESIGN-STORE-006), building it first if it does not exist
@@ -543,9 +545,9 @@ impl Repository {
             group,
             ..
         } = &mut **locked;
-        let failed_before = group.as_ref().is_some_and(|group| group.failed);
+        let failed_before = group.as_ref().is_some_and(group::GroupState::is_failed);
         let result = run_in_transaction(conn, batch_ops, group.as_mut(), |tx| f(tx, name_cache));
-        if !failed_before && group.as_ref().is_some_and(|group| group.failed) {
+        if !failed_before && group.as_ref().is_some_and(group::GroupState::is_failed) {
             // The open group was rolled back; the cache may name entries that no longer exist.
             name_cache.clear();
         }
@@ -565,14 +567,18 @@ impl Repository {
     }
 
     /// Whether the open group reached one of `bounds` at `now` (DESIGN-DURABILITY-002). `false`
-    /// without an open group, while the group is closing, and outside group mode.
+    /// without an open group, while the group is closing, and outside group mode. Fails with
+    /// [`Error::WriteSessionFailed`] once the session stopped writing, whichever call found the
+    /// failure.
     pub fn group_due(&self, now: Instant, bounds: &GroupBounds) -> Result<bool, Error> {
         let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
-        Ok(locked.group.as_ref().is_some_and(|group| {
-            !group.closing
-                && !group.failed
-                && group.open.is_some_and(|open| open.is_due(now, bounds))
-        }))
+        let Some(group) = locked.group.as_ref() else {
+            return Ok(false);
+        };
+        if let Some(err) = group.stopped_error() {
+            return Err(err);
+        }
+        Ok(!group.closing && group.open.is_some_and(|open| open.is_due(now, bounds)))
     }
 
     /// Ends the open group: calls `sync`, which must make every chunk byte written so far durable,
@@ -595,14 +601,14 @@ impl Repository {
             let Some(group) = group.as_mut() else {
                 return Ok(());
             };
-            if group.failed {
-                return Err(Error::WriteSessionFailed);
+            if let Some(err) = group.stopped_error() {
+                return Err(err);
             }
             if group.open.is_none() {
                 return Ok(());
             }
             if conn.is_autocommit() {
-                lose_group(group);
+                lose_group(group, Error::GroupLost.to_string());
                 locked.name_cache.clear();
                 return Err(Error::GroupLost);
             }
@@ -626,20 +632,22 @@ impl Repository {
         let group = group
             .as_mut()
             .expect("group mode is never switched off once begun");
-        let result = match sync_result {
-            Ok(()) => conn.execute_batch("COMMIT").map_err(Error::from),
-            Err(err) => Err(Error::GroupSyncFailed(err)),
+        let result = match (sync_result, group.stopped_error()) {
+            // Another change found the closing group discarded by SQLite while the sync ran.
+            (_, Some(err)) => Err(err),
+            (Ok(()), None) => conn.execute_batch("COMMIT").map_err(Error::from),
+            (Err(err), None) => Err(Error::GroupSyncFailed(err)),
         };
         group.closing = false;
         match &result {
             Ok(()) => group.open = None,
-            Err(_) => {
+            Err(err) => {
                 if !conn.is_autocommit() {
                     // A failed rollback leaves nothing better to do: the session stops anyway,
                     // and dropping the connection rolls back what is still open.
                     let _ = conn.execute_batch("ROLLBACK");
                 }
-                lose_group(group);
+                lose_group(group, err.to_string());
                 name_cache.clear();
             }
         }
@@ -943,7 +951,7 @@ impl Repository {
         while locked
             .group
             .as_ref()
-            .is_some_and(|group| group.closing && !group.failed)
+            .is_some_and(|group| group.closing && !group.is_failed())
         {
             locked = self
                 .group_changed
@@ -2634,7 +2642,7 @@ mod group_tests {
         assert!(!sees_entry(&other, "a"));
         assert!(repo.resolve_path("/a").unwrap().is_none());
         let err = repo.mkdir(0, "b", 1).unwrap_err();
-        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
     }
 
     #[test]
@@ -2697,7 +2705,7 @@ mod group_tests {
             Err(std::io::Error::other("device gone"))
         });
         let err = inserter.unwrap().join().unwrap().unwrap_err();
-        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
     }
 
     #[test]
@@ -2714,6 +2722,56 @@ mod group_tests {
         let err = repo.mkdir(0, "b", 1).unwrap_err();
         assert!(matches!(err, Error::GroupLost), "got: {err:?}");
         let err = repo.mkdir(0, "c", 1).unwrap_err();
-        assert!(matches!(err, Error::WriteSessionFailed), "got: {err:?}");
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod group_failure_tests {
+    use super::*;
+
+    fn grouped_repo() -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn a_stopped_session_names_the_first_cause() {
+        let (_dir, repo) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let _ = repo.end_group(|| Err(std::io::Error::other("device gone")));
+        let err = repo.mkdir(0, "b", 1).unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("device gone"), "got: {message}");
+        assert!(matches!(
+            repo.group_due(std::time::Instant::now(), &GroupBounds::DEFAULT),
+            Err(Error::WriteSessionFailed(_))
+        ));
+    }
+
+    #[test]
+    fn a_group_lost_while_closing_reports_the_cause_instead_of_a_commit_error() {
+        let (_dir, repo) = grouped_repo();
+        repo.mkdir(0, "a", 1).unwrap();
+        let err = repo
+            .end_group(|| {
+                // Another change finds that SQLite discarded the closing group.
+                repo.locked
+                    .lock()
+                    .unwrap()
+                    .conn
+                    .execute_batch("ROLLBACK")
+                    .unwrap();
+                assert!(matches!(repo.mkdir(0, "b", 1), Err(Error::GroupLost)));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::WriteSessionFailed(_)), "got: {err:?}");
     }
 }
