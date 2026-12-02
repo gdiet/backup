@@ -232,9 +232,12 @@ The check skips chunks and contents that are already marked damaged (DESIGN-INTE
 ## DESIGN-DURABILITY-006: Failed writes and failed syncs
 Status: decided
 
-**A failed chunk write** fails only its own file, as today. No chunk row exists for it yet, so
-nothing in the metadata refers to the bytes that could not be written. The group continues. The
-reserved space stays unused until the session ends.
+**A failed chunk write** fails the operation that wrote it. In a mount, that is the one file
+operation, and the group continues. An ingest aborts the run, as REQ-INGEST-004 in
+[`../../requirements/functional/ingest.md`](../../requirements/functional/ingest.md) requires for a
+backend failure, and ends the session regularly with the files imported before. No chunk row exists
+for the failed write yet, so nothing in the metadata refers to the bytes that could not be written.
+The reserved space stays unused until the session ends.
 
 **A failed sync or a failed commit** means the group cannot be made durable. Earlier groups are not
 affected, because each of them was committed only after its own sync succeeded. The session:

@@ -36,6 +36,11 @@ Importing the same content again costs almost no additional space. `--reference`
 earlier ingest of the same sources. Files with the same name, size and modification time are then
 linked to the existing content without being read again.
 
+A source file that cannot be read is skipped with a warning, and the import continues. If data
+cannot be written to the repository, the import stops. If the storage device fails to confirm that
+written data is stored, the import stops as well, and the command lists the files whose import was
+not yet confirmed as not imported. Files imported before that stay in the repository.
+
 ### Browse without mounting
 
 ```

@@ -275,7 +275,12 @@ fn try_run(
     // `ingest_all` takes `ctx` by value, so the pool is dropped, which joins its workers, when it
     // returns, also on an error.
     let result = ingest_all(ctx, sources, target, reference, force_reference);
-    let result = session_sync::finish_session(result, committer.finish());
+    let result = session_sync::finish_session(result, committer.finish()).map_err(|message| {
+        match not_imported_report(&repo) {
+            Some(report) => format!("{message}\n{report}"),
+            None => message,
+        }
+    });
     match check_report {
         Some(report) => match result {
             Ok(message) => Ok(format!("{report}\n{message}")),
@@ -283,6 +288,27 @@ fn try_run(
         },
         None => result,
     }
+}
+
+/// The files of the group a stopped write session rolled back (DESIGN-DURABILITY-006 in
+/// `docs/design/durable-group-commit.md`), `None` if it held none. Directories are not listed: a
+/// rolled-back directory holds no content of its own, and its files are listed.
+fn not_imported_report(repo: &db::Repository) -> Option<String> {
+    let files: Vec<String> = repo
+        .lost_entries()
+        .ok()?
+        .into_iter()
+        .filter(|entry| entry.kind == db::EntryKind::File)
+        .map(|entry| entry.path)
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the write session stopped; these files were in the rolled-back group and are not \
+         imported:\n{}",
+        files.join("\n")
+    ))
 }
 
 /// Ingests every source into the resolved target, using the pool of `ctx`, which it drops when it
@@ -1037,6 +1063,94 @@ mod tests {
             .expect_err("a stopped session must abort the run");
         assert!(err.contains("device gone"), "got: {err}");
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    /// A [`Ctx`] with a one-worker pool over `store`.
+    fn ctx_with_store(repo: &Arc<db::Repository>, store: store::ByteStore) -> Ctx {
+        Ctx {
+            repo: Arc::clone(repo),
+            pool: FileJobPool::new(
+                1,
+                PoolCtx {
+                    repo: Arc::clone(repo),
+                    store: Arc::new(store),
+                    cdc_target_size_bits: 20,
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn a_failed_chunk_write_aborts_the_run_and_keeps_the_files_before_it() {
+        let (repo, repo_dir, source_root) = setup();
+        let data_dir = db::data_dir(&repo_dir.path().join("repo"));
+        repo.load_free_space().unwrap();
+        let repo = Arc::new(repo);
+        // The content of a.txt is stored before, so importing a.txt writes no data.
+        let seed = source_root.path().join("seed");
+        fs::create_dir(&seed).unwrap();
+        fs::write(seed.join("stored.txt"), b"already stored").unwrap();
+        ingest_all(
+            ctx_with_store(&repo, store::ByteStore::new(data_dir.clone(), false)),
+            &[seed.display().to_string()],
+            "/",
+            None,
+            false,
+        )
+        .unwrap();
+        let sources = source_root.path().join("sources");
+        fs::create_dir(&sources).unwrap();
+        fs::write(sources.join("a.txt"), b"already stored").unwrap();
+        fs::write(sources.join("b.txt"), b"new content").unwrap();
+
+        // A read-only store fails every write, as a failing device does. The write failure aborts
+        // the run (REQ-INGEST-004); a.txt, imported before it without a write, stays.
+        let err = ingest_all(
+            ctx_with_store(&repo, store::ByteStore::new(data_dir, true)),
+            &[
+                sources.join("a.txt").display().to_string(),
+                sources.join("b.txt").display().to_string(),
+            ],
+            "/",
+            None,
+            false,
+        )
+        .expect_err("a failed write must abort the run");
+
+        assert!(err.contains("b.txt: store is read-only"), "got: {err}");
+        assert!(repo.resolve_path("/a.txt").unwrap().is_some());
+        assert!(repo.resolve_path("/b.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stopped_session_names_the_files_of_the_rolled_back_group() {
+        let (repo, repo_dir, source_root) = setup();
+        let data_dir = db::data_dir(&repo_dir.path().join("repo"));
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        let repo = Arc::new(repo);
+        fs::write(source_root.path().join("a.txt"), b"first").unwrap();
+        fs::create_dir(source_root.path().join("d")).unwrap();
+        fs::write(source_root.path().join("d").join("b.txt"), b"second").unwrap();
+        ingest_all(
+            ctx_with_store(&repo, store::ByteStore::new(data_dir, false)),
+            &[
+                source_root.path().join("a.txt").display().to_string(),
+                source_root.path().join("d").display().to_string(),
+            ],
+            "/",
+            None,
+            false,
+        )
+        .unwrap();
+        let _ = repo.end_group(|| Err(io::Error::other("device gone")));
+
+        let report = not_imported_report(&repo).expect("the group held files");
+        assert_eq!(
+            report,
+            "the write session stopped; these files were in the rolled-back group and are not \
+             imported:\n/a.txt\n/d/b.txt"
+        );
     }
 
     #[test]
