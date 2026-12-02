@@ -79,7 +79,7 @@ A group ends at the first of these events:
 
 - **Amount:** 256 MiB of new chunk bytes since the group began.
 - **Time:** 30 s since the first change in the group.
-- **Idle:** 3 s without a new change while the group holds changes. This matters for a mount, where
+- **Idle:** 5 s without a new change while the group holds changes. This matters for a mount, where
   short bursts of writes are followed by pauses.
 - **End of session:** a regular end of ingest or an unmount.
 
@@ -180,17 +180,26 @@ The flag lives in the metadata, so every metadata backup carries it (REQ-RELIABI
 command that opens a repository with the flag set says that the repository is possibly damaged and
 that the recovery check is due. The repository statistics show the flag at any time.
 
-**What the check examines.** Every group commit also records, in the same transaction, the
-smallest chunk id of that group. The settings keep the values of the last two committed groups.
-After an abrupt termination, the recovery check reads every chunk with an id from the smaller of
-the two values on and compares its BLAKE3 hash with the stored hash. This needs chunk ids that only grow, so
-`chunks.id` becomes `INTEGER PRIMARY KEY AUTOINCREMENT`. Without `AUTOINCREMENT`, SQLite may give a
-new chunk the id of a deleted one. Before the first release, this is a change to the `v1`
-migration in place.
+**What the check examines.** Together with the flag, a write session records the id that its first
+new chunk gets. After an abrupt termination, the recovery check reads the chunks of that session
+from the newest backwards and compares each chunk's BLAKE3 hash with the stored hash:
 
-Two groups are a heuristic. A device that ignores flushes can lose whatever was still in its own
-cache, which is normally far smaller than one group of 256 MiB. Two groups cover that with margin
-and keep the check to seconds: 512 MiB read at 30 MB/s from a USB2 hard disk take about 17 s.
+- It always reads the newest 256 MiB of the session, or the whole session if it wrote less.
+- It reads the next 256 MiB further back as long as the 256 MiB it read last contained damage.
+- It never reads below the session's first chunk.
+
+This needs chunk ids that only grow, so `chunks.id` becomes `INTEGER PRIMARY KEY AUTOINCREMENT`.
+Without `AUTOINCREMENT`, SQLite may give a new chunk the id of a deleted one. Before the first
+release, this is a change to the `v1` migration in place.
+
+A device that ignores flushes loses what was still in its own cache: the newest writes, normally
+far less than 256 MiB. The check is therefore bounded by an amount, not by a number of groups. A
+group ended by the idle bound can hold only a few kilobytes, and the device's cache can still hold
+data of the groups before it. Reading on while damage is found follows the damage back to its end
+instead of guessing its size. 256 MiB read at 30 MB/s from a USB2 hard disk take about 9 s.
+
+The previous session ended regularly, with a final sync and usually long before the termination.
+Its data is therefore not read.
 
 **When it runs.** Automatically before the next write session on a possibly damaged repository
 starts, and as a command of its own. A read-only operation does not run it and does not change the
@@ -254,8 +263,8 @@ These points do not change the design and are decided while implementing it:
   keeps damaged files in the tree.
 - How the idle bound of DESIGN-DURABILITY-002 is timed, for example by a timer thread, so that the
   last group of a burst does not wait for the next change.
-- How the smallest chunk id of a group is recorded for DESIGN-DURABILITY-005. One option is the
-  value of `sqlite_sequence` for `chunks` when the group begins.
+- How the first chunk id of a session is recorded for DESIGN-DURABILITY-005. One option is the
+  value of `sqlite_sequence` for `chunks` when the session begins.
 - The Scala migration tool keeps its own batches. It registers chunks whose bytes already exist and
   writes no chunk bytes, so DESIGN-DURABILITY-001 does not apply to it.
 

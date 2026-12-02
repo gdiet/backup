@@ -1,0 +1,67 @@
+# Plan and implement the durable group commit, damaged-data and backup-validity design
+
+**Why parked**: large planned feature, designed in the cloud session "cloud rust Superpowers" and
+handed off on purpose. Its implementation needs Windows with WinFSP, Linux with device-mapper, and
+at the end real USB devices, which the cloud container does not have. It is meant to be planned and
+built in one local session on `julius`.
+**Size**: medium/large. **Do not start without talking to the developer first.**
+**Opened**: 2026-12-02, by the cloud session "cloud rust Superpowers"
+**Context**: branch `crash-recovery-requirements`, which holds everything below. The throwaway spike
+is on branch `spike/group-commit-sync` and is not merged.
+
+## What is decided
+
+All decisions are `Status: draft` until the developer approves them:
+
+- [`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md):
+  DESIGN-DURABILITY-001 to -007. Chunk bytes are durable before their row is committed, through a
+  store sync before every group commit. Also the group bounds, a sync that never blocks the
+  database connection, the checkpoint before freed space is reused, the session flag and the
+  recovery check, failed writes and syncs, and how crash safety is tested.
+- [`../docs/design/damaged-data.md`](../docs/design/damaged-data.md): DESIGN-INTEGRITY-001 to -003.
+  Damaged rows carry an extended hash, files with damaged recent data become placeholders, and a
+  reference ingest skips damaged content.
+- [`../docs/design/stale-backup-detection.md`](../docs/design/stale-backup-detection.md):
+  DESIGN-MAINTENANCE-004 to -006. A record of overwritten store ranges next to the store, the
+  validity check of a backup, and the partial restore.
+
+The requirements behind them are draft requirements REQ-RELIABILITY-003 to -006,
+REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to -011. The developer wants to review and agree them
+later, once they have proven themselves during the design work. Two points for that review:
+REQ-MAINTENANCE-007 is meant to become `superseded-by REQ-MAINTENANCE-009`, and the wording of
+REQ-RELIABILITY-004 promises more than a device that ignores flushes allows.
+
+The measurements behind the design are in
+[`../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
+
+## How to start
+
+1. Confirm with the developer that the design is approved. Set the approved decisions to
+   `Status: decided`.
+2. Write the implementation plan (the `superpowers:writing-plans` skill), in slices that each leave
+   the repository working. A suggested order, to be checked while planning:
+   1. The `v1` schema changes: `chunks.id` with `AUTOINCREMENT`, the extended hash width on `chunks`
+      and `contents`, the new repository settings, and the table of damage events.
+   2. DESIGN-DURABILITY-004, the checkpoint before the free space is built. Small, and it closes an
+      existing hazard on its own.
+   3. DESIGN-DURABILITY-001 and -002 for ingest: bytes before row, group commit with sync. This
+      also closes the existing hazard of a failed chunk write.
+   4. DESIGN-DURABILITY-003 and the group commit for the read-write mount, with the idle bound.
+   5. DESIGN-DURABILITY-006, failed writes and syncs.
+   6. DESIGN-DURABILITY-005 and DESIGN-INTEGRITY-001 to -003: session flag, recovery check, marking,
+      placeholders, damage events, reference ingest.
+   7. DESIGN-MAINTENANCE-004 to -006: overwrite record, validity check, partial restore.
+   8. DESIGN-DURABILITY-007 levels 2 and 3: the `dm-log-writes` power-loss harness and the unplug
+      tests.
+3. Build it test-first.
+
+## Environment needs
+
+- **Windows with WinFSP:** the mount slices, and the acceptance criterion of DESIGN-DURABILITY-003
+  (no metadata operation of a mount client waits for a running sync).
+- **WSL2 / Linux with device-mapper:** the `dm-log-writes` harness. Check first whether the WSL2
+  kernel on `julius` provides the `dm-log-writes` target and the `replay-log` tool. `3327` is known
+  to provide `dm-delay`.
+- **USB devices**, only at the end: the USB hard disk with a write cache for the mount acceptance
+  measurement, and the USB stick and the USB hard disk with both removal policies for the unplug
+  tests. Tell the developer in advance when they are needed.

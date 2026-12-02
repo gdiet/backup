@@ -12,25 +12,27 @@ the validity check of a metadata backup during a partial restore (DESIGN-MAINTEN
 [`stale-backup-detection.md`](stale-backup-detection.md)). The decisions below define what the
 repository records about damaged data and what it does with the files that use it.
 
-## DESIGN-INTEGRITY-001: Damaged rows carry a 21-byte hash
+## DESIGN-INTEGRITY-001: Damaged rows carry an extended hash
 Status: draft
 
-A damaged chunk or content keeps its row. Its `hash` becomes 21 bytes long: the original 20 bytes,
-followed by one marker byte with the value 1. The schema allows both widths:
-`CHECK (length(hash) IN (20, 21))` on `chunks` and on `contents`. Before the first release, this is
+A damaged chunk or content keeps its row. Its `hash` becomes 28 bytes long: the original 20 bytes,
+followed by the row's own id as 8 bytes, big-endian. The schema allows both widths:
+`CHECK (length(hash) IN (20, 28))` on `chunks` and on `contents`. Before the first release, this is
 a change to the `v1` migration in place.
 
 The properties this gives:
 
 - **Deduplication cannot find damaged data.** `find_chunk` and `find_content` always look up a
-  20-byte hash, so they never match a 21-byte one. No lookup needs an extra condition, so no future
+  20-byte hash, so they never match a 28-byte one. No lookup needs an extra condition, so no future
   lookup can forget one.
 - **An intact copy can be stored again.** The damaged row no longer holds the `(length, hash)` slot
   of the original. New content with the same bytes gets a new, intact row under the original hash.
 - **Nothing is lost.** The original hash stays in the first 20 bytes, for diagnosis and for a later
   verification.
-- **Uniqueness holds by construction.** The original `(length, hash)` pairs were unique, so the
-  extended pairs are unique too.
+- **Uniqueness holds by construction.** The id of a row is unique, so no two extended hashes are
+  equal. This also holds when the same bytes are damaged more than once: a damaged chunk is
+  marked, an intact copy is stored again under the original hash, and that copy is damaged later.
+  Both damaged rows then carry the same original 20 bytes, but different ids.
 - **Reading is unchanged.** Extents, reference counts and reclaim do not look at the hash. A file
   that uses damaged data stays readable as far as its data is intact.
 
@@ -45,7 +47,7 @@ would repair the files that use it.
 
 A separate column would mark damaged rows, and the uniqueness of `(length, hash)` would only apply
 to rows without the mark. Every deduplication lookup would then need a condition on the flag. A
-lookup that forgets it would silently link new content to damaged data. The 21-byte hash makes that
+lookup that forgets it would silently link new content to damaged data. The extended hash makes that
 mistake impossible and needs no extra column.
 
 ### Alternative considered and rejected: re-hashing a damaged chunk to its current bytes
@@ -55,10 +57,16 @@ then be written into the metadata for good. The new hash can also collide with a
 for example when the damage zeroed the bytes. The only gain, reusing exactly the damaged bytes for
 new content, has no practical value.
 
+### Alternative considered and rejected: a fixed marker byte
+
+A 21st byte with a fixed value would also never match a lookup. It is not unique, though. When the
+same bytes are damaged a second time, after an intact copy was stored again, both damaged rows
+would get the same extended hash, and the second marking would violate `UNIQUE (length, hash)`.
+
 ### Alternative considered and rejected: a shorter hash
 
-A 19-byte hash would also never match a lookup. It loses part of the original hash, and two damaged
-chunks could in theory end up with the same shortened value.
+A 19-byte hash would also never match a lookup. It loses part of the original hash, and it is not
+unique either.
 
 ## DESIGN-INTEGRITY-002: Files with damaged recent data become placeholders, and every finding is recorded
 Status: draft
