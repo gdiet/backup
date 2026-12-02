@@ -65,4 +65,12 @@ unfixed, in the reviewer's full text. The numbering is the reviewer's.
 
 ## Decision
 
-Open: waiting for the developer.
+2026-12-02, by the developer: fix all seven. The executing agent recommended these variants, and
+the developer agreed:
+
+- Finding 4: escape the paths in the failure log. The ingest report on stderr uses the same form as
+  the other ingest messages.
+- Finding 6: the recovery check stops between two windows when the stop flag is set. It marks
+  nothing then, and the flag stays set.
+- Finding 8: a manual check instead of an automated test. The agent checks Linux with `kill -INT`,
+  and the developer checks Windows in a real console.
