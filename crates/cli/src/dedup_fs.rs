@@ -2289,6 +2289,6 @@ mod tests {
         assert_eq!(lines.len(), 2, "log contents: {log}");
         assert!(lines[0].contains("writes stopped"), "log contents: {log}");
         assert!(lines[0].contains("device gone"), "log contents: {log}");
-        assert!(lines[1].ends_with(" lost: /a"), "log contents: {log}");
+        assert!(lines[1].ends_with(r#" lost: "/a""#), "log contents: {log}");
     }
 }

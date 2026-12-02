@@ -135,7 +135,9 @@ impl FailureLog {
              files can still be read; unmount and mount again to write\n"
         );
         for path in &lost {
-            lines.push_str(&format!("{time_millis} lost: {path}\n"));
+            // Quoted like the names in `record`, so that a line break in a name cannot split the
+            // line.
+            lines.push_str(&format!("{time_millis} lost: {path:?}\n"));
         }
         if let Ok(mut file) = self.file.lock() {
             let _ = file.write_all(lines.as_bytes());
@@ -213,8 +215,19 @@ mod tests {
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 3, "got: {contents}");
         assert!(lines[0].starts_with("100 writes stopped: device gone"));
-        assert_eq!(lines[1], "100 lost: /a.txt");
-        assert_eq!(lines[2], "100 lost: /d/b.txt");
+        assert_eq!(lines[1], "100 lost: \"/a.txt\"");
+        assert_eq!(lines[2], "100 lost: \"/d/b.txt\"");
+    }
+
+    #[test]
+    fn a_lost_path_with_a_line_break_stays_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FailureLog::open(dir.path()).unwrap();
+        log.report_writes_stopped_once(100, "device gone", || vec!["/a\nb".to_string()]);
+        let contents = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "got: {contents}");
+        assert_eq!(lines[1], r#"100 lost: "/a\nb""#);
     }
 
     #[test]
