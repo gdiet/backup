@@ -210,6 +210,25 @@ found (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)), it clears 
 deduplication can link to data that is still unchecked. This satisfies REQ-INTEGRITY-004 for
 recently written data without any change to the deduplication lookups.
 
+**After a restore.** A restore replaces the flag together with the rest of the metadata, in both
+directions:
+
+- **A restored state without the flag** drops a check that the replaced state still needed. That
+  is safe. A metadata backup sees the first commit of a session, and that commit sets the flag. A
+  backup without the flag was therefore taken before the session that ended abruptly, and it does
+  not reference that session's chunks. Its only risk from that session is space that the session
+  overwrote, and the validity check of the restore covers exactly that (DESIGN-MAINTENANCE-005 in
+  [`stale-backup-detection.md`](stale-backup-detection.md)). The restore reports that it replaces a
+  state with the flag set, so that the dropped check does not go unnoticed.
+- **A restored state with the flag** runs the check before the next write session, even if the
+  replaced state ended regularly. Such a backup was taken while a session was running. Every chunk
+  row in it was committed after a sync, so the check normally finds nothing and clears the flag.
+  It costs one check.
+
+The check skips chunks and contents that are already marked damaged (DESIGN-INTEGRITY-001 in
+[`damaged-data.md`](damaged-data.md)). A restore can mark them before the check runs
+(DESIGN-MAINTENANCE-006), and their extended hash never matches the bytes.
+
 ## DESIGN-DURABILITY-006: Failed writes and failed syncs
 Status: decided
 
