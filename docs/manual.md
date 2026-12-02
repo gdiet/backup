@@ -45,10 +45,10 @@ Ctrl+C stops an import cleanly. A file whose import has not finished is not impo
 imported before stays, and the command ends with exit code 130, on Windows as well. A Ctrl+C after
 the last file was imported changes nothing, and the command ends as a success. A Ctrl+C during the
 recovery check before an import stops the check, which then runs again before the next write
-session, and nothing is imported. A second Ctrl+C stops at once. The repository then counts as
-possibly damaged until the recovery check has run (see "After an abrupt end" below). On Linux and
-macOS, the termination signals `SIGTERM` and `SIGHUP` act like Ctrl+C, and on Windows, Ctrl+Break
-does.
+session, and nothing is imported. A second Ctrl+C stops at once. It releases the write lock, so
+`dfs unlock` is not needed afterwards. The repository then counts as possibly damaged until the
+recovery check has run (see "After an abrupt end" below). On Linux and macOS, the termination
+signals `SIGTERM` and `SIGHUP` act like Ctrl+C, and on Windows, Ctrl+Break does.
 
 ### Browse without mounting
 
