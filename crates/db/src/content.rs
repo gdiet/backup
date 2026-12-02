@@ -217,6 +217,18 @@ pub struct RecentChunk {
     pub location: ChunkLocation,
 }
 
+// `CROSS JOIN` makes SQLite keep `chunks` as the outer loop, which its documentation guarantees
+// for this join operator. The planner can then walk the id range backwards between both bounds
+// and needs no sort. With a plain `JOIN`, it moves the bounds over to `chunk_extents`, makes that
+// the outer loop, and sorts the whole range before the first row. Measured with 10 million chunks,
+// the newest window of a session spanning them all took about 7 s that way. Walking the range
+// takes about a millisecond for any window.
+const RECENT_CHUNKS_SQL: &str = "SELECT c.id, c.hash, c.length, ce.start, ce.stop \
+     FROM chunks c \
+     CROSS JOIN chunk_extents ce ON ce.chunk_id = c.id \
+     WHERE c.id >= ?1 AND c.id < ?2 AND length(c.hash) = ?3 \
+     ORDER BY c.id DESC, ce.seq";
+
 /// The intact chunks with `first_id <= id < below_id` (no upper bound without `below_id`), newest
 /// first, until their summed length reaches `max_bytes`. The chunk that reaches it is included.
 /// Chunks marked damaged are skipped (DESIGN-INTEGRITY-001).
@@ -226,16 +238,11 @@ pub(crate) fn recent_chunks(
     below_id: Option<i64>,
     max_bytes: u64,
 ) -> Result<Vec<RecentChunk>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.hash, c.length, ce.start, ce.stop \
-         FROM chunks c \
-         JOIN chunk_extents ce ON ce.chunk_id = c.id \
-         WHERE c.id >= ?1 AND (?2 IS NULL OR c.id < ?2) AND length(c.hash) = ?3 \
-         ORDER BY c.id DESC, ce.seq",
-    )?;
+    let mut stmt = conn.prepare(RECENT_CHUNKS_SQL)?;
+    // No chunk gets the id `i64::MAX`: SQLite refuses to give out an `AUTOINCREMENT` id beyond it.
     let mut rows = stmt.query(params![
         first_id,
-        below_id,
+        below_id.unwrap_or(i64::MAX),
         crate::damage::HASH_WIDTH as i64
     ])?;
     let mut chunks: Vec<RecentChunk> = Vec::new();
@@ -356,6 +363,9 @@ pub(crate) fn find_or_create_content(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::params;
+
+    use super::RECENT_CHUNKS_SQL;
     use crate::{RepositorySettings, init_repository, open_repository};
 
     const HASH_A: &[u8] = &[0xAAu8; 20];
@@ -685,5 +695,31 @@ mod tests {
         assert_eq!(newest[0].location.length, 10);
         assert_eq!(newest[0].location.hash, vec![5u8; 20]);
         assert_eq!(newest[0].location.extents.len(), 1);
+    }
+
+    #[test]
+    fn recent_chunks_walks_the_id_range_without_sorting_it() {
+        let (repo, _dir) = repo();
+        let plan: Vec<String> = repo
+            .with_connection(|conn, _cache| {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {RECENT_CHUNKS_SQL}"))?;
+                let steps = stmt
+                    .query_map(params![1, i64::MAX, 20], |row| row.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(steps)
+            })
+            .unwrap();
+        // A sort reads the whole id range before the first row, so a window at the newest end of a
+        // long session would cost as much as the session.
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "plan: {plan:?}"
+        );
+        // Both bounds of the range limit the search, so a window deep in a long session does not
+        // skip every newer chunk first.
+        assert!(
+            plan[0].starts_with("SEARCH c ") && plan[0].contains("rowid<"),
+            "plan: {plan:?}"
+        );
     }
 }
