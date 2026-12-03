@@ -84,8 +84,10 @@ The measurements behind the design are in
      flag, recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
      `dfs db-restore`. Commits `4e18dda1` to `87691ae2`, including the fixes of the final review.
      Its seven deferred Minor findings are in
-     [`session-flag-review-deferred-findings.md`](session-flag-review-deferred-findings.md). A
-     failed chunk write still aborts an ingest, as REQ-INGEST-004 requires; DESIGN-DURABILITY-006
-     says so now.
-  4. **Plan 3:** DESIGN-MAINTENANCE-004 to -006.
+     [`done/session-flag-review-deferred-findings.md`](done/session-flag-review-deferred-findings.md).
+     A failed chunk write still aborts an ingest, as REQ-INGEST-004 requires;
+     DESIGN-DURABILITY-006 says so now.
+  4. **Plan 3 (implemented, final review pending):** DESIGN-MAINTENANCE-004 to -006: the overwrite
+     record, `dfs db-check-backup`, and the validity check of `dfs db-restore` with placeholders.
+     Commits `9a9ad84a` onwards.
   5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.

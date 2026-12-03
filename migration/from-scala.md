@@ -118,6 +118,20 @@ Compare the numbers with the Scala repository's own `fsc stats`: the counts of f
 live and deleted. `dfs stats` reports the live counts and the logical and physical size. Spot-check
 a few paths, including a deleted one, with `dfs list` and `dfs list --show-deleted`.
 
+## Metadata backups after migrating
+
+The first write session through `dfs`, for example `dfs ingest` or a read-write mount, creates the
+file `overwrite-record` in the repository root. It records from then on which stored data a write
+overwrites. Every gap that the Scala repository left in `data/` counts as overwritten once a write
+reuses it.
+
+`dfs db-check-backup` and `dfs db-restore` use this record to tell whether a metadata backup still
+matches the stored data (see "Backup validity" in [`../docs/manual.md`](../docs/manual.md)). A
+backup taken before the first write session, for example right after the migration, gets the answer
+"unknown". `dfs db-restore` restores such a backup only with `--restore-unknown-validity`. Take a
+new backup after the first write session to have one that the check covers. Deleting
+`overwrite-record` later has the same effect on every backup taken until then.
+
 ## Interruptions
 
 Run the same command again. A migration that was interrupted, by a killed process or a power loss,

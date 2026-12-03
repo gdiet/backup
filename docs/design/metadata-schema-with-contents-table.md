@@ -254,21 +254,13 @@ deciding what counts as a valid `target_size_bits` at all; the `db`-crate test a
 validation in sync with it too - all three without a fourth, independently-maintained copy of the
 bounds anywhere.
 
-### `store_generation`: deferred, not carried forward
+### No generation counter
 
-A prior implementation's equivalent table also has a `store_generation` counter, bumped whenever
-reclaim/compaction may have physically relocated stored bytes, letting a restore operation warn if
-a metadata backup might now resolve some entries to the wrong physical bytes. REQ-MAINTENANCE-007
-in [`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md)
-now requires exactly this warning behavior - but *how* the repository detects staleness (a
-generation counter or something else) is not decided, and is not included in this table yet:
-REQ-MAINTENANCE-001/002/003 and REQ-STORAGE-004/005, the backup/restore/reclaim/compact operations
-this mechanism would actually serve, do not exist yet to design a concrete mechanism against.
-Adding one now would be exactly the kind of speculative design this project's conventions ask to
-avoid. Recorded instead as an open design question in
-[`stale-backup-detection.md`](stale-backup-detection.md); free to add once backup/restore is
-actually being implemented, at no migration cost before the first release (see "Pre-release: a
-single, freely rewritten `v1` migration" in `metadata-storage.md`).
+The table has no counter that a reclaim or purge bumps. Such a counter would mark every backup
+older than the last reclaim as stale, even when none of its data was overwritten. Staleness is
+detected instead by `overwrite_counter` and `overwrite_record_id` above, together with the
+overwrite record next to the store (DESIGN-MAINTENANCE-004 and DESIGN-MAINTENANCE-005 in
+[`stale-backup-detection.md`](stale-backup-detection.md)).
 
 ## Triggers
 

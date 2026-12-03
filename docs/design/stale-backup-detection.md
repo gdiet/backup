@@ -144,11 +144,28 @@ The reasoning above about arming points and about bumping in the same transactio
 work remains correct for a counter. It is just no longer needed.
 
 ## DESIGN-MAINTENANCE-004: A record of overwritten store ranges, kept next to the store
-Status: decided
+Status: implemented
 
 The repository keeps a record of which byte ranges of the store were overwritten, and when. A range
 is overwritten when bytes are written below the **high-water mark**, the highest store position
 ever written. Writing above the high-water mark overwrites nothing and only raises the mark.
+
+The record lives in `crates/db/src/overwrite.rs`, and the allocator side in
+`crates/db/src/space.rs`. It is the file `overwrite-record` in the repository root, next to `data/`
+and `meta/`. The name has no extension on purpose: the file is meant for people who know what they
+are doing, not for casual viewing. It is a text file with one entry per line and `\n` line endings.
+Reading also accepts `\r\n`, so a file that an editor converted stays readable. Every line ends with
+an FNV-1a checksum of its text, which is enough to detect a torn or damaged line without a
+dependency.
+
+**Identity.** The first line holds a random identity of the record. Every group commit writes it
+into the metadata together with the counter (DESIGN-MAINTENANCE-005). A backup whose identity
+differs from the record's gets the answer "unknown". If the metadata names a record, and a write
+session finds it missing, unreadable or with another identity, the session keeps a damaged file as
+`overwrite-record.broken-<time>`, creates a new record with a new identity, and reports it. Every
+older backup then gets the answer "unknown", which is the answer for a missing record. Refusing to
+write instead was considered and rejected: it would make the repository unusable until a repair
+command exists.
 
 **What the record holds:**
 
@@ -194,8 +211,15 @@ data was there.
 **Crash safety.** Every announcement is synced before any byte of the space it announces is
 written, so the record never misses an overwrite. Entries carry a checksum. A torn entry at the end
 of the record is dropped: none of its space was handed out, because handing out waits for the sync.
-Making the record compact rewrites it into a new file, syncs it, renames it over the old one and
-syncs the directory.
+A damaged entry anywhere else makes the record unreadable.
+
+**Compaction.** The file only grows while a write session runs: later announcements of the same
+place, the horizon and every new high-water mark make older lines obsolete. When a write session
+loads the record and the file holds more than twice as many lines as live ranges plus 1024, the
+session rewrites it with only the current state. The factor keeps the file at most about twice
+the necessary size. The constant keeps a small file from being rewritten at every session. The
+rewrite goes into a new file, which is synced, renamed over the old one, and followed by a sync of
+the directory.
 
 **Freed space must be durable before it is announced.** The checkpoint of DESIGN-DURABILITY-004
 runs before the free space is built, so every commit that freed the space is durable before an
@@ -213,9 +237,13 @@ record therefore keeps a horizon H and drops every entry with a number up to H:
 A backup taken at H or later still gets an exact answer. A backup taken before H gets the answer
 "unknown".
 
-**Initial high-water mark.** A new repository starts at zero. The Scala migration tool registers
-chunks whose bytes already exist. When it finishes, it sets the high-water mark to the end of the
-highest migrated extent.
+**Initial high-water mark.** The first write session that finds no record creates it, with the
+high-water mark at the end of the highest extent. For a new repository this is zero. For a
+repository migrated from Scala, it is the end of the highest migrated extent, so every gap that the
+migration left behind counts as overwritten when it is reused. Neither repository creation nor the
+migration tool needs a step of its own for this. Every write session also raises the mark to the
+end of the highest extent when it starts, so a mark that a crash left too low is corrected before
+any space is handed out.
 
 **Other writers below the high-water mark.** A future compaction of the store (REQ-STORAGE-005)
 moves live data into freed space. It announces its target ranges in the same way.
@@ -234,7 +262,10 @@ almost always reuses freed space. It also cannot name the affected files, which 
 needs.
 
 ## DESIGN-MAINTENANCE-005: The validity check
-Status: decided
+Status: implemented
+
+The check is `db::check_backup` in `crates/db/src/validity.rs`, and `dfs db-check-backup` reports
+it.
 
 The repository settings hold the **overwrite counter**: the highest sequence number of the record
 known to this metadata state. Every group commit writes the record's highest sequence number into
@@ -243,7 +274,8 @@ the counter value c of its own state.
 
 The check of a backup with counter value c:
 
-1. If the record is missing or unreadable, the answer is **unknown**.
+1. If the record is missing or unreadable, or the backup names another record identity, the answer
+   is **unknown**. A backup that names no identity was taken before the record existed.
 2. If c is lower than the horizon H, the answer is **unknown**.
 3. Otherwise, the check intersects the backup's `chunk_extents` with the record's entries whose
    sequence number is greater than c. Both are sorted by position, so this is one merge pass.
@@ -265,29 +297,35 @@ group, and that group commit wrote a counter value at least as high as the annou
 
 **Why the counter is in the database.** `dfs db-backup` may run in another process while a mount
 writes. A value read from the record separately from the snapshot would race with it: read before
-the snapshot, it causes false alarms, and read after it, it can miss an overwrite. The counter in the
-same transaction as the chunk rows is always consistent with the snapshot.
+the snapshot, it causes false alarms, and read after it, it can miss an overwrite. The counter in
+the same transaction as the chunk rows is always consistent with the snapshot.
 
 **After a restore,** the restored counter is lower than the record's highest number. New
 announcements continue from the record, not from the counter, and the next group commit sets the
 counter again. The high-water mark stays in the record and does not move back.
 
 ## DESIGN-MAINTENANCE-006: Restoring a partly invalid backup
-Status: decided
+Status: implemented
+
+The restore is `db::restore_metadata` in `crates/db/src/lib.rs`, with the options
+`--max-affected-files` and `--restore-unknown-validity` of `dfs db-restore`.
 
 A restore runs the validity check before it replaces anything. It accepts a maximum number of
 affected files, zero by default. A backup whose answer is "unknown" is restored only with an
-explicit option.
+explicit option, and then as it is. "Unknown" is an answer for the whole backup, so there are no
+affected files to count or to replace.
 
-If the backup is invalid and affects no more files than the maximum, the restore replaces the
-metadata and, before the repository is used, in one transaction:
+The check and the marking run on the copy of the backup that is about to replace the live
+metadata. If the backup is invalid and affects no more files than the maximum, the restore, in one
+transaction on that copy:
 
 - marks the affected chunks and contents as damaged (DESIGN-INTEGRITY-001 in
   [`damaged-data.md`](damaged-data.md)),
-- replaces the affected files by placeholders and records them as damage events
-  (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)).
+- replaces the affected files by placeholders and records them as damage events of the restore
+  check (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)).
 
-If more files are affected, the restore changes nothing and reports the number.
+Only then does the copy replace the live metadata. If more files are affected, the restore changes
+nothing and reports the number.
 
 The affected chunks stay referenced by the soft-deleted originals, so the allocator does not hand
 out their ranges again until a purge frees them.

@@ -126,7 +126,10 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 ## Repository maintenance
 
 - `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata.
-- `dfs db-restore <backup-file>` replaces the metadata with such a backup.
+- `dfs db-check-backup <backup-file>` tells whether such a backup still matches the stored data.
+  See "Backup validity" below.
+- `dfs db-restore <backup-file>` replaces the metadata with such a backup. It first runs the same
+  check and refuses a backup that is not valid. See "Backup validity" below.
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
 - `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
   lock that is still held. Ctrl+C leaves no write lock behind: `dfs db-restore`, `dfs db-compact`,
@@ -160,6 +163,44 @@ is also set while another process runs a write session, so the warning names bot
 then no longer runs. If the replaced metadata cannot be read, it notes that as well, because such a
 check may have been dropped. It also notes when the restored metadata records an open write
 session. The recovery check then runs before the next write session.
+
+### Backup validity
+
+Write sessions reuse the space of deleted data. A metadata backup taken before such a reuse can
+then point to data that is no longer there. The repository therefore keeps the file
+`overwrite-record` next to `data/` and `meta/`. It lists which parts of the stored data were
+overwritten, and when. Do not edit it, and keep it together with the repository when copying or
+moving it.
+
+`dfs db-check-backup <backup-file>` compares a backup with that record. The answer is one of:
+
+- `valid`: every file of the backup still resolves to its stored data.
+- `invalid`: some files resolve to overwritten data. The command prints how many, and lists up to
+  20 of their paths.
+- `unknown`: the record cannot tell. This happens when the repository has no record, when the
+  record is unreadable, when the backup was taken before the current record was created, or when
+  the backup is older than what the record still covers. The record covers at least the last six
+  months.
+
+A second line notes whether the backup records an open write session. The command exits with 0
+for a valid backup and with 1 otherwise.
+
+`dfs db-restore` runs the same check before it replaces anything:
+
+- A valid backup is restored.
+- An invalid backup is refused by default. With `--max-affected-files N`, a backup that affects at
+  most N files is restored. Each affected file is replaced by an empty placeholder with the same
+  name and modification time, and the original is kept as a deleted entry. `dfs damage-events`
+  lists them as findings of the restore check.
+- A backup with the answer `unknown` is refused. `--restore-unknown-validity` restores it anyway
+  (see "Potentially dangerous options" below).
+
+The restore prints the answer of the check. A write session prints a warning when it has to
+replace the record, because the file is missing, damaged, or belongs to another repository state.
+A damaged file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup is
+then unknown. A write
+session also warns when the record reached its size limit and dropped entries younger than six
+months.
 
 ## Potentially dangerous options
 
@@ -213,6 +254,12 @@ ingest of the same sources. `--force-reference` skips that check. A source file 
 under the reference by name, size and modification time is then stored with that file's content,
 without being read. If the reference belongs to other sources, such a file is silently stored with
 the wrong content.
+
+### `--restore-unknown-validity` (`dfs db-restore`)
+
+A backup whose validity is unknown (see "Backup validity" above) is restored as it is. Nothing tells
+whether its files still resolve to their stored data. A file whose data was overwritten after the
+backup was taken then shows other content than it had, without any error.
 
 ### `dfs reclaim` without `--min-age-days`
 

@@ -146,8 +146,9 @@ purging data alone does not make a backup invalid, as long as the freed space ha
 Writing new data does not make a backup invalid as long as it does not reuse space that the backup
 references.
 
-This precision holds for every backup that is at most six months old. The period can be changed.
-An older backup may get the answer "unknown" instead.
+This precision holds for every backup that is at most six months old. An older backup may get the
+answer "unknown" instead. A way to change the period is a possible later extension, added when a
+need for it arises.
 
 Rationale: a check that declares every backup older than the last purge invalid would be right in
 the dangerous case, but it would also reject most backups that are still perfectly usable. A user
