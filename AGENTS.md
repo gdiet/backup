@@ -241,7 +241,10 @@ Full suite:
   explicitly and locally with a comment explaining why, do not leave it unaddressed
 - `cargo test` (in an environment known not to have `/dev/fuse`/WinFSP access, `cargo test
   --workspace -- --skip real_mount` instead - see
-  [`crates/mountfs/CLAUDE.md`](crates/mountfs/CLAUDE.md))
+  [`crates/mountfs/CLAUDE.md`](crates/mountfs/CLAUDE.md)). With real `/dev/fuse` access, the output
+  contains one `panicked at crates/mountfs/src/linux/mod.rs` line. It is expected: the test
+  `real_mount_a_panic_inside_a_callback_fails_only_that_operation_with_eio` panics inside a mount
+  callback on purpose. Judge the run by its `test result` lines, not by that message.
 - `cargo doc --no-deps` and confirm no warnings
 - Check whether `requirements/`, `migration/`, `docs/design/`, `docs/manual.md`, or `README.md`
   describe behavior this change affects, and update them — stale docs actively mislead the next reader. Update a
