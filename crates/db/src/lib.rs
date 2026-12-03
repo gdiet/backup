@@ -475,17 +475,15 @@ fn run_in_group<T>(
         }
         Some(_) => {}
         None => {
-            conn.execute_batch("BEGIN")?;
-            // The first group of a session sets the flag, so it becomes durable with that group's
-            // commit (DESIGN-DURABILITY-005).
+            // The first group of a session commits the flag on its own before it begins, so the
+            // flag is durable before the session changes anything (DESIGN-DURABILITY-005).
             if !group.session_marked {
-                if let Err(err) = session::mark_open(conn) {
-                    // Nothing else is in this group yet.
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(err);
-                }
+                let tx = conn.transaction()?;
+                session::mark_open(&tx)?;
+                tx.commit()?;
                 group.session_marked = true;
             }
+            conn.execute_batch("BEGIN")?;
             group.open = Some(group::OpenGroup::new(Instant::now()));
         }
     }
@@ -869,12 +867,11 @@ impl Repository {
         Ok(Some((space.record.highest_seq(), space.record.id())))
     }
 
-    /// The id of the first chunk of the open write session, `None` while no write session is open
-    /// (DESIGN-DURABILITY-005). The flag is set by the first commit of a write session and cleared
-    /// by its regular end, so outside a running session `Some` means that the last session did not
-    /// end regularly.
-    pub fn write_session_open(&self) -> Result<Option<i64>, Error> {
-        self.with_connection(|conn, _cache| session::first_chunk_id(conn))
+    /// Whether the "write session open" flag is set (DESIGN-DURABILITY-005). The flag is committed
+    /// when the first group of a write session begins and cleared by its regular end, so outside a
+    /// running session `true` means that the last session did not end regularly.
+    pub fn write_session_open(&self) -> Result<bool, Error> {
+        self.with_connection(|conn, _cache| session::is_open(conn))
     }
 
     /// Clears the "write session open" flag once the recovery check has dealt with what it found
@@ -1435,17 +1432,15 @@ impl Repository {
     }
 
     /// The intact chunks the recovery check reads next (DESIGN-DURABILITY-005): those with
-    /// `first_id <= id < below_id`, newest first, until their summed length reaches `max_bytes`.
-    /// The chunk that reaches it is included. Chunks marked damaged are skipped.
+    /// `id < below_id` (every chunk without `below_id`), newest first, until their summed length
+    /// reaches `max_bytes`. The chunk that reaches it is included. Chunks marked damaged are
+    /// skipped.
     pub fn recent_chunks(
         &self,
-        first_id: i64,
         below_id: Option<i64>,
         max_bytes: u64,
     ) -> Result<Vec<RecentChunk>, Error> {
-        self.with_connection(|conn, _cache| {
-            content::recent_chunks(conn, first_id, below_id, max_bytes)
-        })
+        self.with_connection(|conn, _cache| content::recent_chunks(conn, below_id, max_bytes))
     }
 
     /// Whether `content_id` is marked damaged (DESIGN-INTEGRITY-001 in
@@ -2009,9 +2004,8 @@ pub fn restore_metadata(
     let backup_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     read_settings(&backup_conn).map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
-    let restored_session_open = session::first_chunk_id(&backup_conn)
-        .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?
-        .is_some();
+    let restored_session_open = session::is_open(&backup_conn)
+        .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     drop(backup_conn);
 
     let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
@@ -2019,8 +2013,7 @@ pub fn restore_metadata(
     let replaced_session_open =
         Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
-            .and_then(|conn| session::first_chunk_id(&conn).ok())
-            .map(|first| first.is_some());
+            .and_then(|conn| session::is_open(&conn).ok());
     let mut temp_name = db_path
         .file_name()
         .expect("db_path always ends in META_DB_FILE, which is a fixed non-empty literal")
@@ -3736,7 +3729,7 @@ mod session_flag_tests {
     }
 
     /// The flag as a fresh read-only open sees it.
-    fn committed_flag(repo_root: &Path) -> Option<i64> {
+    fn committed_flag(repo_root: &Path) -> bool {
         open_repository_read_only(repo_root)
             .unwrap()
             .write_session_open()
@@ -3744,13 +3737,13 @@ mod session_flag_tests {
     }
 
     #[test]
-    fn the_first_group_sets_the_flag_with_the_first_chunk_id() {
+    fn the_flag_is_committed_when_the_first_group_begins() {
+        // The flag is durable before the session writes anything, so that any abrupt end of a
+        // session that changed something runs the check (DESIGN-DURABILITY-005).
         let (_dir, repo_root, repo, _other) = repo();
-        let (before, _) = test_chunk(&repo, 10, &[0x01; 20]).unwrap();
         repo.begin_groups().unwrap();
         test_chunk(&repo, 10, &[0x02; 20]).unwrap();
-        repo.end_group(|| Ok(())).unwrap();
-        assert_eq!(committed_flag(&repo_root), Some(before + 1));
+        assert!(committed_flag(&repo_root));
     }
 
     #[test]
@@ -3766,8 +3759,8 @@ mod session_flag_tests {
             Ok(())
         })
         .unwrap();
-        assert!(matches!(seen_during_sync, Some(Some(_))));
-        assert_eq!(committed_flag(&repo_root), None);
+        assert_eq!(seen_during_sync, Some(true));
+        assert!(!committed_flag(&repo_root));
     }
 
     #[test]
@@ -3775,16 +3768,16 @@ mod session_flag_tests {
         let (_dir, repo_root, repo, _other) = repo();
         repo.begin_groups().unwrap();
         repo.end_session(|| panic!("nothing to sync")).unwrap();
-        assert_eq!(committed_flag(&repo_root), None);
+        assert!(!committed_flag(&repo_root));
     }
 
     #[test]
-    fn a_session_ended_before_its_first_commit_leaves_the_flag_cleared() {
+    fn a_session_ended_before_its_first_group_commit_leaves_the_flag_set() {
         let (_dir, repo_root, repo, _other) = repo();
         repo.begin_groups().unwrap();
         repo.mkdir(0, "a", 1).unwrap();
         drop(repo);
-        assert_eq!(committed_flag(&repo_root), None);
+        assert!(committed_flag(&repo_root));
         let reopened = open_repository(&repo_root).unwrap();
         assert!(reopened.resolve_path("/a").unwrap().is_none());
     }
@@ -3799,7 +3792,7 @@ mod session_flag_tests {
         repo.end_group(|| Err(std::io::Error::other("device gone")))
             .unwrap_err();
         drop(repo);
-        assert!(committed_flag(&repo_root).is_some());
+        assert!(committed_flag(&repo_root));
     }
 
     #[test]
@@ -3810,7 +3803,7 @@ mod session_flag_tests {
         repo.end_group(|| Ok(())).unwrap();
         repo.end_session(|| panic!("every group was synced already"))
             .unwrap();
-        assert_eq!(committed_flag(&repo_root), None);
+        assert!(!committed_flag(&repo_root));
     }
 
     #[test]
@@ -3821,7 +3814,7 @@ mod session_flag_tests {
         repo.end_session(|| Ok(())).unwrap();
         repo.mkdir(0, "b", 1).unwrap();
         repo.end_group(|| Ok(())).unwrap();
-        assert!(committed_flag(&repo_root).is_some());
+        assert!(committed_flag(&repo_root));
     }
 
     #[test]
@@ -3832,9 +3825,9 @@ mod session_flag_tests {
         repo.end_group(|| Ok(())).unwrap();
         drop(repo);
         let repo = open_repository(&repo_root).unwrap();
-        assert!(repo.write_session_open().unwrap().is_some());
+        assert!(repo.write_session_open().unwrap());
         repo.clear_write_session().unwrap();
-        assert_eq!(committed_flag(&repo_root), None);
+        assert!(!committed_flag(&repo_root));
         repo.begin_groups().unwrap();
         assert!(matches!(
             repo.clear_write_session(),

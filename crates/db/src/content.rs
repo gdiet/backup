@@ -218,30 +218,28 @@ pub struct RecentChunk {
 }
 
 // `CROSS JOIN` makes SQLite keep `chunks` as the outer loop, which its documentation guarantees
-// for this join operator. The planner can then walk the id range backwards between both bounds
-// and needs no sort. With a plain `JOIN`, it moves the bounds over to `chunk_extents`, makes that
-// the outer loop, and sorts the whole range before the first row. Measured with 10 million chunks,
-// the newest window of a session spanning them all took about 7 s that way. Walking the range
-// takes about a millisecond for any window.
+// for this join operator. The planner can then walk the ids backwards from the upper bound and
+// needs no sort. With a plain `JOIN`, it moves the bound over to `chunk_extents`, makes that the
+// outer loop, and sorts the whole range before the first row. Measured with 10 million chunks,
+// the newest window took about 7 s that way. Walking the ids takes about a millisecond for any
+// window.
 const RECENT_CHUNKS_SQL: &str = "SELECT c.id, c.hash, c.length, ce.start, ce.stop \
      FROM chunks c \
      CROSS JOIN chunk_extents ce ON ce.chunk_id = c.id \
-     WHERE c.id >= ?1 AND c.id < ?2 AND length(c.hash) = ?3 \
+     WHERE c.id < ?1 AND length(c.hash) = ?2 \
      ORDER BY c.id DESC, ce.seq";
 
-/// The intact chunks with `first_id <= id < below_id` (no upper bound without `below_id`), newest
-/// first, until their summed length reaches `max_bytes`. The chunk that reaches it is included.
-/// Chunks marked damaged are skipped (DESIGN-INTEGRITY-001).
+/// The intact chunks with `id < below_id` (every chunk without `below_id`), newest first, until
+/// their summed length reaches `max_bytes`. The chunk that reaches it is included. Chunks marked
+/// damaged are skipped (DESIGN-INTEGRITY-001).
 pub(crate) fn recent_chunks(
     conn: &Connection,
-    first_id: i64,
     below_id: Option<i64>,
     max_bytes: u64,
 ) -> Result<Vec<RecentChunk>, Error> {
     let mut stmt = conn.prepare(RECENT_CHUNKS_SQL)?;
     // No chunk gets the id `i64::MAX`: SQLite refuses to give out an `AUTOINCREMENT` id beyond it.
     let mut rows = stmt.query(params![
-        first_id,
         below_id.unwrap_or(i64::MAX),
         crate::damage::HASH_WIDTH as i64
     ])?;
@@ -689,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_chunks_returns_the_newest_intact_chunks_of_the_range_up_to_the_amount() {
+    fn recent_chunks_returns_the_newest_intact_chunks_below_the_bound_up_to_the_amount() {
         let (repo, _dir) = repo();
         repo.load_free_space().unwrap();
         let ids: Vec<i64> = (1..=5u8)
@@ -703,14 +701,14 @@ mod tests {
             chunks.iter().map(|chunk| chunk.id).collect()
         };
         assert_eq!(
-            ids_of(&repo.recent_chunks(2, None, 25).unwrap()),
+            ids_of(&repo.recent_chunks(None, 25).unwrap()),
             vec![5, 3, 2]
         );
         assert_eq!(
-            ids_of(&repo.recent_chunks(2, Some(3), 100).unwrap()),
-            vec![2]
+            ids_of(&repo.recent_chunks(Some(3), 100).unwrap()),
+            vec![2, 1]
         );
-        let newest = repo.recent_chunks(1, None, 1).unwrap();
+        let newest = repo.recent_chunks(None, 1).unwrap();
         assert_eq!(ids_of(&newest), vec![5]);
         assert_eq!(newest[0].location.length, 10);
         assert_eq!(newest[0].location.hash, vec![5u8; 20]);
@@ -895,19 +893,19 @@ mod tests {
             .with_connection(|conn, _cache| {
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {RECENT_CHUNKS_SQL}"))?;
                 let steps = stmt
-                    .query_map(params![1, i64::MAX, 20], |row| row.get::<_, String>(3))?
+                    .query_map(params![i64::MAX, 20], |row| row.get::<_, String>(3))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(steps)
             })
             .unwrap();
-        // A sort reads the whole id range before the first row, so a window at the newest end of a
-        // long session would cost as much as the session.
+        // A sort reads every chunk below the bound before the first row, so the newest window would
+        // cost as much as the whole repository.
         assert!(
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "plan: {plan:?}"
         );
-        // Both bounds of the range limit the search, so a window deep in a long session does not
-        // skip every newer chunk first.
+        // The upper bound limits the search, so a window further back does not skip every newer
+        // chunk first.
         assert!(
             plan[0].starts_with("SEARCH c ") && plan[0].contains("rowid<"),
             "plan: {plan:?}"

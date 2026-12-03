@@ -1185,7 +1185,7 @@ mod tests {
         assert!(err.starts_with("interrupted:"), "got: {err}");
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
-        assert_eq!(repo.write_session_open().unwrap(), None);
+        assert!(!repo.write_session_open().unwrap());
     }
 
     #[test]
@@ -1216,7 +1216,7 @@ mod tests {
         assert!(err.contains("recovery check stopped"), "got: {err}");
         let repo = db::open_repository(&repo_root).unwrap();
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
-        assert!(repo.write_session_open().unwrap().is_some());
+        assert!(repo.write_session_open().unwrap());
     }
 
     #[test]
@@ -1334,7 +1334,7 @@ mod tests {
         let fresh = db::open_repository(&repo_root).unwrap();
         assert!(fresh.resolve_path("/a.txt").unwrap().is_some());
         assert!(fresh.resolve_path("/b.txt").unwrap().is_none());
-        assert_eq!(fresh.write_session_open().unwrap(), None);
+        assert!(!fresh.write_session_open().unwrap());
     }
 
     /// A stop flag that is never set.
@@ -1484,7 +1484,7 @@ mod tests {
         assert!(message.contains("/x.txt"), "got: {message}");
         assert!(message.contains("imported 1 file"), "got: {message}");
         let repo = db::open_repository_read_only(&repo_root).unwrap();
-        assert_eq!(repo.write_session_open().unwrap(), None);
+        assert!(!repo.write_session_open().unwrap());
         assert_eq!(repo.resolve_path("/x.txt").unwrap().unwrap().size, 0);
     }
 

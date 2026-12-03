@@ -176,29 +176,35 @@ It also gives the user the state of REQ-RELIABILITY-003.
 
 **Session state.** The repository settings hold a flag "write session open":
 
-- The first group of a write session sets it.
+- A write session sets it in a commit of its own, right before its first group begins. The flag
+  is therefore durable before the session writes any data.
 - The final commit of a regular end clears it, after the final sync.
 - An abrupt termination leaves it set. The next session sees that the repository is possibly
-  damaged.
-- If a session ends abruptly before its first group was committed, the flag stays cleared. That is
-  correct, because nothing of that session reached the repository.
+  damaged. This also holds for a termination before the first group was committed.
+- A session that changes nothing never begins a group and never sets the flag.
+
+The flag is set before the session writes data, because the device's cache can still hold data of
+earlier sessions. A session that ended regularly synced its data, but a device that ignores
+flushes may not have written it yet. A flag that only the first group commit sets would miss a
+termination during the first group, while that older data is still in the cache.
 
 The flag lives in the metadata, so every metadata backup carries it (REQ-RELIABILITY-003). Every
 command that opens a repository with the flag set says that the repository is possibly damaged and
 that the recovery check is due. The repository statistics show the flag at any time.
 
-**What the check examines.** Together with the flag, a write session records the id that its first
-new chunk gets. After an abrupt termination, the recovery check reads the chunks of that session
-from the newest backwards and compares each chunk's BLAKE3 hash with the stored hash:
+**What the check examines.** After an abrupt termination, the recovery check reads the newest
+chunks of the repository from the newest backwards and compares each chunk's BLAKE3 hash with the
+stored hash:
 
-- It always reads the newest 256 MiB of the session, or the whole session if it wrote less.
+- It always reads the newest 256 MiB, or the whole repository if it holds less.
 - It reads the next 256 MiB further back as long as the 256 MiB it read last contained damage.
-- It never reads below the session's first chunk.
+
+The check does not stop at the first chunk of the interrupted session. The newest 256 MiB can
+include data of sessions before it, and that data can still be in the device's cache.
 
 This needs chunk ids that only grow, so `chunks.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`.
-Without `AUTOINCREMENT`, SQLite may give a new chunk the id of a deleted one. The session takes the
-id of its first chunk from SQLite's `sqlite_sequence` entry for `chunks` when its first group
-begins: the next chunk gets the highest id ever given plus one. No chunk has to exist yet for this.
+Without `AUTOINCREMENT`, SQLite may give a new chunk the id of a deleted one. The newest chunks are
+then those with the highest ids.
 
 A device that ignores flushes loses what was still in its own cache: the newest writes, normally
 far less than 256 MiB. The check is therefore bounded by an amount, not by a number of groups. A
@@ -206,8 +212,13 @@ group ended by the idle bound can hold only a few kilobytes, and the device's ca
 data of the groups before it. Reading on while damage is found follows the damage back to its end
 instead of guessing its size. 256 MiB read at 30 MB/s from a USB2 hard disk take about 9 s.
 
-The previous session ended regularly, with a final sync and usually long before the termination.
-Its data is therefore not read.
+An alternative bound, the first chunk of the interrupted session, was considered and rejected. A
+short session can end abruptly while the device's cache still holds the end of the session before
+it, and that bound would never read it.
+
+The flag does not cover a device that is unplugged right after a regular end, before it has
+written its cache. The flag is already cleared then. Only a check of the whole repository
+(REQ-INTEGRITY-001) finds such damage.
 
 **When it runs.** Automatically before the next write session on a possibly damaged repository
 starts, and as the command `dfs recovery-check`. A read-only operation does not run it and does not
@@ -225,12 +236,15 @@ recently written data without any change to the deduplication lookups.
 directions:
 
 - **A restored state without the flag** drops a check that the replaced state still needed. That
-  is safe. A metadata backup sees the first commit of a session, and that commit sets the flag. A
-  backup without the flag was therefore taken before the session that ended abruptly, and it does
-  not reference that session's chunks. Its only risk from that session is space that the session
-  overwrote, and the validity check of the restore covers exactly that (DESIGN-MAINTENANCE-005 in
-  [`stale-backup-detection.md`](stale-backup-detection.md)). The restore reports that it replaces a
-  state with the flag set, so that the dropped check does not go unnoticed.
+  is safe for the data of the session that ended abruptly. The flag commit comes before every
+  other commit of a session, so a metadata backup taken during the session carries the flag. A
+  backup without the flag was therefore taken before that session, and it does not reference that
+  session's chunks. Its only risk from that session is space that the session overwrote, and the
+  validity check of the restore covers exactly that (DESIGN-MAINTENANCE-005 in
+  [`stale-backup-detection.md`](stale-backup-detection.md)). The dropped check would also have read
+  the newest data of earlier sessions. That data carries the same risk as on a device unplugged
+  right after a regular end (see above). The restore reports that it replaces a state with the
+  flag set, so that the dropped check does not go unnoticed.
 - **A restored state with the flag** runs the check before the next write session, even if the
   replaced state ended regularly. Such a backup was taken while a session was running. Every chunk
   row in it was committed after a sync, so the check normally finds nothing and clears the flag.

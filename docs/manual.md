@@ -150,11 +150,11 @@ session did not end regularly. If the session also left its write lock behind, `
 it first.
 
 The next `dfs ingest` or read-write `dfs mount` then runs the recovery check before it writes
-anything. `dfs recovery-check` runs it on its own. The check reads the data that the interrupted
-session wrote last. A file whose data turns out damaged is replaced by an empty placeholder with the
-same name and modification time, and the original is kept as a deleted entry. `dfs damage-events`
-lists every such finding. The check usually reads at most 256 MiB, and reads further back only
-while it still finds damage.
+anything. `dfs recovery-check` runs it on its own. The check reads the data that was written last,
+also by earlier sessions, because the device's cache can still have held it. A file whose data
+turns out damaged is replaced by an empty placeholder with the same name and modification time,
+and the original is kept as a deleted entry. `dfs damage-events` lists every such finding. The
+check usually reads at most 256 MiB, and reads further back only while it still finds damage.
 
 Every other command that opens the repository prints a warning while the record is set. The record
 is also set while another process runs a write session, so the warning names both cases.

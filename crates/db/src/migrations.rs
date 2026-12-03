@@ -21,13 +21,10 @@ CREATE TABLE repository_settings (
   -- creation moment for a natively created repository; a migrated repository's source root tree
   -- entry's own time for one adopted from Scala.
   creation_time          INTEGER NOT NULL,
-  -- DESIGN-DURABILITY-005 in durable-group-commit.md: 1 from the first commit of a write session
-  -- until its regular end, which commits it back to 0. Unlike the two settings above, this is
-  -- session state and changes with every write session.
+  -- DESIGN-DURABILITY-005 in durable-group-commit.md: 1 from the beginning of the first group of a
+  -- write session until its regular end, which commits it back to 0. Unlike the two settings
+  -- above, this is session state and changes with every write session.
   write_session_open     INTEGER NOT NULL DEFAULT 0,
-  -- The id the first new chunk of the open write session gets. The recovery check never reads a
-  -- chunk below it. NULL while no write session is open.
-  session_first_chunk_id INTEGER,
   -- DESIGN-MAINTENANCE-005 in stale-backup-detection.md: the highest sequence number of the
   -- overwrite record that this metadata state knows. Every group commit writes it.
   overwrite_counter      INTEGER NOT NULL DEFAULT 0,
@@ -38,10 +35,7 @@ CREATE TABLE repository_settings (
   CONSTRAINT chk_repository_settings_cdc_target_size_bits CHECK (
     cdc_target_size_bits BETWEEN 6 AND 23
   ),
-  CONSTRAINT chk_repository_settings_write_session CHECK (
-    (write_session_open = 0 AND session_first_chunk_id IS NULL)
-    OR (write_session_open = 1 AND session_first_chunk_id IS NOT NULL)
-  )
+  CONSTRAINT chk_repository_settings_write_session CHECK (write_session_open IN (0, 1))
 );
 
 -- The directory/file tree. AUTOINCREMENT (like chunks.id, unlike every other table's id): a purged
@@ -106,8 +100,8 @@ CREATE INDEX content_chunks_chunk_id_idx ON content_chunks(chunk_id);
 -- Each chunk id is for a unique (length, hash) *chunk* (as opposed to file). A chunk, while a
 -- logical entity, can still be physically spread across multiple extents (see chunk_extents
 -- below).
--- AUTOINCREMENT: chunk ids only grow, so the chunks of a write session are exactly those from its
--- first chunk id upwards (DESIGN-DURABILITY-005 in durable-group-commit.md).
+-- AUTOINCREMENT: chunk ids only grow, so the newest chunks are those with the highest ids, which
+-- the recovery check reads (DESIGN-DURABILITY-005 in durable-group-commit.md).
 CREATE TABLE chunks (
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
   length    INTEGER NOT NULL,

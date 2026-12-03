@@ -47,11 +47,10 @@ entry. No other table's id is ever exposed to a caller as a stable, cross-sessio
 ## Why `chunks.id` is `AUTOINCREMENT`
 
 `chunks.id` uses `AUTOINCREMENT` for a different reason: its ids must only grow. The recovery check
-examines the chunks of one write session, and it finds them as every chunk from the session's
-first chunk id upwards (DESIGN-DURABILITY-005 in
-[`durable-group-commit.md`](durable-group-commit.md)). Without `AUTOINCREMENT`, a new chunk could
-get the id of a deleted chunk below that first id, and the check would miss it. The session reads
-its first chunk id from `sqlite_sequence`, which holds the largest id ever given out.
+examines the newest chunks, and it finds them as the chunks with the highest ids
+(DESIGN-DURABILITY-005 in [`durable-group-commit.md`](durable-group-commit.md)). Without
+`AUTOINCREMENT`, a new chunk could get the id of a deleted, older chunk, and the check would miss
+it.
 
 ## Why `kind` is a separate column
 
@@ -151,11 +150,9 @@ lifetime, within a fixed range; REQ-STORAGE-008 in the same file requires a repo
 date to be reliably determinable, the same way.
 
 The same row holds the state of the write session, which is not a setting and changes with every
-write session: `write_session_open` and `session_first_chunk_id` (DESIGN-DURABILITY-005 in
-[`durable-group-commit.md`](durable-group-commit.md)). They live in the metadata because every metadata
-backup must carry them.
-`chk_repository_settings_write_session` keeps the two consistent: the first chunk id is set exactly
-while the flag is.
+write session: `write_session_open` (DESIGN-DURABILITY-005 in
+[`durable-group-commit.md`](durable-group-commit.md)). It lives in the metadata because every
+metadata backup must carry it.
 
 The row also holds `overwrite_counter` and `overwrite_record_id`: the highest sequence number of the
 overwrite record that this metadata state knows, and the identity of that record

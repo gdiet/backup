@@ -5,7 +5,7 @@
 /// another process runs a write session, which a reading command cannot tell apart from an abrupt
 /// end, so the text names both.
 pub(crate) fn open_session_warning(repo: &db::Repository) -> Result<Option<String>, db::Error> {
-    Ok(repo.write_session_open()?.map(|_| WARNING.to_string()))
+    Ok(repo.write_session_open()?.then(|| WARNING.to_string()))
 }
 
 const WARNING: &str = "warning: a write session of this repository is running, or the last one \

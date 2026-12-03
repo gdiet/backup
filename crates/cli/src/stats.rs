@@ -61,8 +61,7 @@ fn try_run(
                 cdc_target_size_bits: repo.settings().cdc_target_size_bits(),
                 write_session_open: repo
                     .write_session_open()
-                    .map_err(|err| format!("error: {err}"))?
-                    .is_some(),
+                    .map_err(|err| format!("error: {err}"))?,
                 stats: repository,
             }),
             display,

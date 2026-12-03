@@ -362,7 +362,7 @@ mod tests {
         repo.mkdir(0, "a", 1).unwrap();
         committer.finish().unwrap();
         let fresh = db::open_repository_read_only(&repo_root).unwrap();
-        assert_eq!(fresh.write_session_open().unwrap(), None);
+        assert!(!fresh.write_session_open().unwrap());
         assert!(committed(&repo_root, "a"));
     }
 }

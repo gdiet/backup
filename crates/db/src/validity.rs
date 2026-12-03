@@ -96,7 +96,7 @@ pub(crate) fn check_against_record_of(
         Err(RecordError::Unreadable(reason)) => {
             return Ok(BackupCheck {
                 validity: Validity::Unknown(UnknownReason::UnreadableRecord(reason)),
-                session_open: session::first_chunk_id(conn)?.is_some(),
+                session_open: session::is_open(conn)?,
             });
         }
         Err(RecordError::Io(err)) => return Err(err.into()),
@@ -128,7 +128,7 @@ pub(crate) fn check_connection(
     conn: &Connection,
     record: Option<&OverwriteRecord>,
 ) -> Result<BackupCheck, Error> {
-    let session_open = session::first_chunk_id(conn)?.is_some();
+    let session_open = session::is_open(conn)?;
     let unknown = |reason| {
         Ok(BackupCheck {
             validity: Validity::Unknown(reason),

@@ -1,8 +1,8 @@
 //! The recovery check (DESIGN-DURABILITY-005 in `docs/design/durable-group-commit.md`): after a
-//! write session that did not end regularly, reads the newest chunks of that session backwards,
-//! hands every chunk whose bytes no longer match its hash to [`db::Repository::record_damage`],
-//! and clears the "write session open" flag. Runs before the next write session, and as
-//! `dfs recovery-check`.
+//! write session that did not end regularly, reads the newest chunks backwards, also those of
+//! sessions before it, hands every chunk whose bytes no longer match its hash to
+//! [`db::Repository::record_damage`], and clears the "write session open" flag. Runs before the
+//! next write session, and as `dfs recovery-check`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::settle::{self, HASH_WIDTH};
 use crate::time_format::TimeDisplay;
 
-/// The amount of chunk data the check reads at once: always the newest window of the session, and
-/// the next one further back as long as the window read last held damage.
+/// The amount of chunk data the check reads at once: always the newest window, and the next one
+/// further back as long as the window read last held damage.
 pub(crate) const WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What one run of the check read and found.
@@ -62,9 +62,9 @@ pub(crate) fn run_check(
     window_bytes: u64,
     stop: &AtomicBool,
 ) -> Result<Option<CheckOutcome>, CheckError> {
-    let Some(first_chunk_id) = repo.write_session_open().map_err(CheckError::failed)? else {
+    if !repo.write_session_open().map_err(CheckError::failed)? {
         return Ok(None);
-    };
+    }
     let mut outcome = CheckOutcome::default();
     let mut damaged = Vec::new();
     let mut below = None;
@@ -74,7 +74,7 @@ pub(crate) fn run_check(
             return Err(CheckError::Stopped);
         }
         let window = repo
-            .recent_chunks(first_chunk_id, below, window_bytes)
+            .recent_chunks(below, window_bytes)
             .map_err(CheckError::failed)?;
         let Some(oldest) = window.last() else {
             break;
@@ -286,7 +286,7 @@ mod tests {
             run_check(&repo, &self.store(), NOW, WINDOW, &AtomicBool::new(false))
         }
 
-        fn flag(&self) -> Option<i64> {
+        fn flag(&self) -> bool {
             db::open_repository_read_only(&self.root)
                 .unwrap()
                 .write_session_open()
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(outcome.chunks_read, 2);
         assert_eq!(outcome.bytes_read, 2 * CHUNK as u64);
         assert!(outcome.events.is_empty());
-        assert_eq!(f.flag(), None);
+        assert!(!f.flag());
     }
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
         let repo = db::open_repository_read_only(&f.root).unwrap();
         assert_eq!(repo.resolve_path("/b").unwrap().unwrap().size, 0);
         assert_eq!(repo.resolve_path("/a").unwrap().unwrap().size, CHUNK as u64);
-        assert_eq!(f.flag(), None);
+        assert!(!f.flag());
     }
 
     #[test]
@@ -386,15 +386,32 @@ mod tests {
     }
 
     #[test]
-    fn the_check_never_reads_below_the_first_chunk_of_the_session() {
+    fn the_check_reads_into_a_session_that_ended_regularly_before() {
+        // A device that ignores flushes can lose data of a session that ended regularly just
+        // before the interrupted one.
         let f = Fixture::new();
         let earlier = f.session(&["old"], true);
-        let ranges = f.session(&["a"], false);
+        f.session(&["a"], false);
         f.damage(&earlier[0]);
-        f.damage(&ranges[0]);
         let outcome = f.check().unwrap().expect("a check is due");
-        assert_eq!(paths(&outcome), vec!["/a"]);
-        assert_eq!(outcome.chunks_read, 1);
+        assert_eq!(paths(&outcome), vec!["/old"]);
+        assert_eq!(outcome.chunks_read, 2);
+    }
+
+    #[test]
+    fn a_session_interrupted_before_its_first_group_commit_still_runs_the_check() {
+        let f = Fixture::new();
+        let earlier = f.session(&["old"], true);
+        {
+            let repo = db::open_repository(&f.root).unwrap();
+            repo.load_free_space().unwrap();
+            repo.begin_groups().unwrap();
+            write_file(&repo, &f.store(), "a");
+            // The process ends before the group commits.
+        }
+        f.damage(&earlier[0]);
+        let outcome = f.check().unwrap().expect("a check is due");
+        assert_eq!(paths(&outcome), vec!["/old"]);
     }
 
     #[test]
@@ -425,7 +442,7 @@ mod tests {
         let outcome = f.check().unwrap().expect("a check is due");
         assert_eq!(paths(&outcome), vec!["/b"]);
         assert_eq!(outcome.chunks_read, 2);
-        assert_eq!(f.flag(), None);
+        assert!(!f.flag());
     }
 
     #[test]
@@ -435,7 +452,7 @@ mod tests {
         f.damage(&ranges[1]);
         {
             let repo = db::open_repository(&f.root).unwrap();
-            let chunk_id = repo.recent_chunks(1, None, WINDOW).unwrap()[0].id;
+            let chunk_id = repo.recent_chunks(None, WINDOW).unwrap()[0].id;
             let empty = repo
                 .find_or_create_content(0, &settle::empty_content_hash(), &[])
                 .unwrap();
@@ -468,7 +485,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(f.flag().is_some());
+        assert!(f.flag());
     }
 
     #[test]
@@ -484,7 +501,7 @@ mod tests {
         assert!(matches!(err, CheckError::Stopped), "got: {err:?}");
         assert!(repo.damage_events().unwrap().is_empty());
         drop(repo);
-        assert!(f.flag().is_some());
+        assert!(f.flag());
     }
 
     #[test]
