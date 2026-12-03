@@ -179,8 +179,8 @@ moving it.
   20 of their paths.
 - `unknown`: the record cannot tell. This happens when the repository has no record, when the
   record is unreadable, when the backup was taken before the current record was created, or when
-  the backup is older than what the record still covers. The record covers at least the last six
-  months.
+  the backup is older than what the record still covers. The record covers the last six months,
+  unless it reached its size limit (see below).
 
 A second line notes whether the backup records an open write session. The command exits with 0
 for a valid backup and with 1 otherwise.
@@ -197,10 +197,9 @@ for a valid backup and with 1 otherwise.
 
 The restore prints the answer of the check. A write session prints a warning when it has to
 replace the record, because the file is missing, damaged, or belongs to another repository state.
-A damaged file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup is
-then unknown. A write
-session also warns when the record reached its size limit and dropped entries younger than six
-months.
+The replaced file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup
+is then unknown. A write session also warns when the record reached its size limit and dropped
+entries younger than six months.
 
 ## Potentially dangerous options
 
@@ -260,6 +259,12 @@ the wrong content.
 A backup whose validity is unknown (see "Backup validity" above) is restored as it is. Nothing tells
 whether its files still resolve to their stored data. A file whose data was overwritten after the
 backup was taken then shows other content than it had, without any error.
+
+The check does not remember such a restore. A backup taken later from the restored state is checked
+only against the overwrites after that point. It can therefore be reported as valid, although some
+of its files already resolved to overwritten data when it was taken. If the restored backup was
+taken before the current overwrite record was created, the next write session also replaces the
+record. Every backup taken before the restore then gets the answer "unknown".
 
 ### `dfs reclaim` without `--min-age-days`
 
