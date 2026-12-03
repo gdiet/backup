@@ -162,11 +162,19 @@ A new entry replaces the parts of older entries that it overlaps. Neighbouring e
 sequence number merge. Repeated overwrites of the same place therefore do not make the record grow.
 
 **Who writes it.** Only the allocator (DESIGN-STORE-006 in [`byte-store.md`](byte-store.md)). Before
-it hands out space below the high-water mark, it announces a block of that gap, at most 64 MiB, with
-a new sequence number. It appends the announcement to the record and syncs the record. Only then
-does it hand out space from the block. Later reservations inside an announced block need no new
-entry. One sync per announced block keeps the cost low, at the price of some precision: the part of
-a block that is announced but never written counts as overwritten.
+it hands out space below the high-water mark, it announces the free space ahead of it with a new
+sequence number. The announcement lists the gaps in address order, starting at the reservation. It
+ends once the listed gaps hold 64 MiB, at the high-water mark, or after 4096 gaps. Each gap is
+listed with its own bounds, so an announcement never covers live data. The allocator appends the
+announcement to the record as one entry and syncs the record. Only then does it hand out space from
+the announced gaps. Later reservations inside announced space need no new entry.
+
+One sync per announcement keeps the cost low, also when the free space is split into many small
+gaps. The price is some precision: announced space that is never written counts as overwritten.
+Announcing each gap on its own, with a sync for each, was considered and rejected. With many small
+gaps, the syncs would cost several times as much as writing the data. Writing several entries and
+syncing them together was considered and rejected as well. A crash could then damage an entry in
+the middle of the record, not only the last one.
 
 **The high-water mark is durable before it is relied on.** A group commit that references bytes
 above the recorded high-water mark first raises the mark in the record and syncs it. This step
@@ -183,10 +191,11 @@ data was there.
 - The record survives the loss of the metadata, which is the situation in which a restore is most
   needed.
 
-**Crash safety.** Every announcement is synced before any byte of its block is written, so the
-record never misses an overwrite. Entries carry a checksum. A torn entry at the end of the record is
-dropped: its block was never handed out, because handing out waits for the sync. Making the record
-compact rewrites it into a new file, syncs it, renames it over the old one and syncs the directory.
+**Crash safety.** Every announcement is synced before any byte of the space it announces is
+written, so the record never misses an overwrite. Entries carry a checksum. A torn entry at the end
+of the record is dropped: none of its space was handed out, because handing out waits for the sync.
+Making the record compact rewrites it into a new file, syncs it, renames it over the old one and
+syncs the directory.
 
 **Freed space must be durable before it is announced.** The checkpoint of DESIGN-DURABILITY-004
 runs before the free space is built, so every commit that freed the space is durable before an
@@ -197,7 +206,7 @@ later backup, it describes an overwrite that happened before the backup and is i
 record therefore keeps a horizon H and drops every entry with a number up to H:
 
 - **By age, by default:** H moves so that the record covers the last six months, the period of
-  REQ-MAINTENANCE-010. The period is a setting.
+  REQ-MAINTENANCE-010. The period is fixed.
 - **By size, as a safety net:** if the record exceeds an upper limit, H rises until it fits again.
   This only happens after unusually large purges, and the software reports it.
 
@@ -251,7 +260,7 @@ whether the backup was taken from a clean repository.
 **Why no overwrite is missed.** A backup references a range with its old bytes only if it was taken
 before that range was freed. Every announcement that covers the range comes after the freeing, so
 its sequence number is greater than every number the backup's state can know. A backup that
-references the new bytes of an announced block does so through chunk rows that were committed in a
+references the new bytes of announced space does so through chunk rows that were committed in a
 group, and that group commit wrote a counter value at least as high as the announcement.
 
 **Why the counter is in the database.** `dfs db-backup` may run in another process while a mount
