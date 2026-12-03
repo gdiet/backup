@@ -100,9 +100,10 @@ The recovery check (check 2) finds the damage in 16 of the 39 failures: in every
 power loss interrupted an open write session. It also finds damage in the sessions that ended
 regularly before it. In the other 23, the power loss came after a session had ended regularly,
 while no later session had set the "write session open" flag yet. In 17 of them, all four sessions
-of the workload had ended. No check is due then. This is the gap that DESIGN-DURABILITY-005 describes for
-a device that is unplugged right after a regular end. With the sync removed, that gap is as wide as
-the time until the page cache is written back, so it is far wider than on a real device.
+of the workload had ended. No check is due then. This is the gap that DESIGN-DURABILITY-005
+describes for a device that is unplugged right after a regular end. With the sync removed, that gap
+is as wide as the time until the page cache is written back, so it is far wider than on a real
+device.
 
 ## What the loop shows, and what it does not
 
@@ -116,7 +117,7 @@ It does not show:
   the WSL2 kernel. The unplug tests of DESIGN-DURABILITY-007 cover Windows.
 - **Devices that ignore flushes.** `dm-flakey` keeps every write that reached it before the power
   loss, flushed or not. A real device can lose writes from its own cache. The recovery check
-  covers that case (DESIGN-DURABILITY-005).
+  covers that case, except for a power loss right after a regular end (DESIGN-DURABILITY-005).
 - **Every possible moment.** The moments are random, not exhaustive. An alternative that replays
   every write and every flush of a run (`dm-log-writes`) was considered and rejected; see
   DESIGN-DURABILITY-007.
