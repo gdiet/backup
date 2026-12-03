@@ -98,6 +98,25 @@ pub(crate) fn check_against_record_of(
     check_connection(conn, record.as_ref())
 }
 
+/// Lets the metadata behind `conn` name the current overwrite record of the repository at
+/// `repo_root`, with its highest sequence number as the counter (DESIGN-MAINTENANCE-006). Nothing
+/// without a readable record. A restore of unknown validity uses it: the next write session then
+/// keeps the record instead of replacing it, so every other backup stays checkable. The next group
+/// commit would write the same values.
+pub(crate) fn adopt_current_record(conn: &Connection, repo_root: &Path) -> Result<(), Error> {
+    let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
+        Ok(Some(record)) => record,
+        Ok(None) | Err(RecordError::Unreadable(_)) => return Ok(()),
+        Err(RecordError::Io(err)) => return Err(err.into()),
+    };
+    conn.execute(
+        "UPDATE repository_settings SET overwrite_counter = ?1, overwrite_record_id = ?2 \
+         WHERE id = 1",
+        (record.highest_seq(), record.id()),
+    )?;
+    Ok(())
+}
+
 /// The check of [`check_backup`] on an open connection to the backup.
 pub(crate) fn check_connection(
     conn: &Connection,
@@ -468,6 +487,42 @@ mod tests {
         let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
         assert_eq!(report.validity, Validity::Unknown(UnknownReason::NoRecord));
         assert!(report.placeholders.is_empty());
+    }
+
+    #[test]
+    fn a_restore_of_unknown_validity_keeps_the_current_record() {
+        let (dir, repo_root, old_backup, _, _) = two_files_and_a_backup();
+        // A new record, so that the old backup names another one. The commit of the new file
+        // writes its identity into the newer backup.
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let current_id = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap()
+            .id();
+        let newer_dir = dir.path().join("newer");
+        fs::create_dir(&newer_dir).unwrap();
+        let newer_backup = backup(&repo_root, &newer_dir);
+
+        let report = crate::restore_metadata(&repo_root, &old_backup, &options(0, true)).unwrap();
+        assert_eq!(
+            report.validity,
+            Validity::Unknown(UnknownReason::OtherRecord)
+        );
+        let repo = open_repository(&repo_root).unwrap();
+        let space = repo.load_free_space().unwrap();
+        assert_eq!(space.record_replaced, None);
+        drop(repo);
+        let record = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.id(), current_id);
+        assert_eq!(
+            check_backup(&repo_root, &newer_backup).unwrap().validity,
+            Validity::Valid
+        );
     }
 
     #[test]

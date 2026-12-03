@@ -2086,6 +2086,7 @@ fn prepare_restore_copy(
             if !options.restore_unknown {
                 return Err(Error::BackupValidityUnknown(reason.clone()));
             }
+            validity::adopt_current_record(&conn, repo_root)?;
         }
         Validity::Invalid {
             chunk_ids,

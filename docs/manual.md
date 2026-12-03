@@ -262,9 +262,8 @@ backup was taken then shows other content than it had, without any error.
 
 The check does not remember such a restore. A backup taken later from the restored state is checked
 only against the overwrites after that point. It can therefore be reported as valid, although some
-of its files already resolved to overwritten data when it was taken. If the restored backup was
-taken before the current overwrite record was created, the next write session also replaces the
-record. Every backup taken before the restore then gets the answer "unknown".
+of its files already resolved to overwritten data when it was taken. The restore keeps the current
+overwrite record, so every other backup can still be checked as before.
 
 ### `dfs reclaim` without `--min-age-days`
 

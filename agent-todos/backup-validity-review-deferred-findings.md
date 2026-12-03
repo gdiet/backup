@@ -45,6 +45,14 @@ defines "valid" as "no stored data that the backup references has been overwritt
 was taken". By that definition, a later backup of the restored state is answered correctly. Its
 sentence "never reported as valid while referenced data may have been overwritten" reads stricter.
 
+**Decision (developer, 2026-12-03):** option (b), plus a fix of the side effect. A restore of
+unknown validity now lets the restored metadata name the current record, with its highest
+sequence number as the counter. The next write session therefore keeps the record, and every other
+backup stays checkable. Test `a_restore_of_unknown_validity_keeps_the_current_record`, which
+failed first. The lasting mark of option (a) is not built. The rejected alternative is recorded in
+DESIGN-MAINTENANCE-006. This finding is settled. The Minor findings below still wait for a
+decision.
+
 ## Minor findings (reviewer's text)
 
 1. **A post-restore backup reports a false "invalid".** After restoring an invalid backup, the copy

@@ -317,6 +317,16 @@ affected files, zero by default. A backup whose answer is "unknown" is restored 
 explicit option, and then as it is. "Unknown" is an answer for the whole backup, so there are no
 affected files to count or to replace.
 
+Such a restore lets the restored metadata name the current record, with its highest sequence
+number as the counter. The next group commit would write the same values. Without this, a backup
+that names an older record would make the next write session replace the current one, as if it were
+damaged. Every other backup would then lose its answer. The check does not remember such a restore.
+A later backup of the restored state is checked only against later overwrites, so it can be valid
+although some of its files already resolved to overwritten data. A lasting mark that turns every
+later backup into "unknown" was considered and rejected. It would take the check away from that
+repository for good, also for overwrites it can still detect. The restore is a deliberate step
+behind an option that warns of exactly this.
+
 The check and the marking run on the copy of the backup that is about to replace the live
 metadata. If the backup is invalid and affects no more files than the maximum, the restore, in one
 transaction on that copy:
