@@ -243,6 +243,8 @@ fn to_errno(err: db::Error) -> Errno {
         // Never actually reaches here either: `DedupFs` never calls `backup_metadata`/
         // `restore_metadata` (REQ-MAINTENANCE-001/002 are CLI-only, not exposed through the mount).
         | db::Error::InvalidBackup(_)
+        | db::Error::BackupValidityUnknown(_)
+        | db::Error::BackupInvalid { .. }
         | db::Error::PathNotUtf8(_)
         // A group of this session could not be made durable (DESIGN-DURABILITY-006): every later
         // change fails.

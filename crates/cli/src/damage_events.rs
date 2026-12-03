@@ -13,6 +13,7 @@ pub(crate) fn format_event(event: &db::DamageEvent, display: TimeDisplay) -> Str
     let check = match event.found_by {
         db::DamageCheck::RecoveryCheck => "recovery check",
         db::DamageCheck::Verification => "verification",
+        db::DamageCheck::RestoreValidity => "restore check",
     };
     let action = match event.action {
         db::DamageAction::ReplacedByPlaceholder => "replaced by a placeholder",
@@ -120,6 +121,10 @@ mod tests {
             (
                 event(Verification, NoEntry, None),
                 "2023-11-14T22:13:20Z verification   no file                   -",
+            ),
+            (
+                event(RestoreValidity, ReplacedByPlaceholder, Some("/r")),
+                "2023-11-14T22:13:20Z restore check  replaced by a placeholder /r",
             ),
         ];
         for (event, expected) in cases {

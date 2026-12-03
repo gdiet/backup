@@ -128,6 +128,14 @@ pub enum Error {
     /// not look like a genuine dedupfs metadata backup (its `repository_settings` row could not be
     /// read) - checked before anything about the live repository is touched.
     InvalidBackup(PathBuf),
+    /// [`restore_metadata`] refused a backup whose validity is unknown
+    /// (DESIGN-MAINTENANCE-006), because [`RestoreOptions::restore_unknown`] was not set.
+    BackupValidityUnknown(UnknownReason),
+    /// [`restore_metadata`] refused a backup in which more live files reference overwritten data
+    /// than [`RestoreOptions::max_affected_files`] allows (DESIGN-MAINTENANCE-006).
+    BackupInvalid {
+        affected_files: usize,
+    },
     /// A path this crate needs to pass through as SQL text (e.g. [`Repository::backup_metadata`]'s
     /// own `VACUUM INTO` target) is not valid UTF-8 - rusqlite's parameter binding has no other way
     /// to carry an arbitrary OS path through a SQL statement.
@@ -274,6 +282,14 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
+            Error::BackupValidityUnknown(reason) => {
+                write!(f, "the validity of the backup is unknown: {reason}")
+            }
+            Error::BackupInvalid { affected_files } => write!(
+                f,
+                "the backup is invalid: {affected_files} file(s) reference data that was \
+                 overwritten since the backup was taken"
+            ),
             Error::PathNotUtf8(path) => {
                 write!(f, "{} is not valid UTF-8", path.display())
             }
@@ -1948,6 +1964,14 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// Before the copy replaces anything, the chunks that no content of the backup links are deleted
 /// from it, and [`RestoreReport::unlinked_bytes`] reports the bytes they held.
 ///
+/// Then the copy is checked against the overwrite record (DESIGN-MAINTENANCE-006). A backup of
+/// unknown validity is refused with [`Error::BackupValidityUnknown`] unless
+/// [`RestoreOptions::restore_unknown`] is set. An invalid backup is refused with
+/// [`Error::BackupInvalid`] if more live files are affected than
+/// [`RestoreOptions::max_affected_files`]. Otherwise its affected chunks are marked damaged in the
+/// copy, and every affected live file becomes an empty placeholder
+/// ([`DamageCheck::RestoreValidity`]). A refusal leaves the live metadata untouched.
+///
 /// Replaces `repo_root`'s database file with a copy of `backup_path` via a temp-file-then-rename
 /// (REQ-TREE-006-style atomicity - a failure partway through never leaves a half-written database
 /// in place), then removes any leftover `-wal`/`-shm` sidecar files next to it: those belong to the
@@ -1957,7 +1981,11 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// REQ-MAINTENANCE-004's read-only-unblocked guarantee does not hold
 /// through this replace step - a concurrent read may fail or see an inconsistent result while it is
 /// in progress, an accepted, documented limitation (REQ-MAINTENANCE-002's own text).
-pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreReport, Error> {
+pub fn restore_metadata(
+    repo_root: &Path,
+    backup_path: &Path,
+    options: &RestoreOptions,
+) -> Result<RestoreReport, Error> {
     ensure_repository_exists(repo_root)?;
 
     let backup_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1982,11 +2010,11 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreR
     temp_name.push(".dfs-restore-tmp");
     let temp_path = db_path.with_file_name(temp_name);
 
-    let unlinked_bytes = match fs::copy(backup_path, &temp_path)
+    let prepared = fs::copy(backup_path, &temp_path)
         .map_err(Error::from)
-        .and_then(|_| free_unlinked_chunks_of(&temp_path))
-    {
-        Ok(bytes) => bytes,
+        .and_then(|_| prepare_restore_copy(&temp_path, repo_root, options));
+    let (unlinked_bytes, validity, placeholders) = match prepared {
+        Ok(prepared) => prepared,
         Err(err) => {
             remove_database_files(&temp_path);
             return Err(err);
@@ -2006,24 +2034,88 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreR
         replaced_session_open,
         restored_session_open,
         unlinked_bytes,
+        validity,
+        placeholders,
     })
 }
 
-/// Frees the chunks that no content of the database at `path` links (DESIGN-STORE-009 in
-/// `docs/design/byte-store.md`).
+/// Prepares the copy of a backup at `path` before it replaces the live metadata: frees the chunks
+/// that no content links (DESIGN-STORE-009 in `docs/design/byte-store.md`), then checks the copy
+/// against the overwrite record and marks what was overwritten (DESIGN-MAINTENANCE-006). Returns
+/// the freed bytes, the validity, and the paths of the placeholders. Everything runs on the copy,
+/// so a failure or a refusal leaves the live metadata untouched.
 // A restored chunk row that no content links can describe bytes that a later write session
 // overwrote after it was freed. The deduplication lookup ignores `ref_count`, so a later import
 // would link that chunk and store a file with wrong bytes, unnoticed. Such a chunk belongs to no
-// file of the backup, so deleting it loses nothing. It runs on the copy before it replaces the
-// live database, so a failure leaves the live metadata untouched.
-fn free_unlinked_chunks_of(path: &Path) -> Result<u64, Error> {
+// file of the backup, so deleting it loses nothing. The validity check leaves such chunks out for
+// the same reason, so they are deleted first.
+fn prepare_restore_copy(
+    path: &Path,
+    repo_root: &Path,
+    options: &RestoreOptions,
+) -> Result<(u64, Validity, Vec<String>), Error> {
     let mut conn = Connection::open(path)?;
     connection::configure_write_connection(&conn)?;
     migrations::migrations().to_latest(&mut conn)?;
     let tx = conn.transaction()?;
-    let bytes = content::delete_unlinked_chunks(&tx)?;
+    let unlinked_bytes = content::delete_unlinked_chunks(&tx)?;
     tx.commit()?;
-    Ok(bytes)
+
+    let check = validity::check_against_record_of(&conn, repo_root)?;
+    let mut placeholders = Vec::new();
+    match &check.validity {
+        Validity::Valid => {}
+        Validity::Unknown(reason) => {
+            if !options.restore_unknown {
+                return Err(Error::BackupValidityUnknown(reason.clone()));
+            }
+        }
+        Validity::Invalid {
+            chunk_ids,
+            live_paths,
+            ..
+        } => {
+            if live_paths.len() > options.max_affected_files {
+                return Err(Error::BackupInvalid {
+                    affected_files: live_paths.len(),
+                });
+            }
+            let tx = conn.transaction()?;
+            let empty_content_id =
+                content::find_or_create_content(&tx, 0, &options.empty_content_hash, &[])?;
+            // The copy has no other user, so a small cache of its own is enough.
+            let mut cache = name_cache::NameCache::new(16);
+            let events = damage::record_damage(
+                &tx,
+                &mut cache,
+                chunk_ids,
+                DamageCheck::RestoreValidity,
+                options.time_millis,
+                empty_content_id,
+            )?;
+            tx.commit()?;
+            placeholders = events
+                .into_iter()
+                .filter(|event| event.action == DamageAction::ReplacedByPlaceholder)
+                .filter_map(|event| event.path)
+                .collect();
+        }
+    }
+    Ok((unlinked_bytes, check.validity, placeholders))
+}
+
+/// How [`restore_metadata`] deals with a backup that is not known to be valid
+/// (DESIGN-MAINTENANCE-006).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// The most live files that may become placeholders when the backup is invalid.
+    pub max_affected_files: usize,
+    /// Restore a backup of unknown validity as it is.
+    pub restore_unknown: bool,
+    /// The hash of the empty content, which a placeholder gets.
+    pub empty_content_hash: Vec<u8>,
+    /// The time of the placeholders and of their damage events.
+    pub time_millis: i64,
 }
 
 /// Moves every frame of the `-wal` file of the database at `db_path` into the database file and
@@ -2049,10 +2141,10 @@ fn remove_database_files(path: &Path) {
     }
 }
 
-/// What [`restore_metadata`] replaced and restored, as far as the "write session open" flag goes
-/// (DESIGN-DURABILITY-005 in `docs/design/durable-group-commit.md`): a restore carries the flag in
-/// both directions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What [`restore_metadata`] replaced and restored: the "write session open" flag in both
+/// directions (DESIGN-DURABILITY-005 in `docs/design/durable-group-commit.md`), the freed unlinked
+/// data, and the validity of the backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
     /// Whether the replaced metadata had the flag set. `None` if it could not be read.
     pub replaced_session_open: Option<bool>,
@@ -2061,6 +2153,10 @@ pub struct RestoreReport {
     /// The bytes of stored data that no content of the restored metadata links, freed by the
     /// restore (DESIGN-STORE-009 in `docs/design/byte-store.md`).
     pub unlinked_bytes: u64,
+    /// The validity of the backup (DESIGN-MAINTENANCE-006).
+    pub validity: Validity,
+    /// The paths of the live files that became placeholders because their data was overwritten.
+    pub placeholders: Vec<String>,
 }
 
 /// Acquires `repo_root`'s repository-wide write lock, failing immediately (never blocking) if
@@ -2094,6 +2190,17 @@ mod tests {
 
     fn settings() -> RepositorySettings {
         RepositorySettings::new(20, 1_700_000_000_000)
+    }
+
+    /// Options for the restore tests that are not about the validity check: their repositories
+    /// have no overwrite record, so their backups are of unknown validity.
+    fn restore_options() -> RestoreOptions {
+        RestoreOptions {
+            max_affected_files: 0,
+            restore_unknown: true,
+            empty_content_hash: vec![0xEE; 20],
+            time_millis: 0,
+        }
     }
 
     #[test]
@@ -2814,7 +2921,8 @@ mod tests {
         repo.mkdir(0, "after-backup", 200).unwrap();
         drop(repo);
 
-        restore_metadata(&repo_root, &backup_path).expect("restore must succeed");
+        restore_metadata(&repo_root, &backup_path, &restore_options())
+            .expect("restore must succeed");
 
         let repo = open_repository(&repo_root).expect("open after restore must succeed");
         assert!(
@@ -2940,7 +3048,7 @@ mod tests {
         repo.backup_metadata(&backup_path).unwrap();
         drop(repo);
 
-        let report = restore_metadata(&repo_root, &backup_path).unwrap();
+        let report = restore_metadata(&repo_root, &backup_path, &restore_options()).unwrap();
 
         assert_eq!(report.unlinked_bytes, 25);
         let leftovers: Vec<_> = fs::read_dir(repo_root.join(META_DIR))
@@ -2979,23 +3087,23 @@ mod tests {
             .backup_metadata(&open_backup)
             .unwrap();
 
-        let report = restore_metadata(&repo_root, &clean_backup).unwrap();
+        let report = restore_metadata(&repo_root, &clean_backup, &restore_options()).unwrap();
         assert_eq!(
-            report,
-            RestoreReport {
-                replaced_session_open: Some(true),
-                restored_session_open: false,
-                unlinked_bytes: 0,
-            }
+            (
+                report.replaced_session_open,
+                report.restored_session_open,
+                report.unlinked_bytes
+            ),
+            (Some(true), false, 0)
         );
-        let report = restore_metadata(&repo_root, &open_backup).unwrap();
+        let report = restore_metadata(&repo_root, &open_backup, &restore_options()).unwrap();
         assert_eq!(
-            report,
-            RestoreReport {
-                replaced_session_open: Some(false),
-                restored_session_open: true,
-                unlinked_bytes: 0,
-            }
+            (
+                report.replaced_session_open,
+                report.restored_session_open,
+                report.unlinked_bytes
+            ),
+            (Some(false), true, 0)
         );
     }
 
@@ -3015,7 +3123,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = restore_metadata(&repo_root, &backup).unwrap();
+        let report = restore_metadata(&repo_root, &backup, &restore_options()).unwrap();
         assert_eq!(report.replaced_session_open, None);
         assert!(open_repository(&repo_root).is_ok());
     }
@@ -3039,7 +3147,8 @@ mod tests {
         fs::write(&wal_path, b"stale wal frames from a crashed prior session").unwrap();
         fs::write(&shm_path, b"stale shm").unwrap();
 
-        restore_metadata(&repo_root, &backup_path).expect("restore must succeed");
+        restore_metadata(&repo_root, &backup_path, &restore_options())
+            .expect("restore must succeed");
 
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());
@@ -3053,7 +3162,7 @@ mod tests {
         let bogus_path = dir.path().join("bogus.sqlite3");
         fs::write(&bogus_path, b"not a database").unwrap();
 
-        let err = restore_metadata(&repo_root, &bogus_path).unwrap_err();
+        let err = restore_metadata(&repo_root, &bogus_path, &restore_options()).unwrap_err();
         assert!(matches!(err, Error::InvalidBackup(_)));
 
         // The live repository must be left untouched by a refused restore.
@@ -3074,7 +3183,7 @@ mod tests {
             .unwrap();
         drop(unrelated);
 
-        let err = restore_metadata(&repo_root, &unrelated_path).unwrap_err();
+        let err = restore_metadata(&repo_root, &unrelated_path, &restore_options()).unwrap_err();
         assert!(matches!(err, Error::InvalidBackup(_)));
     }
 

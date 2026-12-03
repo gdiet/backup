@@ -112,6 +112,9 @@ pub enum DamageCheck {
     RecoveryCheck = 0,
     /// The verification of REQ-INTEGRITY-001.
     Verification = 1,
+    /// The validity check of a metadata restore, which found data that the restored metadata
+    /// references overwritten (DESIGN-MAINTENANCE-006 in `docs/design/stale-backup-detection.md`).
+    RestoreValidity = 2,
 }
 
 /// What was done with one tree entry whose content was found damaged (DESIGN-INTEGRITY-002).
@@ -147,7 +150,17 @@ impl DamageCheck {
         match code {
             0 => Some(Self::RecoveryCheck),
             1 => Some(Self::Verification),
+            2 => Some(Self::RestoreValidity),
             _ => None,
+        }
+    }
+
+    /// Whether a live file whose content this check found damaged is replaced by a placeholder.
+    /// The verification keeps it in the tree instead.
+    fn replaces_live_files(self) -> bool {
+        match self {
+            Self::RecoveryCheck | Self::RestoreValidity => true,
+            Self::Verification => false,
         }
     }
 }
@@ -166,13 +179,14 @@ impl DamageAction {
 
 /// Marks `chunk_ids` damaged ([`mark_chunks`]) and deals with every entry that uses a content this
 /// marked (DESIGN-INTEGRITY-002): a live entry becomes a placeholder with content
-/// `empty_content_id` if the recovery check found the damage, and stays in the tree otherwise. A
-/// soft-deleted entry stays as it is. Records one event per entry, or one event without a path for
-/// a content no entry uses, and returns the events ordered by path. Already marked chunks record
-/// nothing. Runs inside the caller's transaction.
+/// `empty_content_id` if the recovery check or the restore validity check found the damage, and
+/// stays in the tree otherwise. A soft-deleted entry stays as it is. Records one event per entry,
+/// or one event without a path for a content no entry uses, and returns the events ordered by
+/// path. Already marked chunks record nothing. Runs inside the caller's transaction.
 ///
-/// For the recovery check, `empty_content_id` must name the empty content (length 0, intact hash).
-/// This is checked before anything changes. The verification ignores `empty_content_id`.
+/// For the two checks that replace live files, `empty_content_id` must name the empty content
+/// (length 0, intact hash). This is checked before anything changes. The verification ignores
+/// `empty_content_id`.
 pub(crate) fn record_damage(
     conn: &Connection,
     cache: &mut NameCache,
@@ -181,7 +195,7 @@ pub(crate) fn record_damage(
     time_millis: i64,
     empty_content_id: i64,
 ) -> Result<Vec<DamageEvent>, Error> {
-    if found_by == DamageCheck::RecoveryCheck {
+    if found_by.replaces_live_files() {
         require_empty_content(conn, empty_content_id)?;
     }
     let mut events = Vec::new();
@@ -206,7 +220,7 @@ pub(crate) fn record_damage(
             let path = tree::full_path(conn, entry_id)?;
             let action = if soft_deleted {
                 DamageAction::AlreadyDeleted
-            } else if found_by == DamageCheck::RecoveryCheck {
+            } else if found_by.replaces_live_files() {
                 tree::replace_with_placeholder(
                     conn,
                     cache,

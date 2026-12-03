@@ -409,6 +409,14 @@ enum Commands {
         repository: Option<PathBuf>,
         /// The backup file to restore from (produced by `dfs db-backup`).
         backup: PathBuf,
+        /// Restore an invalid backup if at most this many files reference overwritten data.
+        /// These files become empty placeholders, and the originals stay as deleted entries.
+        #[arg(long, default_value_t = 0)]
+        max_affected_files: usize,
+        /// Restore a backup whose validity the repository cannot tell, as it is. Potentially
+        /// dangerous: the restored metadata may resolve files to overwritten data.
+        #[arg(long)]
+        restore_unknown_validity: bool,
     },
     // REQ-MAINTENANCE-003.
     /// Compacts a repository's metadata store, reclaiming space freed by past deletions.
@@ -773,10 +781,24 @@ fn main() {
             usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
             db_check_backup::run(&repository, default_path_used, &backup);
         }
-        Commands::DbRestore { repository, backup } => {
+        Commands::DbRestore {
+            repository,
+            backup,
+            max_affected_files,
+            restore_unknown_validity,
+        } => {
             let (repository, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
-            db_restore::run(&repository, default_path_used, &backup);
+            db_restore::run(
+                &repository,
+                default_path_used,
+                &backup,
+                db_restore::Choices {
+                    max_affected_files,
+                    restore_unknown_validity,
+                },
+                time_millis,
+            );
         }
         Commands::DbCompact { repository } => {
             let (repository, default_path_used) = resolve_repo_path(repository);

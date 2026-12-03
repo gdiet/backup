@@ -76,17 +76,26 @@ pub fn check_backup(repo_root: &Path, backup_path: &Path) -> Result<BackupCheck,
     let conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| invalid_backup())?;
     read_settings(&conn).map_err(|_| invalid_backup())?;
+    check_against_record_of(&conn, repo_root)
+}
+
+/// The check of [`check_backup`] on an open connection to a backup, against the overwrite record
+/// of the repository at `repo_root`.
+pub(crate) fn check_against_record_of(
+    conn: &Connection,
+    repo_root: &Path,
+) -> Result<BackupCheck, Error> {
     let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
         Ok(record) => record,
         Err(RecordError::Unreadable(reason)) => {
             return Ok(BackupCheck {
                 validity: Validity::Unknown(UnknownReason::UnreadableRecord(reason)),
-                session_open: session::first_chunk_id(&conn)?.is_some(),
+                session_open: session::first_chunk_id(conn)?.is_some(),
             });
         }
         Err(RecordError::Io(err)) => return Err(err.into()),
     };
-    check_connection(&conn, record.as_ref())
+    check_connection(conn, record.as_ref())
 }
 
 /// The check of [`check_backup`] on an open connection to the backup.
@@ -371,5 +380,130 @@ mod tests {
             check_backup(&repo_root, &not_a_backup),
             Err(crate::Error::InvalidBackup(_))
         ));
+    }
+
+    const EMPTY_HASH: [u8; 20] = [0xEE; 20];
+
+    fn options(max_affected_files: usize, restore_unknown: bool) -> crate::RestoreOptions {
+        crate::RestoreOptions {
+            max_affected_files,
+            restore_unknown,
+            empty_content_hash: EMPTY_HASH.to_vec(),
+            time_millis: 5_000,
+        }
+    }
+
+    /// [`two_files_and_a_backup`], then `/a.txt` purged and its space reused by `/c.txt`.
+    fn an_invalid_backup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, repo_root, backup, _, a_entry) = two_files_and_a_backup();
+        purge(&repo_root, a_entry);
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        (dir, repo_root, backup)
+    }
+
+    #[test]
+    fn restore_refuses_an_invalid_backup_and_leaves_the_live_metadata_untouched() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        let err = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::BackupInvalid { affected_files: 1 }),
+            "{err:?}"
+        );
+        let repo = open_repository(&repo_root).unwrap();
+        assert!(repo.resolve_path("/c.txt").unwrap().is_some());
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_turns_the_affected_files_into_placeholders_within_the_maximum() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        let report = crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        assert!(matches!(report.validity, Validity::Invalid { .. }));
+        assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.resolve_path("/a.txt").unwrap().unwrap().size, 0);
+        assert_eq!(repo.resolve_path("/b.txt").unwrap().unwrap().size, 50);
+        assert!(repo.resolve_path("/c.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_restore_placeholder_is_recorded_as_a_damage_event_of_the_restore_check() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        let events = open_repository(&repo_root)
+            .unwrap()
+            .damage_events()
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].found_by, crate::DamageCheck::RestoreValidity);
+        assert_eq!(events[0].action, crate::DamageAction::ReplacedByPlaceholder);
+        assert_eq!(events[0].path.as_deref(), Some("/a.txt"));
+        assert_eq!(events[0].time_millis, 5_000);
+    }
+
+    #[test]
+    fn restore_of_a_valid_backup_reports_it_and_marks_nothing() {
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        let report = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap();
+        assert_eq!(report.validity, Validity::Valid);
+        assert!(report.placeholders.is_empty());
+        let repo = open_repository(&repo_root).unwrap();
+        assert!(repo.damage_events().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_an_unknown_backup_unless_asked() {
+        let (dir, repo_root) = new_repo();
+        let backup = backup(&repo_root, dir.path());
+        let err = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::BackupValidityUnknown(UnknownReason::NoRecord)
+            ),
+            "{err:?}"
+        );
+        let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
+        assert_eq!(report.validity, Validity::Unknown(UnknownReason::NoRecord));
+        assert!(report.placeholders.is_empty());
+    }
+
+    #[test]
+    fn after_a_restore_new_announcements_continue_from_the_record() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        let before = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.highest_seq(), 1);
+        crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        {
+            // Frees the space of the damaged original of /a.txt.
+            let repo = open_repository(&repo_root).unwrap();
+            repo.reclaim(10_000, 0, true).unwrap();
+        }
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        add_file(&repo, "d.txt", 10, 0xD0);
+        repo.end_session(|| Ok(())).unwrap();
+        let after = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.id(), before.id());
+        assert_eq!(after.highest_seq(), 2);
+        assert_eq!(after.entries_after(1)[0].2, 2);
+        assert!(after.high_water() >= before.high_water());
+        let counter: i64 = repo
+            .with_connection(|conn, _cache| {
+                Ok(conn.query_row(
+                    "SELECT overwrite_counter FROM repository_settings",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(counter, 2);
     }
 }

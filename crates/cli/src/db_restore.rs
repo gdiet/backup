@@ -4,10 +4,26 @@
 
 use std::path::Path;
 
+/// The consequence of `--restore-unknown-validity`.
+pub const RESTORE_UNKNOWN_VALIDITY_CONSEQUENCE: &str =
+    "the restored metadata may resolve files to overwritten data";
+
+/// How the restore deals with a backup that is not known to be valid (DESIGN-MAINTENANCE-006 in
+/// `docs/design/stale-backup-detection.md`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Choices {
+    /// `--max-affected-files`.
+    pub max_affected_files: usize,
+    /// `--restore-unknown-validity`.
+    pub restore_unknown_validity: bool,
+}
+
 fn try_run(
     repo_path: &Path,
     default_path_used: bool,
     backup_path: &Path,
+    choices: Choices,
+    time_millis: i64,
     write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     if !backup_path.is_file() {
@@ -33,12 +49,43 @@ fn try_run(
     let _write_lock = crate::interrupt::hold_write_lock(repo_path, write_lock)
         .map_err(|err| format!("error: {err}"))?;
 
+    let options = db::RestoreOptions {
+        max_affected_files: choices.max_affected_files,
+        restore_unknown: choices.restore_unknown_validity,
+        empty_content_hash: crate::settle::empty_content_hash().to_vec(),
+        time_millis,
+    };
     let report =
-        db::restore_metadata(repo_path, backup_path).map_err(|err| format!("error: {err}"))?;
+        db::restore_metadata(repo_path, backup_path, &options).map_err(|err| match err {
+            db::Error::BackupInvalid { affected_files } => format!(
+                "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
+             files replaced by empty placeholders; dfs db-check-backup lists them."
+            ),
+            db::Error::BackupValidityUnknown(_) => format!(
+                "error: {err}\nRestoring it may resolve files to overwritten data. Pass \
+             --restore-unknown-validity to restore it anyway."
+            ),
+            err => format!("error: {err}"),
+        })?;
     let mut message = format!(
         "restored repository metadata from {}",
         backup_path.display()
     );
+    match &report.validity {
+        db::Validity::Valid => message.push_str("\nbackup validity: valid"),
+        db::Validity::Unknown(reason) => message.push_str(&format!(
+            "\nbackup validity: unknown ({reason}); restored as it is"
+        )),
+        db::Validity::Invalid { .. } => {
+            message.push_str(&format!(
+                "\nbackup validity: invalid; {} file(s) replaced by empty placeholders:",
+                report.placeholders.len()
+            ));
+            for path in &report.placeholders {
+                message.push_str(&format!("\n  {path}"));
+            }
+        }
+    }
     // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
     // in `docs/design/durable-group-commit.md`).
     match report.replaced_session_open {
@@ -63,12 +110,26 @@ fn try_run(
     Ok(message)
 }
 
-pub fn run(repo_path: &Path, default_path_used: bool, backup_path: &Path) {
+pub fn run(
+    repo_path: &Path,
+    default_path_used: bool,
+    backup_path: &Path,
+    choices: Choices,
+    time_millis: i64,
+) {
+    if choices.restore_unknown_validity {
+        crate::dangerous_option::warn(
+            "--restore-unknown-validity",
+            RESTORE_UNKNOWN_VALIDITY_CONSEQUENCE,
+        );
+    }
     let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repo_path,
         default_path_used,
         backup_path,
+        choices,
+        time_millis,
         &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
@@ -83,6 +144,129 @@ pub fn run(repo_path: &Path, default_path_used: bool, backup_path: &Path) {
 mod tests {
     use super::*;
     use crate::interrupt::LockSlot;
+
+    /// For the tests that are not about the validity check: their repositories have no overwrite
+    /// record, so their backups are of unknown validity.
+    const ANY_VALIDITY: Choices = Choices {
+        max_affected_files: 0,
+        restore_unknown_validity: true,
+    };
+
+    fn session(repo_root: &Path, f: impl FnOnce(&db::Repository)) {
+        let repo = db::open_repository(repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        f(&repo);
+        repo.end_session(|| Ok(())).unwrap();
+    }
+
+    fn add_file(repo: &db::Repository, name: &str, length: i64, fill: u8) -> i64 {
+        let (chunk, _) = crate::test_support::test_chunk(repo, length, &[fill; 20]).unwrap();
+        let content = repo
+            .find_or_create_content(length, &[fill ^ 0xFF; 20], &[chunk])
+            .unwrap();
+        repo.settle_file(0, name, 100, content).unwrap()
+    }
+
+    /// A backup that references `/a.txt`, whose space a later session reused.
+    fn an_invalid_backup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let (repo, dir) = setup();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        let mut first = 0;
+        session(&repo_root, |repo| {
+            first = add_file(repo, "a.txt", 100, 0xA0);
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        let backup = dir.path().join("backup.sqlite3");
+        {
+            let repo = db::open_repository(&repo_root).unwrap();
+            repo.backup_metadata(&backup).unwrap();
+            repo.unlink_file(first, 200).unwrap();
+            repo.purge_deleted_entry(first, false).unwrap();
+        }
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        (dir, repo_root, backup)
+    }
+
+    #[test]
+    fn db_restore_reports_the_number_of_affected_files_when_it_refuses() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup,
+            Choices::default(),
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            message,
+            "error: the backup is invalid: 1 file(s) reference data that was overwritten since \
+             the backup was taken\nPass --max-affected-files 1 to restore it with these files \
+             replaced by empty placeholders; dfs db-check-backup lists them."
+        );
+    }
+
+    #[test]
+    fn db_restore_lists_the_placeholders_within_the_maximum() {
+        let (_dir, repo_root, backup) = an_invalid_backup();
+        let choices = Choices {
+            max_affected_files: 1,
+            restore_unknown_validity: false,
+        };
+        let message =
+            try_run(&repo_root, false, &backup, choices, 0, &LockSlot::default()).unwrap();
+        assert!(
+            message.contains(
+                "backup validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn db_restore_names_the_option_for_a_backup_of_unknown_validity() {
+        let (repo, dir) = setup();
+        let backup_path = dir.path().join("backup.sqlite3");
+        repo.backup_metadata(&backup_path).unwrap();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            Choices::default(),
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            message,
+            "error: the validity of the backup is unknown: the repository has no overwrite \
+             record\nRestoring it may resolve files to overwritten data. Pass \
+             --restore-unknown-validity to restore it anyway."
+        );
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap();
+        assert!(
+            message.contains(
+                "backup validity: unknown (the repository has no overwrite record); restored as \
+                 it is"
+            ),
+            "got: {message}"
+        );
+    }
 
     fn setup() -> (db::Repository, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -102,8 +286,15 @@ mod tests {
         let backup_path = std::env::temp_dir().join("dfs-db-restore-test-backup.sqlite3");
         std::fs::write(&backup_path, b"irrelevant - fails before this is opened").unwrap();
 
-        let message = try_run(&repo_path, true, &backup_path, &LockSlot::default())
-            .expect_err("must fail - repo_path holds no repository");
+        let message = try_run(
+            &repo_path,
+            true,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - repo_path holds no repository");
         assert!(
             message.contains("no repository"),
             "expected the actionable default-path message, got: {message}"
@@ -118,8 +309,15 @@ mod tests {
         let repo_root = dir.path().join("repo");
         let missing_backup = dir.path().join("does-not-exist.sqlite3");
 
-        let message = try_run(&repo_root, false, &missing_backup, &LockSlot::default())
-            .expect_err("must fail - the backup file does not exist");
+        let message = try_run(
+            &repo_root,
+            false,
+            &missing_backup,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - the backup file does not exist");
         assert!(message.contains("does not exist"));
     }
 
@@ -133,8 +331,15 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
-            .expect("restore must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect("restore must succeed");
         assert!(message.contains("restored repository metadata"));
 
         let repo = db::open_repository(&repo_root).unwrap();
@@ -153,8 +358,15 @@ mod tests {
         drop(repo);
         let repo_root = dir.path().join("repo");
 
-        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
-            .expect("restore must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the replaced metadata had an open write session; its recovery check no \
@@ -178,8 +390,15 @@ mod tests {
             }
         }
 
-        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
-            .expect("restore must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the replaced metadata could not be read; if it had an open write session, \
@@ -203,8 +422,15 @@ mod tests {
             .backup_metadata(&backup_path)
             .unwrap();
 
-        let message = try_run(&repo_root, false, &backup_path, &LockSlot::default())
-            .expect("restore must succeed");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup_path,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect("restore must succeed");
         assert!(
             message.contains(
                 "note: the restored metadata has an open write session; the recovery check runs \
@@ -223,8 +449,15 @@ mod tests {
         let bogus_backup = dir.path().join("bogus.sqlite3");
         std::fs::write(&bogus_backup, b"not a database").unwrap();
 
-        let message = try_run(&repo_root, false, &bogus_backup, &LockSlot::default())
-            .expect_err("must fail - not a genuine backup");
+        let message = try_run(
+            &repo_root,
+            false,
+            &bogus_backup,
+            ANY_VALIDITY,
+            0,
+            &LockSlot::default(),
+        )
+        .expect_err("must fail - not a genuine backup");
         assert!(message.contains("does not look like"));
 
         let repo = db::open_repository(&repo_root).unwrap();
