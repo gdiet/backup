@@ -447,4 +447,33 @@ mod tests {
             assert_eq!(reserving.join().unwrap(), vec![(0, 10)]);
         });
     }
+
+    #[test]
+    fn a_reservation_waiting_for_an_announcement_does_not_hold_the_connection_lock() {
+        let (_dir, repo_root) = repo_with_a_freed_gap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        repo.space.lock().unwrap().as_mut().unwrap().announce_gate = Some(Arc::clone(&gate));
+        let repo = &repo;
+        std::thread::scope(|scope| {
+            let announcing = scope.spawn(|| repo.reserve_chunk_space(10).unwrap());
+            // The first reservation now waits right before it announces, holding the space lock.
+            gate.wait();
+            let waiting = scope.spawn(|| repo.reserve_chunk_space(10).unwrap());
+            // Give the second reservation time to wait for the space lock.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                sender
+                    .send(repo.resolve_path("/").unwrap().is_some())
+                    .unwrap()
+            });
+            let resolved = receiver.recv_timeout(std::time::Duration::from_secs(2));
+            gate.wait();
+            announcing.join().unwrap();
+            waiting.join().unwrap();
+            assert_eq!(resolved, Ok(true), "a lookup waited for the announcement");
+        });
+    }
 }

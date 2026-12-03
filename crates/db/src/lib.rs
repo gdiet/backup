@@ -29,6 +29,7 @@ mod validity;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -525,12 +526,21 @@ fn lose_group(conn: &Connection, group: &mut group::GroupState, cause: String) {
 /// commit which freed space is durable before any of that space can be handed out
 /// (DESIGN-DURABILITY-004 in `docs/design/durable-group-commit.md`). The checkpoint cannot run
 /// inside an open transaction, so a first build there is refused. The caller holds the connection
-/// lock, which comes before the space lock.
+/// lock, which comes before the space lock. Once `built` is set, this returns at once without the
+/// space lock, so a caller holding the connection lock never waits for a running announcement
+/// (DESIGN-DURABILITY-003).
 fn ensure_space(
     conn: &Connection,
     space: &Mutex<Option<space::Space>>,
+    built: &AtomicBool,
     repo_root: &Path,
 ) -> Result<Option<SpaceReport>, Error> {
+    if built.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // Only the first build gets here. It runs under the connection lock: a write session builds
+    // the space through `Repository::load_free_space` before any reservation exists, so no
+    // announcement can be running yet.
     let mut space = space.lock().map_err(|_| Error::Poisoned)?;
     if space.is_some() {
         return Ok(None);
@@ -539,26 +549,23 @@ fn ensure_space(
         return Err(Error::FreeSpaceNotLoaded);
     }
     connection::checkpoint_full(conn)?;
-    let (built, report) = space::Space::build(conn, repo_root, space::now_millis())?;
-    *space = Some(built);
+    let (space_built, report) = space::Space::build(conn, repo_root, space::now_millis())?;
+    *space = Some(space_built);
+    built.store(true, Ordering::Release);
     Ok(Some(report))
 }
 
-/// Writes the overwrite record's highest sequence number and identity into the settings, inside the
-/// group that is about to commit (DESIGN-MAINTENANCE-005). Nothing without a record. The caller
-/// holds the connection lock, which comes before the space lock.
-fn write_overwrite_counter(
-    conn: &Connection,
-    space: &Mutex<Option<space::Space>>,
-) -> Result<(), Error> {
-    let space = space.lock().map_err(|_| Error::Poisoned)?;
-    let Some(space) = space.as_ref() else {
+/// Writes `counter`, the overwrite record's highest sequence number and identity, into the
+/// settings, inside the group that is about to commit (DESIGN-MAINTENANCE-005). Nothing without a
+/// record.
+fn write_overwrite_counter(conn: &Connection, counter: Option<(i64, i64)>) -> Result<(), Error> {
+    let Some((sequence, identity)) = counter else {
         return Ok(());
     };
     conn.execute(
         "UPDATE repository_settings SET overwrite_counter = ?1, overwrite_record_id = ?2 \
          WHERE id = 1",
-        (space.record.highest_seq(), space.record.id()),
+        (sequence, identity),
     )?;
     Ok(())
 }
@@ -583,6 +590,9 @@ pub struct Repository {
     /// shrink after that: they never learn about space freed later (DESIGN-STORE-006). Locked
     /// after `locked`, never before.
     space: Mutex<Option<space::Space>>,
+    /// Set once `space` is built, and never cleared. Lets a caller that holds `locked` skip the
+    /// space lock when the space exists already.
+    space_built: AtomicBool,
     read_only: bool,
     /// Notified whenever a group stops closing (DESIGN-DURABILITY-003), so that chunk inserts
     /// waiting in [`Self::insert_chunk`] continue.
@@ -784,20 +794,11 @@ impl Repository {
             }
             group.closing = true;
         }
-        // Every chunk of this group lies in space reserved before now. The high-water mark must
-        // cover it before the commit makes it count (DESIGN-MAINTENANCE-004).
-        let high_water = self
-            .space
-            .lock()
-            .map(|space| space.as_ref().map(|space| space.max_stop_handed_out));
         drop(locked);
 
-        let sync_result = match high_water {
-            Ok(high_water) => sync()
-                .map_err(Error::GroupSyncFailed)
-                .and_then(|()| self.raise_high_water(high_water)),
-            Err(_) => Err(Error::Poisoned),
-        };
+        let sync_result = sync()
+            .map_err(Error::GroupSyncFailed)
+            .and_then(|()| self.raise_high_water());
 
         let Ok(mut locked) = self.locked.lock() else {
             // Waiting inserts must not sleep forever; they find the lock poisoned as well.
@@ -818,7 +819,7 @@ impl Repository {
             (_, Some(err)) => Err(err),
             // The flag is cleared only after the final sync succeeded, in the same commit
             // (DESIGN-DURABILITY-005).
-            (Ok(()), None) => write_overwrite_counter(conn, &self.space)
+            (Ok(counter), None) => write_overwrite_counter(conn, counter)
                 .and_then(|()| {
                     if end_session {
                         session::clear(conn)
@@ -853,16 +854,18 @@ impl Repository {
         result
     }
 
-    /// Raises the high-water mark of the overwrite record to `mark`, holding only the space lock.
-    fn raise_high_water(&self, mark: Option<u64>) -> Result<(), Error> {
-        let Some(mark) = mark else {
-            return Ok(());
-        };
+    /// Raises the high-water mark of the overwrite record to the end of every range handed out so
+    /// far, holding only the space lock (DESIGN-MAINTENANCE-004). Every chunk of the closing group
+    /// lies in space reserved before now, so the mark covers it. Returns the record's highest
+    /// sequence number and identity for the commit, `None` without a record. That number covers
+    /// every announcement of the group's chunks, which all happened before now.
+    fn raise_high_water(&self) -> Result<Option<(i64, i64)>, Error> {
         let mut space = self.space.lock().map_err(|_| Error::Poisoned)?;
-        match space.as_mut() {
-            Some(space) => space.record.raise_high_water(mark),
-            None => Ok(()),
-        }
+        let Some(space) = space.as_mut() else {
+            return Ok(None);
+        };
+        space.record.raise_high_water(space.max_stop_handed_out)?;
+        Ok(Some((space.record.highest_seq(), space.record.id())))
     }
 
     /// The id of the first chunk of the open write session, `None` while no write session is open
@@ -896,7 +899,13 @@ impl Repository {
             return Ok(SpaceReport::default());
         }
         let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
-        Ok(ensure_space(&locked.conn, &self.space, &self.repo_root)?.unwrap_or_default())
+        Ok(ensure_space(
+            &locked.conn,
+            &self.space,
+            &self.space_built,
+            &self.repo_root,
+        )?
+        .unwrap_or_default())
     }
 
     /// Looks up the live entry at `path` (`/`-separated, e.g. `/a/b`; `/` itself resolves to the
@@ -1227,7 +1236,12 @@ impl Repository {
             {
                 return Err(err);
             }
-            ensure_space(&locked.conn, &self.space, &self.repo_root)?;
+            ensure_space(
+                &locked.conn,
+                &self.space,
+                &self.space_built,
+                &self.repo_root,
+            )?;
         }
         let mut space = self.space.lock().map_err(|_| Error::Poisoned)?;
         space
@@ -1689,6 +1703,7 @@ pub fn open_repository_at(meta_dir: &Path) -> Result<Repository, Error> {
         // The record lives next to the metadata directory, as in every repository.
         repo_root: meta_dir.parent().map(Path::to_path_buf).unwrap_or_default(),
         space: Mutex::new(None),
+        space_built: AtomicBool::new(false),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
@@ -1735,6 +1750,7 @@ pub fn open_repository(repo_root: &Path) -> Result<Repository, Error> {
         settings,
         repo_root: repo_root.to_path_buf(),
         space: Mutex::new(None),
+        space_built: AtomicBool::new(false),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
@@ -1849,6 +1865,7 @@ fn finish_read_only_open(repo_root: &Path, conn: Connection) -> Result<Repositor
         settings,
         repo_root: repo_root.to_path_buf(),
         space: Mutex::new(None),
+        space_built: AtomicBool::new(false),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
