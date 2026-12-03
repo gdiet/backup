@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Measures how long metadata operations on a read-write mount take while a group ends with a long
-# store sync (DESIGN-DURABILITY-003). Run as root, after `slow-disk/setup.sh --write-ms 50 --wbps
+# Measures how long metadata operations on a read-write mount take while the device is busy with
+# writes and while a group ends (DESIGN-DURABILITY-003). Run as root, after `slow-disk/setup.sh --write-ms 50 --wbps
 # 20000000`; the mount, the writer and the prober run as the given user. The bandwidth cap matters:
 # dm-delay delays each request, but runs them in parallel, so without the cap a sync of 200 MiB
 # takes well under a second.
 #
 #   wsl.exe -d Debian -u root -- performance/scripts/power-loss/measure-mount-latency.sh \
-#     --user <name> [--mb N] [--dfs PATH]
+#     --user <name> [--mb N] [--copy-after S] [--dfs PATH]
 #
-# A writer copies one file of N MiB (default 200) into the mount and then waits, so that the group
-# ends by the idle bound with one long sync. A prober runs every 50 ms a lookup of a new name, a
-# mkdir and a directory listing on the mount, and logs the latency of each. A monitor logs every
-# 50 ms the sectors written to the slow device, which marks the store sync. --dfs measures
-# another build of dfs.
+# A writer copies one file of N MiB (default 200) into the mount S seconds (default 3) after the
+# probes start, and then waits 30 s. The probes change the mount every 50 ms, so the group never
+# reaches its idle bound: it ends by its age bound, 30 s after the first probe. A prober runs every
+# 50 ms a lookup of a new name, a mkdir and a directory listing on the mount, and logs the latency
+# of each. A monitor logs every 50 ms the sectors written to the slow device. --dfs measures another
+# build of dfs.
 #
 # Prints the seconds in which the device was busy, and the slowest operations inside and outside
 # them. The raw logs are in .local/power-loss/latency/.
@@ -21,11 +22,12 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 . "$here/common.sh"
 
-user=""; mb=200
+user=""; mb=200; copy_after=3
 while [ $# -gt 0 ]; do
   case "$1" in
     --user) user="$2"; shift 2 ;;
     --mb) mb="$2"; shift 2 ;;
+    --copy-after) copy_after="$2"; shift 2 ;;
     --dfs) dfs="$2"; shift 2 ;;
     *) die "unknown option: $1" ;;
   esac
@@ -104,8 +106,8 @@ monitor_pid=$!
 ' prober "$lat_mnt/probe") > "$out/prober.log" 2> "$out/prober.err" &
 prober_pid=$!
 
-# The writer: a quiet start, one burst, then long enough for the idle bound and the sync.
-sleep 3
+# The writer: a quiet start, one burst, then long enough for the writes and the end of the group.
+sleep "$copy_after"
 as_user cp "$source_file" "$lat_mnt/big.bin"
 echo "copied $mb MiB at $(date +%T)"
 sleep 30
