@@ -144,11 +144,10 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// [`acquire_write_lock`] could not even create the write lock file - after a short retry for
-    /// the one known transient cause (a concurrent release's Windows "pending delete" window, see
-    /// `lock.rs`'s `create_new_lock_file_with_pending_delete_retry`), most plausibly a genuine
-    /// filesystem-permissions problem rather than lock contention (that case is `AlreadyLocked`
-    /// instead).
+    /// [`acquire_write_lock`] could not even create the write lock file, and no lock file is
+    /// present - most plausibly a genuine filesystem-permissions problem rather than lock
+    /// contention (that case is `AlreadyLocked` instead, see `lock.rs`'s
+    /// `try_acquire_write_lock`).
     LockFileInaccessible {
         path: PathBuf,
         source: std::io::Error,

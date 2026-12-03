@@ -49,3 +49,36 @@ length of time. Options:
   again, and make the test accept that error inside the release window only.
 
 Any change here must keep the acquisition from ever taking a lock that another live session holds.
+
+## Decision
+
+2026-12-03, by the developer: do it ("Ja, angehen").
+
+## Done
+
+2026-12-03, by a native Windows session (Desktop app).
+
+Findings on this machine (Windows 10 21H2, NTFS):
+
+- `remove_file` uses POSIX delete semantics here. A throwaway probe showed the name disappears at
+  once, even while another handle is open, and a `create_new` right after it succeeds. The
+  "pending delete" explanation above therefore does not hold on this machine.
+- A stress run (8 parallel test processes, 15 rounds each, 120 runs of the 500-iteration test)
+  reproduced the failure once. Instrumented runs showed `create_new` failing with
+  `PermissionDenied` (os error 5) while a 0-byte file named `lock` was present and listed. The
+  cause is not pinned down.
+
+Change, following the first option above:
+
+- `try_acquire_write_lock` reports `AlreadyLocked` when `PermissionDenied` persists after the retry
+  and a lock file is present. Without a lock file, it still reports `LockFileInaccessible`. No
+  path takes a lock that another session holds, because both outcomes refuse.
+- The retry helper is renamed to `create_new_lock_file_with_permission_denied_retry`. Its comments,
+  the `LockFileInaccessible` doc comment and the matching section of
+  `docs/design/repository-locking.md` state the observed facts instead of the pending-delete claim.
+- The racer loop in the test now has a 10 s deadline, so a lock that never becomes free fails the
+  test instead of hanging it.
+
+After the change, the same stress setup with 30 rounds per process (240 runs) passed every run.
+Since the failure was rare before (1 in 120), this lowers the odds that the fix misses the case,
+but it does not prove that the new arm was reached.

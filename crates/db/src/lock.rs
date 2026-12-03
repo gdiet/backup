@@ -17,14 +17,12 @@ use crate::Error;
 
 const LOCK_FILE: &str = "lock";
 
-/// How many extra attempts [`create_new_lock_file_with_pending_delete_retry`] makes, and how long
-/// it waits between them, before giving up on a `PermissionDenied` result. Chosen generously
-/// relative to the microseconds-wide race window it targets (confirmed via a live two-thread race
-/// test, not assumed - see this module's own tests) - `10 * 1ms` adds at most 10ms of latency to a
-/// single acquisition attempt in the worst case, negligible next to how rarely acquisition itself
-/// happens, while still being orders of magnitude longer than the window ever needs to close.
-const PENDING_DELETE_RETRY_ATTEMPTS: u32 = 10;
-const PENDING_DELETE_RETRY_DELAY: Duration = Duration::from_millis(1);
+/// How many extra attempts [`create_new_lock_file_with_permission_denied_retry`] makes, and how long
+/// it waits between them, before giving up on a `PermissionDenied` result. `10 * 1ms` adds at most
+/// 10ms of latency to a single acquisition attempt, which is negligible next to how rarely
+/// acquisition happens.
+const PERMISSION_DENIED_RETRY_ATTEMPTS: u32 = 10;
+const PERMISSION_DENIED_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 /// Held for as long as the caller wants exclusive, repository-mutating access to a repository -
 /// drop to release it.
@@ -64,9 +62,18 @@ pub(crate) fn try_acquire_write_lock(meta_dir: &Path) -> Result<WriteLock, Error
     // first place: on exactly the filesystems where `flock` may not propagate correctly across
     // machines, a `flock` fallback could silently grant a second, actively-writing session the
     // lock right after `create_new` correctly reported a conflict.
-    let file = match create_new_lock_file_with_pending_delete_retry(&path) {
+    let file = match create_new_lock_file_with_permission_denied_retry(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err(Error::AlreadyLocked(meta_dir.to_path_buf()));
+        }
+        // A lock file is present, so this is lock contention like `AlreadyExists`, whatever made
+        // Windows refuse the creation with `PermissionDenied` instead. Without a lock file, the
+        // same error is a genuine access problem and falls through to the next arm.
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(&path).is_ok() =>
+        {
             return Err(Error::AlreadyLocked(meta_dir.to_path_buf()));
         }
         Err(source) => {
@@ -115,25 +122,23 @@ pub(crate) fn try_acquire_write_lock(meta_dir: &Path) -> Result<WriteLock, Error
 /// `OpenOptions::new().write(true).create_new(true).open(path)`, with a short bounded retry
 /// specifically for `ErrorKind::PermissionDenied`.
 ///
-/// `WriteLock::drop` deletes the lock file while its own `flock` handle is still open, closing
-/// that handle only microseconds later - on Windows/NTFS, a deleted-but-still-open file's
-/// directory entry stays in a "pending delete" state until every handle referencing it closes.
-/// A `create_new` attempt landing in that narrow window has been confirmed live (a two-thread
-/// race test in this module) to observe `PermissionDenied`, not `AlreadyExists` - a case the
-/// caller's own `AlreadyExists` handling does not catch.
+/// On Windows, a `create_new` that races the release of the lock file (`WriteLock::drop`) can fail
+/// with `PermissionDenied` instead of `AlreadyExists`, while a file named `lock` is still present.
+/// The older NTFS delete semantics keep a deleted file's name until its last handle closes, which
+/// explains a short window. With the POSIX delete semantics of current Windows versions, the name
+/// goes at once, and the error still occurred in a stress run of the race test in this module, from
+/// a cause that is not pinned down. The retry covers the short case.
 ///
-/// `PermissionDenied` is not treated as proof of this race, though: the exact same OS error also
-/// covers a genuine, persistent access-rights problem (wrong ACL, a read-only mount), which this
-/// retry must not silently reinterpret as "someone else holds the lock" - a real permissions
-/// problem would still be failing after these retries, at which point the caller surfaces it as
-/// its own, distinct error rather than folding it into `AlreadyLocked`.
-fn create_new_lock_file_with_pending_delete_retry(path: &Path) -> std::io::Result<File> {
-    let mut attempts_left = PENDING_DELETE_RETRY_ATTEMPTS;
+/// The same OS error also covers a genuine access problem (wrong ACL, a read-only mount), so this
+/// function does not reinterpret it. The caller reports it as `AlreadyLocked` only when a lock file
+/// is present.
+fn create_new_lock_file_with_permission_denied_retry(path: &Path) -> std::io::Result<File> {
+    let mut attempts_left = PERMISSION_DENIED_RETRY_ATTEMPTS;
     loop {
         match OpenOptions::new().write(true).create_new(true).open(path) {
             Err(err) if err.kind() == ErrorKind::PermissionDenied && attempts_left > 0 => {
                 attempts_left -= 1;
-                std::thread::sleep(PENDING_DELETE_RETRY_DELAY);
+                std::thread::sleep(PERMISSION_DENIED_RETRY_DELAY);
             }
             result => return result,
         }
@@ -388,23 +393,20 @@ mod tests {
 
     #[test]
     fn a_racing_acquirer_never_sees_anything_but_already_locked_or_success() {
-        // Verifies the release path's actual concern (see WriteLock's Drop impl and
-        // agent-todos/verify-lock-file-delete-pending-on-real-windows.md): Windows/NTFS leaves a
-        // deleted-but-still-open file's directory entry in a "pending delete" state until every
-        // handle referencing it closes, which here follows only microseconds after the explicit
-        // `remove_file` call (once `Drop::drop` returns and `guard`'s own field-drop releases the
-        // flock and closes its handle). A second acquirer's `create_new` landing in that window
-        // must resolve to exactly `AlreadyLocked` (before the release) or a clean success (after
-        // it) - never a different, unhandled error kind, which would mean `try_acquire_write_lock`
-        // needs its own bounded retry around that specific case.
+        // A second acquirer whose `create_new` races the release (WriteLock's Drop impl: delete,
+        // then close the handle) must see exactly `AlreadyLocked` before the release or a clean
+        // success after it, never another error kind. On Windows, such a `create_new` can fail
+        // with `PermissionDenied` while the lock file is still present, which
+        // `try_acquire_write_lock` reports as `AlreadyLocked`.
         //
-        // This is a same-process, two-thread race rather than two real OS processes: the NTFS
-        // pending-delete mechanism is a property of open file handles, not of which process holds
-        // them, so two threads each opening their own independent handle (as two real processes
-        // would) exercise the identical race. Repeated many times (not just once) since the
-        // pending-delete window is only microseconds wide - a single attempt would likely miss it
-        // entirely and prove nothing either way.
+        // Two threads with their own handles race the same way two processes would, since the
+        // behavior belongs to the file handles. The race is repeated many times because its
+        // window is narrow. The deadline turns a lock that never becomes free again into a
+        // failure instead of a hanging test.
         use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        const RACER_DEADLINE: Duration = Duration::from_secs(10);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -418,12 +420,12 @@ mod tests {
             let racer = std::thread::spawn(move || {
                 racer_barrier.wait();
                 // Hammer acquisition attempts right through the release below, until one
-                // succeeds (proving the lock does become available again) or a genuinely
-                // unexpected error kind shows up (proving it does not, cleanly).
+                // succeeds, an unexpected error kind shows up, or the deadline passes.
+                let deadline = Instant::now() + RACER_DEADLINE;
                 loop {
                     match try_acquire_write_lock(&racer_path) {
                         Ok(lock) => return Ok(lock),
-                        Err(Error::AlreadyLocked(_)) => continue,
+                        Err(Error::AlreadyLocked(_)) if Instant::now() < deadline => continue,
                         Err(other) => return Err(other),
                     }
                 }
@@ -436,7 +438,8 @@ mod tests {
                 Ok(lock) => drop(lock),
                 Err(other) => panic!(
                     "a racing acquisition attempt hit something other than AlreadyLocked or \
-                     success while racing the release: {other:?}"
+                     success while racing the release, or the lock stayed taken past the \
+                     deadline: {other:?}"
                 ),
             }
         }

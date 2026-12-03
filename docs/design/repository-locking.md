@@ -158,24 +158,27 @@ separately invoked action - DESIGN-MAINTENANCE-003 - where a human, not unattend
 override it, informed by context (e.g. having just killed the process themselves) this code cannot
 have.
 
-### Windows delete-pending window: a bounded retry, not an unconditional refusal
+### Windows `PermissionDenied` while a lock file exists: lock contention, not an access problem
 
-Deleting a file while a handle to it is still open succeeds on Windows the same way it does on
-Unix - Rust's default share mode already includes `FILE_SHARE_DELETE` - but NTFS keeps the directory
-entry in a "pending delete" state until every handle referencing it actually closes, which here
-follows only microseconds later as part of the same release (the `flock` guard dropping right after
-the delete call above). Confirmed live on a real Windows/NTFS volume, via a repeated (500-iteration)
-two-thread race in `lock.rs`'s own tests: a competing acquirer's `create_new` landing in that window
-reports `PermissionDenied`, not `AlreadyExists` - a case the unconditional-refusal gate above does
-not, by itself, catch.
+On Windows, a `create_new` that races the release of the lock file can fail with
+`PermissionDenied` instead of `AlreadyExists`. A repeated two-thread race in `lock.rs`'s own tests
+shows this on a real Windows/NTFS volume. The older NTFS delete semantics keep a deleted file's name
+until its last handle closes, which explains a short window right after the release. With the POSIX
+delete semantics of current Windows versions, the name goes at once. The error still occurred there
+under parallel load, while a file named `lock` was present, from a cause that is not pinned down.
 
-`PermissionDenied` is not treated as proof of this race, though: the identical OS error also covers
-a genuine, persistent filesystem-permissions problem, which acquisition must not silently
-reinterpret as "someone else holds the lock" - doing so would hide a real permissions problem behind
-a misleading message. Acquisition instead retries a `PermissionDenied` result briefly (a handful of
-1ms-spaced attempts, comfortably longer than the microseconds-wide window this targets) before
-giving up; a result that still fails after those retries is reported as its own distinct,
-permissions-oriented error, separate from `AlreadyLocked`.
+`PermissionDenied` alone is not treated as lock contention. The same OS error also covers a genuine,
+persistent access problem, such as a wrong ACL or a read-only mount. Reporting that as "someone
+else holds the lock" would hide the real problem behind a misleading message. Acquisition therefore
+handles the error in two steps:
+
+1. It retries a `PermissionDenied` result briefly, a handful of attempts 1ms apart.
+2. If the error persists and a lock file is present, it reports `AlreadyLocked`, the same result as
+   `AlreadyExists`. Without a lock file, it reports a distinct, permissions-oriented error.
+
+The lock file's presence decides, because contention always involves one and an access problem
+does not need one. A refusal in this case is the same occasional, unnecessary refusal that
+REQ-MAINTENANCE-004 already accepts.
 
 ### Alternative considered and rejected: using the diagnostic marker's own presence as a second locking gate
 
