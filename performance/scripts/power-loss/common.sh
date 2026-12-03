@@ -68,6 +68,25 @@ allow_writes() {
   dmsetup resume "$flakey"
 }
 
+# Unmounts the flakey file system after the power loss, and waits until nothing holds the device
+# open. A process of the workload can still hold the mount for a moment after it was killed. A lazy
+# unmount is not enough then: the file system lives on until its last user is gone, and its final
+# writes would reach the device after allow_writes, on top of a state that misses the dropped
+# writes. Fails if the device is still open after 30 s.
+unmount_after_loss() {
+  local i
+  for i in $(seq 1 300); do
+    if mountpoint -q "$mnt"; then umount "$mnt" 2> /dev/null || true; fi
+    if ! mountpoint -q "$mnt" \
+      && [ "$(dmsetup info -c --noheadings -o open "$flakey")" -eq 0 ]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "error: $mnt is still busy 30 s after the power loss" >&2
+  return 1
+}
+
 # Unmounts the FUSE mount point, also when its process is dead and the mount point answers
 # ENOTCONN, which `mountpoint` does not recognize as a mount.
 unmount_fuse() {

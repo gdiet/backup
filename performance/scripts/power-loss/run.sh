@@ -120,7 +120,7 @@ for n in $(seq 1 "$iterations"); do
   wait "$workload_pid" 2> /dev/null || true
   mv "$state/committed.at-loss" "$state/committed.txt"
   unmount_fuse
-  umount "$mnt" || umount -l "$mnt"
+  unmount_after_loss || die "iteration $n: the file system stays busy after the power loss"
   allow_writes
   mount -o "$ext4_opts" "/dev/mapper/$flakey" "$mnt"
   echo "--- check after a power loss at $delay_ms ms ---" >> "$log"
