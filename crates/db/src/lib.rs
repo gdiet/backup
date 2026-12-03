@@ -19,6 +19,9 @@ mod lost;
 mod migration;
 mod migrations;
 mod name_cache;
+// The allocator starts to use the record in the next commit.
+#[allow(dead_code)]
+mod overwrite;
 mod session;
 mod settings;
 mod stats;
