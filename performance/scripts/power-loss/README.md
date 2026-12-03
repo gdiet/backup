@@ -92,12 +92,17 @@ wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name>
 git checkout -- crates/store/src/lib.rs
 ```
 
-On julius, 47 of 50 iterations fail; the 3 that pass lose power before the first session commits.
-The failures come from `restore --verify` (check 4) and from the committed files (check 6). The
-recovery check (check 2) finds nothing, as designed: it reads only the session that the power loss
-interrupted (DESIGN-DURABILITY-005), and with the sync removed the damage lies in the sessions that
-ended before it. The negative control therefore shows that the loop detects a missing sync, not
-that the recovery check does.
+On julius, 39 of 50 iterations fail. The 11 that pass lose power within about 1.1 s, before the
+first session commits. Every failure shows up in `restore --verify` (check 4) or in the committed
+files (check 6).
+
+The recovery check (check 2) finds the damage in 16 of the 39 failures: in every one where the
+power loss interrupted an open write session. It also finds damage in the sessions that ended
+regularly before it. In the other 23, the power loss came after a session had ended regularly,
+while no later session had set the "write session open" flag yet. In 17 of them, all four sessions
+of the workload had ended. No check is due then. This is the gap that DESIGN-DURABILITY-005 describes for
+a device that is unplugged right after a regular end. With the sync removed, that gap is as wide as
+the time until the page cache is written back, so it is far wider than on a real device.
 
 ## What the loop shows, and what it does not
 
