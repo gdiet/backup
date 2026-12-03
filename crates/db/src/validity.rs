@@ -100,7 +100,7 @@ pub(crate) fn check_against_record_of(
 
 /// Lets the metadata behind `conn` name the current overwrite record of the repository at
 /// `repo_root`, with its highest sequence number as the counter (DESIGN-MAINTENANCE-006). Nothing
-/// without a readable record. A restore of unknown validity uses it: the next write session then
+/// without a readable record. Every restore uses it on its copy: the next write session then
 /// keeps the record instead of replacing it, so every other backup stays checkable. The next group
 /// commit would write the same values.
 pub(crate) fn adopt_current_record(conn: &Connection, repo_root: &Path) -> Result<(), Error> {
@@ -487,6 +487,19 @@ mod tests {
         let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
         assert_eq!(report.validity, Validity::Unknown(UnknownReason::NoRecord));
         assert!(report.placeholders.is_empty());
+    }
+
+    #[test]
+    fn a_backup_taken_right_after_restoring_an_invalid_backup_is_valid() {
+        let (dir, repo_root, backup_path) = an_invalid_backup();
+        crate::restore_metadata(&repo_root, &backup_path, &options(1, false)).unwrap();
+        let later_dir = dir.path().join("later");
+        fs::create_dir(&later_dir).unwrap();
+        let later = backup(&repo_root, &later_dir);
+        assert_eq!(
+            check_backup(&repo_root, &later).unwrap().validity,
+            Validity::Valid
+        );
     }
 
     #[test]

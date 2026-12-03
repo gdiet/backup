@@ -2086,7 +2086,6 @@ fn prepare_restore_copy(
             if !options.restore_unknown {
                 return Err(Error::BackupValidityUnknown(reason.clone()));
             }
-            validity::adopt_current_record(&conn, repo_root)?;
         }
         Validity::Invalid {
             chunk_ids,
@@ -2119,6 +2118,10 @@ fn prepare_restore_copy(
                 .collect();
         }
     }
+    // The copy now accounts for every overwrite the record knows: a valid backup references none
+    // of them, the overlaps of an invalid one are marked, and an unknown one is restored as it is
+    // on request. Naming the current record keeps it in place (DESIGN-MAINTENANCE-006).
+    validity::adopt_current_record(&conn, repo_root)?;
     Ok((unlinked_bytes, check.validity, placeholders))
 }
 

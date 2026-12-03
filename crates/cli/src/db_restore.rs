@@ -77,13 +77,7 @@ fn try_run(
             "\nbackup validity: unknown ({reason}); restored as it is"
         )),
         db::Validity::Invalid { .. } => {
-            message.push_str(&format!(
-                "\nbackup validity: invalid; {} file(s) replaced by empty placeholders:",
-                report.placeholders.len()
-            ));
-            for path in &report.placeholders {
-                message.push_str(&format!("\n  {path}"));
-            }
+            message.push_str(&invalid_validity_line(&report.placeholders));
         }
     }
     // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
@@ -108,6 +102,22 @@ fn try_run(
         );
     }
     Ok(message)
+}
+
+/// The line of an invalid backup, with the files that became placeholders. An invalid backup can
+/// affect only deleted entries, which stay as they are.
+fn invalid_validity_line(placeholders: &[String]) -> String {
+    if placeholders.is_empty() {
+        return "\nbackup validity: invalid; no live file was affected".to_string();
+    }
+    let mut line = format!(
+        "\nbackup validity: invalid; {} file(s) replaced by empty placeholders:",
+        placeholders.len()
+    );
+    for path in placeholders {
+        line.push_str(&format!("\n  {path}"));
+    }
+    line
 }
 
 pub fn run(
@@ -144,6 +154,18 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::interrupt::LockSlot;
+
+    #[test]
+    fn an_invalid_backup_without_replaced_files_gets_no_dangling_list() {
+        assert_eq!(
+            invalid_validity_line(&[]),
+            "\nbackup validity: invalid; no live file was affected"
+        );
+        assert_eq!(
+            invalid_validity_line(&["/a.txt".to_string()]),
+            "\nbackup validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
+        );
+    }
 
     /// For the tests that are not about the validity check: their repositories have no overwrite
     /// record, so their backups are of unknown validity.
