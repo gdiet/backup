@@ -215,8 +215,10 @@ A damaged entry anywhere else makes the record unreadable.
 
 **Compaction.** The file only grows while a write session runs: later announcements of the same
 place, the horizon and every new high-water mark make older lines obsolete. When a write session
-loads the record and the file holds more than twice as many lines as live ranges plus 1024, the
-session rewrites it with only the current state. The factor keeps the file at most about twice
+loads the record and the file holds more than twice as many entries as live ranges plus 1024, the
+session rewrites it with only the current state. Each range of an announcement counts as one
+entry, and so does every other line. Counting lines instead would let a file of long
+announcements grow far beyond twice its necessary size. The factor keeps the file at most about twice
 the necessary size. The constant keeps a small file from being rewritten at every session. The
 rewrite goes into a new file, which is synced, renamed over the old one, and followed by a sync of
 the directory.

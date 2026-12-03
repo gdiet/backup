@@ -67,8 +67,10 @@ pub(crate) struct OverwriteRecord {
     ranges: BTreeMap<u64, (u64, i64)>,
     /// The time stamp of every sequence number above the horizon.
     seq_times: BTreeMap<i64, i64>,
-    /// The number of intact lines in the file.
-    lines: usize,
+    /// The number of entries in the intact lines of the file: one for each range of an
+    /// announcement, and one for every other line. Compaction compares it with the live ranges,
+    /// since one announcement line can hold many ranges (DESIGN-MAINTENANCE-004).
+    entries: usize,
     /// The length of the file up to the end of its last intact line. The next line goes there,
     /// which also removes a torn last line.
     valid_len: u64,
@@ -87,7 +89,7 @@ pub(crate) fn create(path: &Path, high_water: u64) -> Result<OverwriteRecord, Er
         horizon: 0,
         ranges: BTreeMap::new(),
         seq_times: BTreeMap::new(),
-        lines: 0,
+        entries: 0,
         valid_len: 0,
         file: None,
     };
@@ -173,7 +175,7 @@ impl OverwriteRecord {
     }
 
     /// Moves the horizon by age and, as a safety net, by size, and rewrites the file when it
-    /// holds many obsolete lines.
+    /// holds many obsolete entries.
     pub(crate) fn maintain(&mut self, now_millis: i64) -> Result<Maintenance, Error> {
         self.maintain_with_limit(now_millis, MAX_RANGES)
     }
@@ -212,7 +214,7 @@ impl OverwriteRecord {
             self.drop_up_to(horizon);
             horizon_raised_by_size = true;
         }
-        if self.lines > 2 * self.ranges.len() + 1024 {
+        if self.entries > 2 * self.ranges.len() + 1024 {
             self.rewrite()?;
         } else if self.horizon != old_horizon {
             self.append(&format!("horizon {}", self.horizon))?;
@@ -256,7 +258,7 @@ impl OverwriteRecord {
         if let Some(dir) = self.path.parent() {
             sync_dir(dir)?;
         }
-        self.lines = lines.len();
+        self.entries = lines.len();
         self.valid_len = content.len() as u64;
         Ok(())
     }
@@ -281,7 +283,7 @@ impl OverwriteRecord {
         match result {
             Ok(()) => {
                 self.valid_len += line.len() as u64;
-                self.lines += 1;
+                self.entries += line_entries(text);
                 Ok(())
             }
             Err(err) => {
@@ -430,7 +432,7 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<OverwriteRecord, RecordError> {
         horizon: 0,
         ranges: BTreeMap::new(),
         seq_times: BTreeMap::new(),
-        lines: intact.len(),
+        entries: intact.iter().map(|text| line_entries(text)).sum(),
         valid_len,
         file: None,
     };
@@ -440,6 +442,17 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<OverwriteRecord, RecordError> {
             .map_err(|reason| RecordError::Unreadable(format!("line {}: {reason}", index + 2)))?;
     }
     Ok(record)
+}
+
+/// The number of entries that the line `text` adds to the file: the number of ranges of an
+/// announcement (`announce <seq> <time>` and then two numbers per range), and one for every other
+/// line.
+fn line_entries(text: &str) -> usize {
+    if text.starts_with("announce ") {
+        (text.split(' ').count().saturating_sub(3) / 2).max(1)
+    } else {
+        1
+    }
 }
 
 /// The text of a line without its line ending and checksum, if the checksum matches.
@@ -757,6 +770,23 @@ mod tests {
         assert_eq!(line_count(&path), lines);
         assert_eq!(record.high_water(), 2000);
         assert_eq!(reload(&path).high_water(), 2000);
+    }
+
+    #[test]
+    fn compaction_counts_the_ranges_of_a_line_not_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        let mut record = create(&path, 100_000).unwrap();
+        let gaps: Vec<(u64, u64)> = (0..600).map(|i| (i * 20, i * 20 + 10)).collect();
+        // Five announcements of the same 600 gaps: 3000 ranges in the file, 600 of them live.
+        for time in 1..=5 {
+            record.announce(&gaps, time).unwrap();
+        }
+        assert_eq!(line_count(&path), 4 + 5);
+        record.maintain(6).unwrap();
+        // The header, sequence, horizon and high-water lines, and one line per live range.
+        assert_eq!(line_count(&path), 4 + 600);
+        assert_eq!(reload(&path).entries_after(4).len(), 600);
     }
 
     #[test]
