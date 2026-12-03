@@ -298,7 +298,9 @@ Three levels, from cheap and automatic to manual:
    recovery check finds no damage, that every live file matches its hash, and that every file of a
    committed group is complete. ext4 is mounted with `data=writeback,noauto_da_alloc`, so that it
    does not hide a missing `fsync`. A negative control without the store sync must fail. This
-   needs root and device-mapper, so it runs on a developer machine, not in `cargo test`.
+   needs root and device-mapper, so it runs on a developer machine, not in `cargo test`. A run of
+   200 iterations is recorded in
+   [`2026-12-03-julius-power-loss-loop.md`](../../performance/notes/2026-12-03-julius-power-loss-loop.md).
 
    An alternative with `dm-log-writes` was considered and rejected. It records every write and
    every flush of a run, and a replay tool restores the device to the state at any of them. That
