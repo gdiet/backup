@@ -40,7 +40,9 @@ loop="$(losetup --find --show "$state/backing.img")"
 sectors="$(blockdev --getsz "$loop")"
 # delay <dev> <offset> <read delay ms> <write dev> <write offset> <write delay ms>
 dmsetup create dfs-slow --table "0 $sectors delay $loop 0 $read_ms $loop 0 $write_ms"
-mkfs.ext4 -q -F /dev/mapper/dfs-slow
+# Without lazy init, the new file system does not keep writing its inode tables in the background
+# for minutes after the mount, which would mix into every measurement.
+mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/dfs-slow
 mkdir -p "$state/mnt"
 # shellcheck disable=SC2086
 mount $sync_opt /dev/mapper/dfs-slow "$state/mnt"

@@ -73,7 +73,8 @@ fi
 # The template.
 rm -f "$state/template.img.tmp"
 truncate -s 2G "$state/template.img.tmp"
-mkfs.ext4 -q -F "$state/template.img.tmp"
+# Without lazy init, so that no copy of the template keeps initializing in the background.
+mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$state/template.img.tmp"
 attach "$state/template.img.tmp"
 chown "$user": "$mnt"
 repo="$mnt/repo"
