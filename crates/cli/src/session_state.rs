@@ -21,6 +21,34 @@ pub(crate) fn warn_if_session_open(repo: &db::Repository) {
     }
 }
 
+/// The warnings for what building the free space found about the overwrite record
+/// (DESIGN-MAINTENANCE-004 in `docs/design/stale-backup-detection.md`), one line each.
+pub(crate) fn space_warnings(report: &db::SpaceReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(reason) = &report.record_replaced {
+        warnings.push(format!(
+            "warning: {reason}. A new overwrite record was created, so the validity of every \
+             earlier metadata backup is unknown."
+        ));
+    }
+    if report.horizon_raised_by_size {
+        warnings.push(
+            "warning: the overwrite record reached its size limit and dropped entries younger \
+             than six months. The validity of metadata backups from before that point is unknown."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// Builds the free space of a write session and prints [`space_warnings`] to stderr.
+pub(crate) fn load_free_space(repo: &db::Repository) -> Result<(), db::Error> {
+    for warning in space_warnings(&repo.load_free_space()?) {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +72,27 @@ mod tests {
                  the recovery check runs before the next ingest or read-write mount, or with dfs \
                  recovery-check."
             )
+        );
+    }
+
+    #[test]
+    fn space_warnings_name_the_consequence_for_older_backups() {
+        assert!(space_warnings(&db::SpaceReport::default()).is_empty());
+        let report = db::SpaceReport {
+            record_replaced: Some("the overwrite record is missing".to_string()),
+            horizon_raised_by_size: true,
+        };
+        assert_eq!(
+            space_warnings(&report),
+            vec![
+                "warning: the overwrite record is missing. A new overwrite record was created, \
+                 so the validity of every earlier metadata backup is unknown."
+                    .to_string(),
+                "warning: the overwrite record reached its size limit and dropped entries \
+                 younger than six months. The validity of metadata backups from before that \
+                 point is unknown."
+                    .to_string(),
+            ]
         );
     }
 }

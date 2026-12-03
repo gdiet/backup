@@ -170,8 +170,7 @@ fn try_run(
     // for it (DESIGN-STORE-006). It must not be built before the lock is held: another writer
     // could still change `chunk_extents` in between.
     if read_write {
-        repo.load_free_space()
-            .map_err(|err| format!("error: {err}"))?;
+        crate::session_state::load_free_space(&repo).map_err(|err| format!("error: {err}"))?;
     }
 
     // Linux's FUSE backend refuses to mount onto a path that does not already exist, and only

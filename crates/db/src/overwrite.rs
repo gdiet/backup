@@ -106,10 +106,6 @@ pub(crate) fn load(path: &Path) -> Result<Option<OverwriteRecord>, RecordError> 
 }
 
 impl OverwriteRecord {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(crate) fn id(&self) -> i64 {
         self.id
     }
@@ -122,10 +118,14 @@ impl OverwriteRecord {
         self.highest_seq
     }
 
+    // The backup check starts to use it in the next commit.
+    #[allow(dead_code)]
     pub(crate) fn horizon(&self) -> i64 {
         self.horizon
     }
 
+    // The backup check starts to use it in the next commit.
+    #[allow(dead_code)]
     /// Every range whose sequence number is greater than `seq`, as `(start, stop, seq)`, sorted
     /// by start.
     pub(crate) fn entries_after(&self, seq: i64) -> Vec<(u64, u64, i64)> {
@@ -549,7 +549,6 @@ mod tests {
         assert_eq!(loaded.high_water(), 4096);
         assert_eq!(loaded.highest_seq(), 0);
         assert_eq!(loaded.horizon(), 0);
-        assert_eq!(loaded.path(), path.as_path());
         assert!(loaded.entries_after(0).is_empty());
     }
 

@@ -157,6 +157,12 @@ backup must carry them.
 `chk_repository_settings_write_session` keeps the two consistent: the first chunk id is set exactly
 while the flag is.
 
+The row also holds `overwrite_counter` and `overwrite_record_id`: the highest sequence number of the
+overwrite record that this metadata state knows, and the identity of that record
+(DESIGN-MAINTENANCE-005 in [`stale-backup-detection.md`](stale-backup-detection.md)). Every group
+commit writes both. They live in the metadata because a metadata backup must carry the values of
+its own state.
+
 `cdc_target_size_bits` is `NOT NULL`: REQ-STORAGE-003 no longer offers a separate whole-file
 chunking mode, so every repository always uses content-defined chunking
 (`cdc::CdcChunker`) at its own configured `target_size_bits` - mirroring

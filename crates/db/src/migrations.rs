@@ -28,6 +28,12 @@ CREATE TABLE repository_settings (
   -- The id the first new chunk of the open write session gets. The recovery check never reads a
   -- chunk below it. NULL while no write session is open.
   session_first_chunk_id INTEGER,
+  -- DESIGN-MAINTENANCE-005 in stale-backup-detection.md: the highest sequence number of the
+  -- overwrite record that this metadata state knows. Every group commit writes it.
+  overwrite_counter      INTEGER NOT NULL DEFAULT 0,
+  -- The identity of the overwrite record that the counter belongs to. NULL until the first group
+  -- commit with a record.
+  overwrite_record_id    INTEGER,
   CONSTRAINT chk_repository_settings_id CHECK (id = 1),
   CONSTRAINT chk_repository_settings_cdc_target_size_bits CHECK (
     cdc_target_size_bits BETWEEN 6 AND 23

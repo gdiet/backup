@@ -19,11 +19,10 @@ mod lost;
 mod migration;
 mod migrations;
 mod name_cache;
-// The allocator starts to use the record in the next commit.
-#[allow(dead_code)]
 mod overwrite;
 mod session;
 mod settings;
+mod space;
 mod stats;
 mod tree;
 
@@ -40,6 +39,7 @@ pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
 pub use lost::LostEntry;
 pub use settings::RepositorySettings;
+pub use space::SpaceReport;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
 
@@ -401,10 +401,6 @@ impl From<rusqlite_migration::Error> for Error {
 struct Locked {
     conn: Connection,
     name_cache: name_cache::NameCache,
-    /// The byte store's free ranges (DESIGN-STORE-006), `None` until first needed. Built by
-    /// [`Repository::load_free_space`] or by the first reservation, and only ever shrunk after
-    /// that: it never learns about space freed later.
-    free_space: Option<allocation::FreeSpace>,
     /// How many write operations have run inside the currently open migration batch (see
     /// [`Repository::migration_begin_batch`]) - temporary, migration tool only.
     batch_ops: u64,
@@ -505,25 +501,48 @@ fn lose_group(conn: &Connection, group: &mut group::GroupState, cause: String) {
     group.failure.get_or_insert(cause);
 }
 
-/// Returns the byte store's free space (DESIGN-STORE-006), building it first if it does not exist
-/// yet. The build is preceded by a full WAL checkpoint, so that every commit which freed space is
-/// durable before any of that space can be handed out (DESIGN-DURABILITY-004 in
-/// `docs/design/durable-group-commit.md`). The checkpoint cannot run inside an open transaction, so
-/// a first build there is refused.
-fn ensure_free_space<'a>(
+/// Builds the byte store's free space and loads the overwrite record (DESIGN-STORE-006,
+/// DESIGN-MAINTENANCE-004) if that did not happen yet. Returns the report of the build, or `None`
+/// if the space existed already. The build is preceded by a full WAL checkpoint, so that every
+/// commit which freed space is durable before any of that space can be handed out
+/// (DESIGN-DURABILITY-004 in `docs/design/durable-group-commit.md`). The checkpoint cannot run
+/// inside an open transaction, so a first build there is refused. The caller holds the connection
+/// lock, which comes before the space lock.
+fn ensure_space(
     conn: &Connection,
-    free_space: &'a mut Option<allocation::FreeSpace>,
-) -> Result<&'a mut allocation::FreeSpace, Error> {
-    if free_space.is_none() {
-        if !conn.is_autocommit() {
-            return Err(Error::FreeSpaceNotLoaded);
-        }
-        connection::checkpoint_full(conn)?;
-        *free_space = Some(allocation::FreeSpace::build(conn)?);
+    space: &Mutex<Option<space::Space>>,
+    repo_root: &Path,
+) -> Result<Option<SpaceReport>, Error> {
+    let mut space = space.lock().map_err(|_| Error::Poisoned)?;
+    if space.is_some() {
+        return Ok(None);
     }
-    Ok(free_space
-        .as_mut()
-        .expect("built just above if it did not exist yet"))
+    if !conn.is_autocommit() {
+        return Err(Error::FreeSpaceNotLoaded);
+    }
+    connection::checkpoint_full(conn)?;
+    let (built, report) = space::Space::build(conn, repo_root, space::now_millis())?;
+    *space = Some(built);
+    Ok(Some(report))
+}
+
+/// Writes the overwrite record's highest sequence number and identity into the settings, inside the
+/// group that is about to commit (DESIGN-MAINTENANCE-005). Nothing without a record. The caller
+/// holds the connection lock, which comes before the space lock.
+fn write_overwrite_counter(
+    conn: &Connection,
+    space: &Mutex<Option<space::Space>>,
+) -> Result<(), Error> {
+    let space = space.lock().map_err(|_| Error::Poisoned)?;
+    let Some(space) = space.as_ref() else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE repository_settings SET overwrite_counter = ?1, overwrite_record_id = ?2 \
+         WHERE id = 1",
+        (space.record.highest_seq(), space.record.id()),
+    )?;
+    Ok(())
 }
 
 /// A handle to an existing, open repository.
@@ -538,7 +557,14 @@ fn ensure_free_space<'a>(
 #[derive(Debug)]
 pub struct Repository {
     settings: RepositorySettings,
+    /// The repository root, where the overwrite record lives (DESIGN-MAINTENANCE-004).
+    repo_root: PathBuf,
     locked: Mutex<Locked>,
+    /// The byte store's free ranges and the overwrite record, `None` until first needed. Built by
+    /// [`Repository::load_free_space`] or by the first reservation. The free ranges only ever
+    /// shrink after that: they never learn about space freed later (DESIGN-STORE-006). Locked
+    /// after `locked`, never before.
+    space: Mutex<Option<space::Space>>,
     read_only: bool,
     /// Notified whenever a group stops closing (DESIGN-DURABILITY-003), so that chunk inserts
     /// waiting in [`Self::insert_chunk`] continue.
@@ -740,9 +766,20 @@ impl Repository {
             }
             group.closing = true;
         }
+        // Every chunk of this group lies in space reserved before now. The high-water mark must
+        // cover it before the commit makes it count (DESIGN-MAINTENANCE-004).
+        let high_water = self
+            .space
+            .lock()
+            .map(|space| space.as_ref().map(|space| space.max_stop_handed_out));
         drop(locked);
 
-        let sync_result = sync();
+        let sync_result = match high_water {
+            Ok(high_water) => sync()
+                .map_err(Error::GroupSyncFailed)
+                .and_then(|()| self.raise_high_water(high_water)),
+            Err(_) => Err(Error::Poisoned),
+        };
 
         let Ok(mut locked) = self.locked.lock() else {
             // Waiting inserts must not sleep forever; they find the lock poisoned as well.
@@ -763,10 +800,16 @@ impl Repository {
             (_, Some(err)) => Err(err),
             // The flag is cleared only after the final sync succeeded, in the same commit
             // (DESIGN-DURABILITY-005).
-            (Ok(()), None) if end_session => session::clear(conn)
+            (Ok(()), None) => write_overwrite_counter(conn, &self.space)
+                .and_then(|()| {
+                    if end_session {
+                        session::clear(conn)
+                    } else {
+                        Ok(())
+                    }
+                })
                 .and_then(|()| conn.execute_batch("COMMIT").map_err(Error::from)),
-            (Ok(()), None) => conn.execute_batch("COMMIT").map_err(Error::from),
-            (Err(err), None) => Err(Error::GroupSyncFailed(err)),
+            (Err(err), None) => Err(err),
         };
         group.closing = false;
         match &result {
@@ -792,6 +835,18 @@ impl Repository {
         result
     }
 
+    /// Raises the high-water mark of the overwrite record to `mark`, holding only the space lock.
+    fn raise_high_water(&self, mark: Option<u64>) -> Result<(), Error> {
+        let Some(mark) = mark else {
+            return Ok(());
+        };
+        let mut space = self.space.lock().map_err(|_| Error::Poisoned)?;
+        match space.as_mut() {
+            Some(space) => space.record.raise_high_water(mark),
+            None => Ok(()),
+        }
+    }
+
     /// The id of the first chunk of the open write session, `None` while no write session is open
     /// (DESIGN-DURABILITY-005). The flag is set by the first commit of a write session and cleared
     /// by its regular end, so outside a running session `Some` means that the last session did not
@@ -814,16 +869,16 @@ impl Repository {
     /// would build the list itself, but not inside an open transaction, where the checkpoint cannot
     /// run. Fails with [`Error::CheckpointIncomplete`] if another connection still reads an older
     /// snapshot. A read-only repository never reserves, so this does nothing there.
-    pub fn load_free_space(&self) -> Result<(), Error> {
+    ///
+    /// It also loads the overwrite record (DESIGN-MAINTENANCE-004), or creates it in a repository
+    /// that has none yet. The report tells whether the record had to be replaced, or dropped
+    /// entries because of its size. A second call reports nothing.
+    pub fn load_free_space(&self) -> Result<SpaceReport, Error> {
         if self.read_only {
-            return Ok(());
+            return Ok(SpaceReport::default());
         }
-        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
-        let Locked {
-            conn, free_space, ..
-        } = &mut *locked;
-        ensure_free_space(conn, free_space)?;
-        Ok(())
+        let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+        Ok(ensure_space(&locked.conn, &self.space, &self.repo_root)?.unwrap_or_default())
     }
 
     /// Looks up the live entry at `path` (`/`-separated, e.g. `/a/b`; `/` itself resolves to the
@@ -1136,23 +1191,31 @@ impl Repository {
     /// the chunk with [`Self::insert_chunk`] (DESIGN-DURABILITY-001 in
     /// `docs/design/durable-group-commit.md`). Ranges that are never recorded stay unused until the
     /// session ends (DESIGN-STORE-006).
+    ///
+    /// Space below the high-water mark is announced in the overwrite record before it is returned
+    /// (DESIGN-MAINTENANCE-004). The announcement syncs the record without holding the connection
+    /// lock, so other operations continue meanwhile.
     pub fn reserve_chunk_space(&self, length: i64) -> Result<Vec<(u64, u64)>, Error> {
         if self.read_only {
             return Err(Error::ReadOnlyRepository);
         }
-        let mut locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
-        // A stopped session writes nothing more (DESIGN-DURABILITY-006), not even chunk bytes.
-        if let Some(err) = locked
-            .group
-            .as_ref()
-            .and_then(group::GroupState::stopped_error)
         {
-            return Err(err);
+            let locked = self.locked.lock().map_err(|_| Error::Poisoned)?;
+            // A stopped session writes nothing more (DESIGN-DURABILITY-006), not even chunk bytes.
+            if let Some(err) = locked
+                .group
+                .as_ref()
+                .and_then(group::GroupState::stopped_error)
+            {
+                return Err(err);
+            }
+            ensure_space(&locked.conn, &self.space, &self.repo_root)?;
         }
-        let Locked {
-            conn, free_space, ..
-        } = &mut *locked;
-        Ok(ensure_free_space(conn, free_space)?.reserve(length as u64))
+        let mut space = self.space.lock().map_err(|_| Error::Poisoned)?;
+        space
+            .as_mut()
+            .expect("ensure_space built it above, and nothing removes it")
+            .reserve(length as u64, space::now_millis())
     }
 
     /// Records a chunk whose bytes were already written to `ranges` from
@@ -1605,10 +1668,12 @@ pub fn open_repository_at(meta_dir: &Path) -> Result<Repository, Error> {
     let settings = read_settings(&conn)?;
     Ok(Repository {
         settings,
+        // The record lives next to the metadata directory, as in every repository.
+        repo_root: meta_dir.parent().map(Path::to_path_buf).unwrap_or_default(),
+        space: Mutex::new(None),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
-            free_space: None,
             batch_ops: 0,
             group: None,
         }),
@@ -1650,10 +1715,11 @@ pub fn open_repository(repo_root: &Path) -> Result<Repository, Error> {
     let settings = read_settings(&conn)?;
     Ok(Repository {
         settings,
+        repo_root: repo_root.to_path_buf(),
+        space: Mutex::new(None),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
-            free_space: None,
             batch_ops: 0,
             group: None,
         }),
@@ -1763,10 +1829,11 @@ fn finish_read_only_open(repo_root: &Path, conn: Connection) -> Result<Repositor
     let settings = read_settings(&conn)?;
     Ok(Repository {
         settings,
+        repo_root: repo_root.to_path_buf(),
+        space: Mutex::new(None),
         locked: Mutex::new(Locked {
             conn,
             name_cache: name_cache::NameCache::new(NAME_CACHE_CAPACITY),
-            free_space: None,
             batch_ops: 0,
             group: None,
         }),

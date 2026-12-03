@@ -47,6 +47,28 @@ impl FreeSpace {
         Ok(Self { gaps })
     }
 
+    /// The free gaps, ascending, without reserving anything. The last one runs to the end of the
+    /// address space.
+    pub(crate) fn gaps(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.gaps.iter().copied()
+    }
+
+    /// The `stop` of the last range that [`Self::reserve`] with `length` would hand out, without
+    /// reserving anything. 0 for a length of 0.
+    pub(crate) fn reach(&self, length: u64) -> u64 {
+        let mut remaining = length;
+        for &(start, stop) in &self.gaps {
+            if remaining == 0 {
+                break;
+            }
+            if remaining <= stop - start {
+                return start + remaining;
+            }
+            remaining -= stop - start;
+        }
+        0
+    }
+
     /// Takes `length` bytes out of the free space and returns the `(start, stop)` ranges that
     /// together cover exactly `length` bytes, in order - more than one only if no single gap was
     /// large enough on its own. Lower gaps are used before higher ones, so space freed by an
@@ -140,6 +162,20 @@ mod tests {
             reserve_from_database(&repo, 50),
             vec![(100, 110), (200, 240)]
         );
+    }
+
+    #[test]
+    fn reach_is_the_stop_of_the_last_range_a_reservation_would_hand_out() {
+        let (repo, _dir) = repo();
+        insert_extent(&repo, 1, 0, 100);
+        insert_extent(&repo, 2, 110, 200);
+        let free_space = repo
+            .with_connection(|conn, _cache| FreeSpace::build(conn))
+            .unwrap();
+        assert_eq!(free_space.reach(0), 0);
+        assert_eq!(free_space.reach(5), 105);
+        assert_eq!(free_space.reach(10), 110);
+        assert_eq!(free_space.reach(50), 240);
     }
 
     #[test]

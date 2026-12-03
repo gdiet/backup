@@ -256,8 +256,7 @@ fn try_run(
     };
     // Built now, while this run already holds the write lock (DESIGN-STORE-006): ingest reserves
     // space for almost every new chunk, so nothing is gained by waiting for the first one.
-    repo.load_free_space()
-        .map_err(|err| format!("error: {err}"))?;
+    crate::session_state::load_free_space(&repo).map_err(|err| format!("error: {err}"))?;
 
     // DESIGN-INGEST-001: refuse to start if the RAM budget cannot even hold one chunk of this
     // repository's own configured size (REQ-OPERABILITY-006), before opening the store or
