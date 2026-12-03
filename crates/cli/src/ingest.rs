@@ -191,6 +191,16 @@ impl Outcome {
         }
     }
 
+    /// A file the stop flag skipped. It gets no warning of its own: the run's summary already
+    /// says that files not yet imported were skipped, and a file whose read was cut short is as
+    /// absent from the repository as one that was never opened.
+    fn interrupted() -> Self {
+        Self {
+            interrupted: true,
+            ..Self::default()
+        }
+    }
+
     fn merge(&mut self, other: Outcome) {
         self.imported += other.imported;
         self.warnings.extend(other.warnings);
@@ -679,6 +689,11 @@ fn ingest_file_job(
     name: &str,
     reference: Option<&HashMap<String, db::Entry>>,
 ) -> Result<Outcome, String> {
+    // A directory submits all its files at once, so after a stop the pool may still hold many
+    // queued jobs. Checking here lets them finish without opening their files.
+    if ctx.stop.load(Ordering::SeqCst) {
+        return Ok(Outcome::interrupted());
+    }
     let size = metadata.len();
     let mtime_millis = match mtime_millis(metadata) {
         Ok(m) => m,
@@ -755,13 +770,9 @@ fn ingest_file_job(
                 Err(err) => Err(format!("{}: {err}", source_path.display())),
             }
         }
-        Err(SettleError::Read(err)) if err.kind() == io::ErrorKind::Interrupted => Ok(Outcome {
-            interrupted: true,
-            ..Outcome::warning(format!(
-                "{}: not imported: interrupted",
-                source_path.display()
-            ))
-        }),
+        Err(SettleError::Read(err)) if err.kind() == io::ErrorKind::Interrupted => {
+            Ok(Outcome::interrupted())
+        }
         Err(SettleError::Read(err)) => Ok(Outcome::warning(format!(
             "{}: {err}",
             source_path.display()
@@ -1257,33 +1268,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_during_a_file_read_does_not_import_that_file() {
+    fn a_file_job_that_starts_after_a_stop_skips_its_file_without_opening_it() {
         let (repo, repo_dir, source_root) = setup();
         let data_dir = db::data_dir(&repo_dir.path().join("repo"));
         repo.load_free_space().unwrap();
         let repo = Arc::new(repo);
         let file_path = source_root.path().join("a.txt");
         fs::write(&file_path, b"not empty").unwrap();
+        let metadata = fs::metadata(&file_path).unwrap();
+        // Opening the file would now fail with a warning, so a quiet result shows it was not
+        // opened.
+        fs::remove_file(&file_path).unwrap();
         let stop = Arc::new(AtomicBool::new(true));
         let ctx = pool_ctx(&repo, store::ByteStore::new(data_dir, false), &stop);
 
-        let outcome = ingest_file_job(
-            &ctx,
-            &file_path,
-            &fs::metadata(&file_path).unwrap(),
-            0,
-            "a.txt",
-            None,
-        )
-        .expect("an interrupted read is not a backend failure");
+        let outcome = ingest_file_job(&ctx, &file_path, &metadata, 0, "a.txt", None)
+            .expect("a skipped file is not a backend failure");
 
         assert_eq!(outcome.imported, 0);
-        assert_eq!(outcome.warnings.len(), 1);
-        assert!(
-            outcome.warnings[0].ends_with("not imported: interrupted"),
-            "got: {:?}",
-            outcome.warnings
-        );
+        assert!(outcome.warnings.is_empty(), "got: {:?}", outcome.warnings);
+        assert!(outcome.interrupted);
         assert!(repo.resolve_path("/a.txt").unwrap().is_none());
     }
 

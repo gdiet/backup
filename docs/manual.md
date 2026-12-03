@@ -42,7 +42,8 @@ written data is stored, the import stops as well, and the command lists the file
 not yet confirmed as not imported. Files imported before that stay in the repository.
 
 Ctrl+C stops an import cleanly. A file whose import has not finished is not imported. Every file
-imported before stays, and the command ends with exit code 130, on Windows as well. A Ctrl+C after
+imported before stays, and the command ends with exit code 130, on Windows as well. The command
+reports how many files it imported, but it does not list the skipped files one by one. A Ctrl+C after
 the last file was imported changes nothing, and the command ends as a success. A Ctrl+C during the
 recovery check before an import stops the check, which then runs again before the next write
 session, and nothing is imported. A second Ctrl+C stops at once. It releases the write lock, so
