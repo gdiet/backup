@@ -85,3 +85,18 @@ Finding 8, the manual check on Linux (WSL, `kill -INT` and `kill -TERM`): one si
 130. That check found that the second signal left the write lock file behind, fixed in `3b034fd7`
 and confirmed by a second run. The manual check on Windows in a real console is still open. Move
 this file to `done/` once it has passed.
+
+## Done
+
+2026-12-03, the manual check on Windows, run by the developer in a real PowerShell console with
+the release build of `80403f6a`:
+
+- One Ctrl+C during `dfs ingest`: the run printed the "stopping" notice, imported the finished
+  files, listed the skipped ones as warnings and ended with exit 130. No lock file was left, and
+  `dfs stats` reported "write session: none open".
+- Two Ctrl+C: the run ended at once with exit 130, and no lock file was left.
+- The following `dfs recovery-check` reported that no check was due. This is correct, because the
+  second Ctrl+C came before the session's first group commit, which is what sets the flag. A due
+  check after Ctrl+C on Windows was therefore not exercised. The Linux check covered it, and
+  `recovery-check` releases the lock through the same immediate-stop path that the two-Ctrl+C
+  ingest run confirmed here.
