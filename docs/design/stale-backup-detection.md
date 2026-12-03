@@ -278,7 +278,10 @@ The check of a backup with counter value c:
 
 1. If the record is missing or unreadable, or the backup names another record identity, the answer
    is **unknown**. A backup that names no identity was taken before the record existed.
-2. If c is lower than the horizon H, the answer is **unknown**.
+2. If c is lower than the horizon H, the answer is **unknown**. If c is greater than the record's
+   highest sequence number, the record was put back to an older copy of itself, and the answer is
+   **unknown** as well. A write session replaces such a record, because it would hand out sequence
+   numbers again that the metadata already counts as known.
 3. Otherwise, the check intersects the backup's `chunk_extents` with the record's entries whose
    sequence number is greater than c. Both are sorted by position, so this is one merge pass.
 4. No overlap: **valid**. Otherwise: **invalid**, and the overlapping extents lead to the affected

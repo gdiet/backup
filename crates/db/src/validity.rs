@@ -48,6 +48,9 @@ pub enum UnknownReason {
     OtherRecord,
     /// The backup is older than what the overwrite record still covers (six months).
     BeforeHorizon,
+    /// The overwrite record is an older copy of itself: the backup knows sequence numbers that
+    /// the record does not.
+    OlderRecord,
 }
 
 impl fmt::Display for UnknownReason {
@@ -65,6 +68,9 @@ impl fmt::Display for UnknownReason {
                 f,
                 "the backup is older than what the overwrite record still covers"
             ),
+            UnknownReason::OlderRecord => {
+                write!(f, "the overwrite record is older than the backup")
+            }
         }
     }
 }
@@ -139,6 +145,11 @@ pub(crate) fn check_connection(
     )?;
     if record_id != Some(record.id()) {
         return unknown(UnknownReason::OtherRecord);
+    }
+    // A record put back to an older copy would hand out sequence numbers that this backup already
+    // counts as known, and miss their overwrites.
+    if counter > record.highest_seq() {
+        return unknown(UnknownReason::OlderRecord);
     }
     if counter < record.horizon() {
         return unknown(UnknownReason::BeforeHorizon);
@@ -487,6 +498,51 @@ mod tests {
         let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
         assert_eq!(report.validity, Validity::Unknown(UnknownReason::NoRecord));
         assert!(report.placeholders.is_empty());
+    }
+
+    /// A backup whose counter is 1, then the record put back to an older copy of itself, with the
+    /// same identity and the highest sequence number 0.
+    fn a_record_older_than_the_backup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, repo_root, _, _, a_entry) = two_files_and_a_backup();
+        let old_record = fs::read(repo_root.join(RECORD_FILE)).unwrap();
+        purge(&repo_root, a_entry);
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let later_dir = dir.path().join("later");
+        fs::create_dir(&later_dir).unwrap();
+        let later = backup(&repo_root, &later_dir);
+        fs::write(repo_root.join(RECORD_FILE), old_record).unwrap();
+        (dir, repo_root, later)
+    }
+
+    #[test]
+    fn a_backup_newer_than_the_record_is_unknown() {
+        let (_dir, repo_root, later) = a_record_older_than_the_backup();
+        assert_eq!(
+            check_backup(&repo_root, &later).unwrap().validity,
+            Validity::Unknown(UnknownReason::OlderRecord)
+        );
+    }
+
+    #[test]
+    fn a_write_session_replaces_a_record_older_than_the_metadata() {
+        let (_dir, repo_root, _) = a_record_older_than_the_backup();
+        let old_id = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap()
+            .id();
+        let repo = open_repository(&repo_root).unwrap();
+        let report = repo.load_free_space().unwrap();
+        assert_eq!(
+            report.record_replaced.as_deref(),
+            Some("the overwrite record is older than the metadata")
+        );
+        drop(repo);
+        let record = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap();
+        assert_ne!(record.id(), old_id);
     }
 
     #[test]

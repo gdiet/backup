@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use crate::Error;
 use crate::allocation::FreeSpace;
@@ -53,14 +53,11 @@ impl Space {
         now_millis: i64,
     ) -> Result<(Space, SpaceReport), Error> {
         let free = FreeSpace::build(conn)?;
-        let known_id: Option<i64> = conn
-            .query_row(
-                "SELECT overwrite_record_id FROM repository_settings WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+        let (known_id, counter): (Option<i64>, i64) = conn.query_row(
+            "SELECT overwrite_record_id, overwrite_counter FROM repository_settings WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let highest_stop: i64 = conn.query_row(
             "SELECT COALESCE(MAX(stop), 0) FROM chunk_extents",
             [],
@@ -71,6 +68,13 @@ impl Space {
         let mut report = SpaceReport::default();
         let loaded = overwrite::load(&path);
         let mut record = match (loaded, known_id) {
+            // An older copy of the record would hand out sequence numbers again that the metadata
+            // already counts as known.
+            (Ok(Some(record)), Some(id)) if record.id() == id && counter > record.highest_seq() => {
+                report.record_replaced =
+                    Some("the overwrite record is older than the metadata".to_string());
+                replace(&path, highest_stop, now_millis)?
+            }
             (Ok(Some(record)), Some(id)) if record.id() == id => record,
             // The record of a first session that ended before any group commit.
             (Ok(Some(record)), None) => record,

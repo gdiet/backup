@@ -178,9 +178,10 @@ moving it.
 - `invalid`: some files resolve to overwritten data. The command prints how many, and lists up to
   20 of their paths.
 - `unknown`: the record cannot tell. This happens when the repository has no record, when the
-  record is unreadable, when the backup was taken before the current record was created, or when
-  the backup is older than what the record still covers. The record covers the last six months,
-  unless it reached its size limit (see below).
+  record is unreadable, when the backup was taken before the current record was created, when the
+  backup is older than what the record still covers, or when the record was put back to an older
+  copy of itself. The record covers the last six months, unless it reached its size limit (see
+  below).
 
 A second line notes whether the backup records an open write session. The command exits with 0
 for a valid backup and with 1 otherwise.
@@ -196,8 +197,8 @@ for a valid backup and with 1 otherwise.
   (see "Potentially dangerous options" below).
 
 The restore prints the answer of the check. A write session prints a warning when it has to
-replace the record, because the file is missing, damaged, or belongs to another repository state.
-The replaced file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup
+replace the record, because the file is missing, damaged, belongs to another repository state, or
+is an older copy of itself. The replaced file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup
 is then unknown. A write session also warns when the record reached its size limit and dropped
 entries younger than six months.
 
