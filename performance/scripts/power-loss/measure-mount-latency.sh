@@ -11,10 +11,10 @@
 # A writer copies one file of N MiB (default 200) into the mount and then waits, so that the group
 # ends by the idle bound with one long sync. A prober runs every 50 ms a lookup of a new name, a
 # mkdir and a directory listing on the mount, and logs the latency of each. A monitor logs every
-# 50 ms the number of writes in flight on the slow device, which marks the sync windows. --dfs
-# measures another build of dfs.
+# 50 ms the sectors written to the slow device, which marks the write windows. --dfs measures
+# another build of dfs.
 #
-# Prints the sync windows and the slowest operations inside and outside them. The raw logs are in
+# Prints the write windows and the slowest operations inside and outside them. The raw logs are in
 # .local/power-loss/latency/.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -73,12 +73,13 @@ for _ in $(seq 1 100); do
 done
 as_user mountpoint -q "$lat_mnt" || die "the mount did not come up, see $out/mount.log"
 as_user mkdir "$lat_mnt/probe"
-
-# The monitor: time in ms, and writes in flight (field 9 of the block device statistics).
+# The monitor: time in microseconds, and the sectors written so far (field 7 of the block device
+# statistics). Writes in flight (field 9) do not show the waiting: the bandwidth cap of the cgroup
+# holds the requests back before they reach the device.
 (
   while true; do
     read -r -a fields < "/sys/block/$dm/stat"
-    echo "${EPOCHREALTIME/./} ${fields[8]}"
+    echo "${EPOCHREALTIME/./} ${fields[6]}"
     sleep 0.05
   done
 ) > "$out/monitor.log" &
@@ -114,13 +115,15 @@ prober_pid=""; monitor_pid=""
 as_user fusermount3 -u "$lat_mnt"
 wait "$mount_pid" || true
 
-# Sync windows: runs of monitor samples with writes in flight, closed by the next sample without.
+# Write windows: runs of monitor samples in which the device wrote, closed by the first sample in
+# which it did not. They hold the store sync, and also the writeback during the copy.
 awk '
-  $2 > 0 && start == "" { start = $1 }
-  $2 == 0 && start != "" { print start, $1; start = "" }
+  NR > 1 && $2 > prev && start == "" { start = t }
+  NR > 1 && $2 == prev && start != "" { print start, $1; start = "" }
+  { prev = $2; t = $1 }
   END { if (start != "") print start, $1 }
 ' "$out/monitor.log" > "$out/windows.log"
-echo "sync windows (s): $(awk '{ printf "%.1f ", ($2 - $1) / 1e6 }' "$out/windows.log")"
+echo "write windows (s): $(awk '{ printf "%.1f ", ($2 - $1) / 1e6 }' "$out/windows.log")"
 awk '
   NR == FNR { ws[NR] = $1; we[NR] = $2; n = NR; next }
   {
@@ -134,7 +137,7 @@ awk '
   }
   END {
     split("x lookup mkdir ls", name)
-    printf "probes: %d, inside sync windows: %d\n", probes, probes_in
+    printf "probes: %d, inside write windows: %d\n", probes, probes_in
     for (op = 2; op <= 4; op++)
       printf "%-6s max inside: %7.1f ms, max outside: %7.1f ms\n", name[op],
         max_in[op] / 1000, max_out[op] / 1000
