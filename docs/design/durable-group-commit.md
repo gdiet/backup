@@ -45,7 +45,9 @@ every commit syncs the write-ahead log (DESIGN-METADATA-003 in
 [`metadata-storage.md`](metadata-storage.md)). Group commits are rare, so this costs one sync of a
 small file per group. The alternative `synchronous = NORMAL` was considered and rejected. With it, a
 commit becomes durable only at the next checkpoint. A power loss then loses every group since that
-checkpoint, which is often the whole session, and not only the open group.
+checkpoint, which is often the whole session, and not only the open group. On an emulated slow
+device, `FULL` made ingests of 4 to 5 s about 0.4 s slower, a fixed cost per commit
+([`2026-12-03-julius-mount-latency-during-sync.md`](../../performance/notes/2026-12-03-julius-mount-latency-during-sync.md)).
 
 An abrupt termination loses the open group. Its bytes were written into space that the committed
 metadata still knows as free, so they cost nothing and are overwritten later. The repository after
@@ -98,7 +100,7 @@ shorter amount or time bound should therefore only be chosen after measuring it 
 The idle bound does not cost throughput, because it only applies when nothing is being written.
 
 ## DESIGN-DURABILITY-003: A sync never blocks the database connection
-Status: decided
+Status: implemented
 
 A sync can take several seconds on a hard disk with a write cache. The measurements showed single
 syncs of seven to ten seconds. A mount must stay responsive during that time.
@@ -133,7 +135,16 @@ This is not an error: the job links to the existing chunk. The space it reserved
 the session ends, like any reservation of a failed transaction under DESIGN-STORE-006.
 
 **Acceptance criterion for the mount:** on a USB hard disk with a write cache, no metadata
-operation of a mount client waits for a running sync. This is measured with the implementation.
+operation of a mount client waits for a running sync. On an emulated slow device, with 50 ms per
+write request and 20 MB/s, the criterion holds: during a store sync of about 11 s, no lookup,
+`mkdir` or listing took longer than 116 ms
+([`2026-12-03-julius-mount-latency-during-sync.md`](../../performance/notes/2026-12-03-julius-mount-latency-during-sync.md)).
+
+The commit of phase 2 is not free. Under `synchronous = FULL` (DESIGN-DURABILITY-001), it syncs
+the write-ahead log while it holds the lock. A metadata operation that arrives then waits for that
+sync, about 200 ms once per group on the emulated device. That was measured with no other writes
+queued at the device. Writes that a settle job queues during the commit can make the log sync wait
+behind them.
 
 ### Alternative considered and rejected: holding the connection during the sync
 
