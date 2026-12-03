@@ -87,7 +87,9 @@ The measurements behind the design are in
      [`done/session-flag-review-deferred-findings.md`](done/session-flag-review-deferred-findings.md).
      A failed chunk write still aborts an ingest, as REQ-INGEST-004 requires;
      DESIGN-DURABILITY-006 says so now.
-  4. **Plan 3 (implemented, final review pending):** DESIGN-MAINTENANCE-004 to -006: the overwrite
+  4. **Plan 3 (done):** DESIGN-MAINTENANCE-004 to -006: the overwrite
      record, `dfs db-check-backup`, and the validity check of `dfs db-restore` with placeholders.
-     Commits `9a9ad84a` onwards.
+     Commits `9a9ad84a` to `c7be1784`, including the fixes of the final review. Its deferred
+     findings are in
+     [`backup-validity-review-deferred-findings.md`](backup-validity-review-deferred-findings.md).
   5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.
