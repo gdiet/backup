@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# The power-loss loop. Run as root after prepare.sh; the workload and the checks run as the user.
+#
+#   wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name> \
+#     --iterations N [--workload ingest|mount|both] [--seed S]
+#
+# Each iteration starts a workload on a fresh copy of the template image, cuts the power at a random
+# moment (dm-flakey drops every write from then on), remounts the file system as it was on the
+# device at that moment, and runs check.sh on it. A calibration run per workload comes first: it
+# runs without a power loss, measures the duration that the random moment is drawn from, and checks
+# that check.sh passes on an undisturbed state.
+#
+# Results go to .local/power-loss/results.tsv, one line per iteration, and the output of each
+# iteration to logs/, which holds only the last run. The image of a failed iteration is kept as failed-<n>.img, at most 3.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=common.sh
+. "$here/common.sh"
+
+user=""; iterations=""; workload=both; seed=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user) user="$2"; shift 2 ;;
+    --iterations) iterations="$2"; shift 2 ;;
+    --workload) workload="$2"; shift 2 ;;
+    --seed) seed="$2"; shift 2 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+[ -n "$user" ] || die "--user <name> is required"
+[ -n "$iterations" ] || die "--iterations N is required"
+case "$workload" in ingest | mount | both) ;; *) die "unknown workload: $workload" ;; esac
+require_root
+[ -f "$state/template.img" ] || die "no template image: run prepare.sh first"
+trap detach EXIT
+
+logs="$state/logs"
+mkdir -p "$logs"
+chown "$user": "$logs"
+rm -f "$logs"/*.log
+results="$state/results.tsv"
+[ -f "$results" ] || printf 'iteration\tworkload\tseed\tdelay_ms\tduration_ms\tfinished\tresult\n' \
+  > "$results"
+image="$state/iteration.img"
+RANDOM="$seed"
+
+now_ms() { date +%s%3N; }
+
+# Starts the workload $1 as the user on a fresh copy of the template, in a session of its own, so
+# that one kill reaches every process of it. Sets workload_pid.
+start_workload() {
+  cp --sparse=always "$state/template.img" "$image"
+  rm -f "$state/committed.txt"
+  attach "$image"
+  case "$1" in
+    ingest) ( exec_as_user setsid "$here/workload.sh" ingest "$mnt/repo" "$state/src/b" \
+      "$state/committed.txt" ) > "$2" 2>&1 & ;;
+    mount) ( exec_as_user setsid "$here/workload.sh" mount "$mnt/repo" "$state/src/b" \
+      "$state/committed.txt" "$fuse_mnt" ) > "$2" 2>&1 & ;;
+  esac
+  workload_pid=$!
+}
+
+# Runs check.sh on the mounted repository; its output goes to $1.
+check() {
+  as_user "$here/check.sh" "$mnt/repo" "$state" >> "$1" 2>&1
+}
+
+# Detaches, and keeps the image of a failed iteration $1 if fewer than 3 are kept.
+finish_image() {
+  detach
+  if [ "$2" = fail ] && [ "$(find "$state" -maxdepth 1 -name 'failed-*.img' | wc -l)" -lt 3 ]; then
+    mv "$image" "$state/failed-$1.img"
+  else
+    rm -f "$image"
+  fi
+}
+
+modes=()
+case "$workload" in
+  both) modes=(ingest mount) ;;
+  *) modes=("$workload") ;;
+esac
+
+declare -A duration
+for mode in "${modes[@]}"; do
+  log="$logs/calibration-$mode.log"
+  start=$(now_ms)
+  start_workload "$mode" "$log"
+  wait "$workload_pid" || die "the calibration run of $mode failed, see $log"
+  duration[$mode]=$(( $(now_ms) - start ))
+  # Remount, as after a power loss, so that the check sees what reached the device.
+  umount "$mnt"
+  mount -o "$ext4_opts" "/dev/mapper/$flakey" "$mnt"
+  if check "$log"; then result=pass; else result=fail; fi
+  printf 'calibration\t%s\t%s\t-\t%s\t-\t%s\n' "$mode" "$seed" "${duration[$mode]}" "$result" \
+    >> "$results"
+  finish_image "calibration-$mode" "$result"
+  [ "$result" = pass ] || die "check.sh fails without a power loss, see $log"
+  echo "calibration $mode: ${duration[$mode]} ms, check passes"
+done
+
+passed=0; failed=0
+for n in $(seq 1 "$iterations"); do
+  mode="${modes[$(( (n - 1) % ${#modes[@]} ))]}"
+  log="$logs/iteration-$n.log"
+  delay_ms=$(( (RANDOM * 32768 + RANDOM) % ${duration[$mode]} ))
+  start_workload "$mode" "$log"
+  sleep "$(printf '%d.%03d' $((delay_ms / 1000)) $((delay_ms % 1000)))"
+  if kill -0 "$workload_pid" 2> /dev/null; then finished=no; else finished=yes; fi
+  # The power loss. The workload stops first, so that its list of committed files is the list at
+  # the moment of the power loss: switching the table takes long enough for a session to end in
+  # between, and that end would never reach the device. Then writes stop reaching the device, and
+  # every process of the workload dies.
+  kill -STOP -- "-$workload_pid" 2> /dev/null || true
+  cp "$state/committed.txt" "$state/committed.at-loss" 2> /dev/null \
+    || : > "$state/committed.at-loss"
+  drop_writes
+  kill -KILL -- "-$workload_pid" 2> /dev/null || true
+  wait "$workload_pid" 2> /dev/null || true
+  mv "$state/committed.at-loss" "$state/committed.txt"
+  unmount_fuse
+  umount "$mnt" || umount -l "$mnt"
+  allow_writes
+  mount -o "$ext4_opts" "/dev/mapper/$flakey" "$mnt"
+  echo "--- check after a power loss at $delay_ms ms ---" >> "$log"
+  if check "$log"; then
+    result=pass; passed=$((passed + 1))
+  else
+    result=fail; failed=$((failed + 1))
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$mode" "$seed" "$delay_ms" "${duration[$mode]}" \
+    "$finished" "$result" >> "$results"
+  finish_image "$n" "$result"
+  echo "iteration $n/$iterations ($mode, power loss at $delay_ms ms): $result"
+done
+echo "passed: $passed, failed: $failed"
+[ "$failed" -eq 0 ]

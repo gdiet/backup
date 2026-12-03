@@ -1,0 +1,13 @@
+diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
+index eb007a0e..16fe4170 100644
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -179,6 +179,8 @@ impl ByteStore {
+     /// failed, now or earlier: a failed flush is never retried, because on Linux a failed `fsync`
+     /// can drop the dirty pages, so a retry may report success for data that is lost.
+     pub fn sync(&self) -> io::Result<()> {
++        // Negative control of the power-loss loop: no store data is ever flushed.
++        return Ok(());
+         let mut flush_state = self.flush_state.lock().expect(FLUSH_LOCK);
+         // One statement, so that the list guard is dropped here, before any flush.
+         let files = std::mem::take(&mut *self.dirty.lock().expect(LIST_LOCK));

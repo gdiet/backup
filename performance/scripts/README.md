@@ -105,6 +105,10 @@ command inside a cgroup with a bandwidth or IOPS limit, as set by `setup.sh --wb
 of the first experiment with these scripts are in
 `../notes/2026-10-07-ingest-commit-batching-on-throttled-device.md`.
 
+`power-loss/` - not a measurement, but the power-loss loop of DESIGN-DURABILITY-007: random power
+losses during an ingest or a mount on a `dm-flakey` device, each followed by a check of the
+repository. Needs root. See `power-loss/README.md`.
+
 `location: db-direct` - there is no script here - it is a Rust benchmark instead, since
 `db-direct` means calling `db::Repository`'s methods directly, not shelling out to anything. See
 `../../crates/db/examples/db_bench.rs` (directory creation only so far, since `db::Repository` has

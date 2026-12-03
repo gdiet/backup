@@ -1,0 +1,117 @@
+# Power-Loss Loop
+
+Level 2 of DESIGN-DURABILITY-007 in
+[`../../../docs/design/durable-group-commit.md`](../../../docs/design/durable-group-commit.md): a
+power loss at a random moment of a write session, many times in a row, each followed by a check of
+the repository that the power loss left on the device.
+
+## Requirements
+
+- Linux with the device-mapper target `dm-flakey`, `losetup`, `dmsetup`, `mkfs.ext4`,
+  `fusermount3`, `setpriv`, `setsid`, `findmnt` and `openssl`. WSL2 qualifies.
+- Root for the device setup. Every `dfs` call, the workload and the checks run as a normal user,
+  given with `--user`. That user owns the checkout and has the Rust toolchain in
+  `~/.cargo/bin`.
+
+## Usage
+
+From a WSL2 shell, or with `sudo` on Linux instead of `wsl.exe -d Debian -u root --`:
+
+```
+wsl.exe -d Debian -u root -- performance/scripts/power-loss/prepare.sh --user <name>
+wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name> --iterations 200
+```
+
+- `prepare.sh --user <name> [--source-mb N]` builds the release `dfs` and generates the sources
+  `src/a` and `src/b` (N MiB each, default 300) and `src/small` (1 MiB). Sizes and contents are
+  deterministic. It then builds `template.img`: a 2 GiB ext4 image with a repository that holds
+  `/a`, of which every second file is deleted and reclaimed. The free space of the template
+  therefore has many gaps, and every workload reuses freed space. A second run keeps the sources
+  and rebuilds the template.
+- `run.sh --user <name> --iterations N [--workload ingest|mount|both] [--seed S]` runs the loop.
+  `both` (the default) alternates the two workloads. The seed fixes the sequence of power-loss
+  moments.
+- `DFS_REPO_ROOT=<checkout>` makes the scripts of one checkout use the build and the state of
+  another, for example the scripts of a Windows checkout under `/mnt/c` with a WSL clone.
+
+State lives in the git-excluded `.local/power-loss` of the checkout, about 3 GB:
+`results.tsv` with one line per iteration of every run, `logs/` with the output of each iteration of
+the last run, and the image of a failed iteration as `failed-<n>.img`, at most 3.
+
+## How an iteration works
+
+The file system is ext4 on a loop device behind a `dm-flakey` target. ext4 is mounted with
+`data=writeback,noauto_da_alloc`. Both options make ext4 stricter: `data=writeback` drops the
+ordering of file data before metadata, and `noauto_da_alloc` drops the implicit flush on rename
+and truncate. Together they keep ext4 from hiding a missing `fsync`.
+
+Each iteration copies the template and starts a workload that writes `src/b` as `/b`:
+
+- `ingest` runs one `dfs ingest` per top-level directory of `src/b`, four sessions in a row. Power
+  losses therefore also hit the start and the end of a session.
+- `mount` mounts the repository read-write and copies the files in three bursts with pauses of
+  10 s, longer than the idle bound of a group (DESIGN-DURABILITY-002). Then it unmounts.
+
+The workload appends every file of `/b` to `committed.txt` as soon as the file is in a committed
+group. That file lies outside the device under test.
+
+After a random delay between 0 and the duration of an undisturbed run, the power fails. The
+workload stops, `committed.txt` is taken as it is at that moment, and the `dm-flakey` table
+switches to `drop_writes`: every later write is reported as done but never reaches the device.
+Then the workload is killed, the file system is unmounted, writes are allowed again, and the file
+system is mounted again, which replays its journal. What the device holds then is what a power
+loss at that moment leaves behind.
+
+A calibration run per workload comes first. It measures the duration that the delays are drawn
+from, and it checks that `check.sh` passes without a power loss.
+
+## What `check.sh` checks
+
+1. A write lock that the killed process left behind is removed with `dfs unlock`.
+2. `dfs recovery-check` finds no damage.
+3. `dfs damage-events` lists no damage.
+4. `dfs restore --verify` of `/a` and `/b` succeeds: every live file matches its stored hash.
+5. Every file that the template kept in `/a` equals its source, and `/a` holds no other file. Every
+   file in `/b` equals its source or is empty: a mount commits a new file before its content, and
+   the content can be lost with the open group.
+6. Every file in `committed.txt` exists in `/b` and equals its source: a power loss loses at most
+   the open group (DESIGN-DURABILITY-001).
+7. A follow-up `dfs ingest` succeeds and does not replace the overwrite record.
+8. The template's metadata backup is still `valid` for `dfs db-check-backup`.
+
+## Negative control
+
+`no-store-sync.patch` turns `ByteStore::sync()` into a no-op. The loop must then fail: a group is
+committed while its bytes are still only in the page cache, and the power loss drops them.
+
+```
+git apply performance/scripts/power-loss/no-store-sync.patch
+cargo build --release -p cli
+wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name> \
+  --iterations 50 --workload ingest
+git checkout -- crates/store/src/lib.rs
+```
+
+On julius, 47 of 50 iterations fail; the 3 that pass lose power before the first session commits.
+The failures come from `restore --verify` (check 4) and from the committed files (check 6). The
+recovery check (check 2) finds nothing, as designed: it reads only the session that the power loss
+interrupted (DESIGN-DURABILITY-005), and with the sync removed the damage lies in the sessions that
+ended before it. The negative control therefore shows that the loop detects a missing sync, not
+that the recovery check does.
+
+## What the loop shows, and what it does not
+
+It shows that the order of store sync, commit and reuse of freed space holds under the `fsync`
+contract of Linux, on a file system that is configured not to hide a missing `fsync`. It also
+covers the start and the end of a session, the WAL checkpoint and the overwrite record.
+
+It does not show:
+
+- **Windows and NTFS.** `dm-flakey` needs Linux, and no NTFS driver with write support is part of
+  the WSL2 kernel. The unplug tests of DESIGN-DURABILITY-007 cover Windows.
+- **Devices that ignore flushes.** `dm-flakey` keeps every write that reached it before the power
+  loss, flushed or not. A real device can lose writes from its own cache. The recovery check
+  covers that case (DESIGN-DURABILITY-005).
+- **Every possible moment.** The moments are random, not exhaustive. An alternative that replays
+  every write and every flush of a run (`dm-log-writes`) was considered and rejected; see
+  DESIGN-DURABILITY-007.

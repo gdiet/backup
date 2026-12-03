@@ -277,13 +277,21 @@ Three levels, from cheap and automatic to manual:
 1. **Unit and integration tests** in `cargo test`: the order of bytes, row and commit; the closing
    phase; the checkpoint before the free space is built; a failed write and a failed sync, with a
    fault-injecting store; the session flag and the recovery check.
-2. **Power-loss simulation on Linux** with the device-mapper target `dm-log-writes`. It records
-   every write and every flush of a test run on a loop device. A replay tool can then restore the
-   device to the state at any flush or any write, which is exactly what a power loss at that moment
-   leaves behind. After each replayed point, the test opens the repository and checks that it is
-   consistent and that every referenced chunk matches its hash. This needs root and device-mapper,
-   so it runs on a developer machine, not in `cargo test`. The scripts belong next to the existing
-   slow-disk scripts in `performance/scripts/slow-disk/`.
+2. **Power-loss simulation on Linux** with the device-mapper target `dm-flakey`, in
+   `performance/scripts/power-loss/`. A loop runs an ingest or a mount on ext4 over a loop device,
+   switches the target to dropping every write at a random moment, and remounts. What the device
+   holds then is what a power loss at that moment leaves behind. The test then checks that the
+   recovery check finds no damage, that every live file matches its hash, and that every file of a
+   committed group is complete. ext4 is mounted with `data=writeback,noauto_da_alloc`, so that it
+   does not hide a missing `fsync`. A negative control without the store sync must fail. This
+   needs root and device-mapper, so it runs on a developer machine, not in `cargo test`.
+
+   An alternative with `dm-log-writes` was considered and rejected. It records every write and
+   every flush of a run, and a replay tool restores the device to the state at any of them. That
+   covers every moment instead of random ones, and it also loses writes that were not flushed.
+   But the target is not part of the WSL2 kernel. Using it would need a custom kernel, rebuilt on
+   every kernel update. Random moments over many iterations find the same class of ordering
+   error, as long as the negative control shows that the loop detects it.
 3. **Unplug tests on real devices** on Windows: a USB stick and a USB hard disk with each removal
    policy, unplugged during an ingest and during a mount. These are manual and confirm that real
    devices honour flushes.
