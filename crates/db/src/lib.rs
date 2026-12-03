@@ -538,9 +538,10 @@ fn ensure_space(
     if built.load(Ordering::Acquire) {
         return Ok(None);
     }
-    // Only the first build gets here. It runs under the connection lock: a write session builds
-    // the space through `Repository::load_free_space` before any reservation exists, so no
-    // announcement can be running yet.
+    // Only the first build gets here. It runs under the connection lock, and so do the syncs of the
+    // record that it may need: creating, raising, compacting. A write session builds the space
+    // through `Repository::load_free_space` when it starts, before it serves any client or
+    // reserves anything, so nothing waits for those syncs and no announcement can be running yet.
     let mut space = space.lock().map_err(|_| Error::Poisoned)?;
     if space.is_some() {
         return Ok(None);

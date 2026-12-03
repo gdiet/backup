@@ -8,7 +8,7 @@ for the developer's decision.
 decided
 **Opened**: 2026-12-03, by a native Windows session (Desktop app)
 **Context**: commits `9a9ad84a..c7be1784` on `crash-recovery-requirements`;
-[`../docs/design/stale-backup-detection.md`](../docs/design/stale-backup-detection.md)
+[`../../docs/design/stale-backup-detection.md`](../../docs/design/stale-backup-detection.md)
 
 The reviewer's verdict was "Ready to merge: with fixes". Its Important findings 1 (the connection
 lock waits for an announcement sync under concurrent reservations) and 3 (compaction counts lines,
@@ -104,3 +104,22 @@ decision.
 - **Task 2 #11 (record with NULL id used as is):** I agree for the first-session crash. It is also
   the path through which Important 2 launders a restored NULL-id backup, so revisit it together
   with that fix.
+
+## Outcome
+
+**Decision (developer, 2026-12-03):** fix every Minor finding now. Done by the same native Windows
+session, each with a test that failed first or, for finding 5, that fails when the code it pins is
+removed:
+
+1. `7c864ebf`: every restore writes the current record's identity and highest sequence number into
+   the copy. A backup taken right after a restore is valid. The restore report no longer ends in an
+   empty list when only deleted entries were affected.
+2. `635ce025`: the restore also replaces the live files of contents that an earlier check marked
+   but kept in the tree, and records them as findings of the restore check.
+3. `bcb15eea`: a backup whose counter exceeds the record's highest sequence number answers
+   "unknown" (the record is older than the backup), and a write session replaces such a record.
+4. `358da4ab`: a damaged complete line followed by a torn one makes the record unreadable.
+5. `432ebf19`: a new test pins the `sequence` line through a rewrite. The old test's comment now
+   says that the horizon line carries the number there.
+7. The comment in `ensure_space` explains why the first build and its syncs may run under the
+   connection lock: a write session builds the space when it starts, before it serves anyone.
