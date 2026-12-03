@@ -490,6 +490,36 @@ mod tests {
     }
 
     #[test]
+    fn restore_replaces_a_file_whose_content_was_already_marked_damaged() {
+        let (dir, repo_root) = new_repo();
+        let mut a = (0, 0);
+        session(&repo_root, |repo| {
+            a = add_file(repo, "a.txt", 100, 0xA0);
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        // A verification found /a.txt damaged and kept it in the tree.
+        open_repository(&repo_root)
+            .unwrap()
+            .record_damage(&[a.0], crate::DamageCheck::Verification, 150, 0)
+            .unwrap();
+        let backup_path = backup(&repo_root, dir.path());
+        purge(&repo_root, a.1);
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+
+        let report = crate::restore_metadata(&repo_root, &backup_path, &options(1, false)).unwrap();
+        assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.resolve_path("/a.txt").unwrap().unwrap().size, 0);
+        let events = repo.damage_events().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.found_by, crate::DamageCheck::RestoreValidity);
+        assert_eq!(last.action, crate::DamageAction::ReplacedByPlaceholder);
+        assert_eq!(last.path.as_deref(), Some("/a.txt"));
+    }
+
+    #[test]
     fn a_backup_taken_right_after_restoring_an_invalid_backup_is_valid() {
         let (dir, repo_root, backup_path) = an_invalid_backup();
         crate::restore_metadata(&repo_root, &backup_path, &options(1, false)).unwrap();

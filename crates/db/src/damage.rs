@@ -241,13 +241,58 @@ pub(crate) fn record_damage(
             });
         }
     }
-    // Events without a path sort last.
+    store_events(conn, &mut events)?;
+    Ok(events)
+}
+
+/// Replaces every live file that uses one of `content_ids` by a placeholder with the content
+/// `empty_content_id`, and records it as a finding of `found_by`, which must be a check that
+/// replaces live files. This covers contents that an earlier check marked damaged but kept in the
+/// tree: [`record_damage`] records nothing for them again. Returns this call's events, ordered by
+/// path. Runs inside the caller's transaction.
+pub(crate) fn replace_live_files_of(
+    conn: &Connection,
+    cache: &mut NameCache,
+    content_ids: &[i64],
+    found_by: DamageCheck,
+    time_millis: i64,
+    empty_content_id: i64,
+) -> Result<Vec<DamageEvent>, Error> {
+    debug_assert!(found_by.replaces_live_files());
+    require_empty_content(conn, empty_content_id)?;
+    let mut events = Vec::new();
+    let mut live_files = conn.prepare(
+        "SELECT id FROM tree_entries WHERE content_id = ?1 AND deleted_at IS NULL ORDER BY id",
+    )?;
+    for &content_id in content_ids {
+        let entries: Vec<i64> = live_files
+            .query_map(params![content_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for entry_id in entries {
+            let path = tree::full_path(conn, entry_id)?;
+            tree::replace_with_placeholder(conn, cache, entry_id, time_millis, empty_content_id)?;
+            events.push(DamageEvent {
+                time_millis,
+                found_by,
+                action: DamageAction::ReplacedByPlaceholder,
+                path: Some(path),
+                content_id,
+            });
+        }
+    }
+    store_events(conn, &mut events)?;
+    Ok(events)
+}
+
+/// Sorts `events` by path, events without a path last, and inserts them into the table of damage
+/// events.
+fn store_events(conn: &Connection, events: &mut [DamageEvent]) -> Result<(), Error> {
     events.sort_by(|a, b| (a.path.is_none(), &a.path).cmp(&(b.path.is_none(), &b.path)));
     let mut insert = conn.prepare(
         "INSERT INTO damage_events (time, found_by, action, path, content_id) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for event in &events {
+    for event in events.iter() {
         insert.execute(params![
             event.time_millis,
             event.found_by as i64,
@@ -256,7 +301,7 @@ pub(crate) fn record_damage(
             event.content_id
         ])?;
     }
-    Ok(events)
+    Ok(())
 }
 
 /// Fails unless `content_id` names a content of length 0 with an intact hash.

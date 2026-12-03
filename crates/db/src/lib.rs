@@ -2089,8 +2089,8 @@ fn prepare_restore_copy(
         }
         Validity::Invalid {
             chunk_ids,
+            content_ids,
             live_paths,
-            ..
         } => {
             if live_paths.len() > options.max_affected_files {
                 return Err(Error::BackupInvalid {
@@ -2102,7 +2102,7 @@ fn prepare_restore_copy(
                 content::find_or_create_content(&tx, 0, &options.empty_content_hash, &[])?;
             // The copy has no other user, so a small cache of its own is enough.
             let mut cache = name_cache::NameCache::new(16);
-            let events = damage::record_damage(
+            let mut events = damage::record_damage(
                 &tx,
                 &mut cache,
                 chunk_ids,
@@ -2110,12 +2110,23 @@ fn prepare_restore_copy(
                 options.time_millis,
                 empty_content_id,
             )?;
+            // A content that an earlier check marked but kept in the tree is not marked again, so
+            // its live files are replaced here (DESIGN-MAINTENANCE-006).
+            events.extend(damage::replace_live_files_of(
+                &tx,
+                &mut cache,
+                content_ids,
+                DamageCheck::RestoreValidity,
+                options.time_millis,
+                empty_content_id,
+            )?);
             tx.commit()?;
             placeholders = events
                 .into_iter()
                 .filter(|event| event.action == DamageAction::ReplacedByPlaceholder)
                 .filter_map(|event| event.path)
                 .collect();
+            placeholders.sort();
         }
     }
     // The copy now accounts for every overwrite the record knows: a valid backup references none
