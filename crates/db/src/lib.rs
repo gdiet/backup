@@ -25,6 +25,7 @@ mod settings;
 mod space;
 mod stats;
 mod tree;
+mod validity;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,7 @@ pub use settings::RepositorySettings;
 pub use space::SpaceReport;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
+pub use validity::{BackupCheck, UnknownReason, Validity, check_backup};
 
 // Repository on-disk layout - DESIGN-REPOSITORY-001 in
 // docs/design/repository-layout.md.

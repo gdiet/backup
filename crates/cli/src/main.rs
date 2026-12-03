@@ -4,6 +4,7 @@ mod create_repo;
 mod damage_events;
 mod dangerous_option;
 mod db_backup;
+mod db_check_backup;
 mod db_compact;
 mod db_restore;
 mod dedup_fs;
@@ -387,6 +388,17 @@ enum Commands {
         #[command(flatten)]
         read_only_medium: ReadOnlyMediumArgs,
     },
+    // REQ-MAINTENANCE-009.
+    /// Checks whether a metadata backup still matches the stored data. Exits with 1 unless the
+    /// backup is valid.
+    DbCheckBackup {
+        /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
+        /// executable.
+        #[arg(long)]
+        repository: Option<PathBuf>,
+        /// The backup file to check (produced by `dfs db-backup`).
+        backup: PathBuf,
+    },
     // REQ-MAINTENANCE-002.
     /// Restores a repository's metadata from a prior `db-backup` file, wholesale-replacing the
     /// live metadata store.
@@ -755,6 +767,11 @@ fn main() {
                 time_millis,
                 read_only_medium.assume_read_only_medium,
             );
+        }
+        Commands::DbCheckBackup { repository, backup } => {
+            let (repository, default_path_used) = resolve_repo_path(repository);
+            usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
+            db_check_backup::run(&repository, default_path_used, &backup);
         }
         Commands::DbRestore { repository, backup } => {
             let (repository, default_path_used) = resolve_repo_path(repository);

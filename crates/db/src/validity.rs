@@ -1,0 +1,375 @@
+//! The validity check of a metadata backup (DESIGN-MAINTENANCE-005 in
+//! `docs/design/stale-backup-detection.md`).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::overwrite::{self, OverwriteRecord, RECORD_FILE, RecordError};
+use crate::{Error, read_settings, session};
+
+/// The result of [`check_backup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupCheck {
+    pub validity: Validity,
+    /// Whether the backup records an open write session, so it was not taken from a cleanly ended
+    /// repository (DESIGN-DURABILITY-005).
+    pub session_open: bool,
+}
+
+/// Whether the data that a metadata backup references is still in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Validity {
+    /// Nothing that the backup references was overwritten since it was taken.
+    Valid,
+    /// Space that the backup references was handed out again since it was taken.
+    Invalid {
+        /// The chunks of the backup whose extents overlap overwritten space, ascending.
+        chunk_ids: Vec<i64>,
+        /// The contents of the backup that use one of these chunks, ascending.
+        content_ids: Vec<i64>,
+        /// The paths of the live files of the backup that have one of these contents, sorted.
+        live_paths: Vec<String>,
+    },
+    /// The repository cannot tell. This is an answer for the whole backup.
+    Unknown(UnknownReason),
+}
+
+/// Why the validity of a backup is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownReason {
+    /// The repository has no overwrite record.
+    NoRecord,
+    /// The overwrite record cannot be read, for the given reason.
+    UnreadableRecord(String),
+    /// The backup was taken before the current overwrite record existed.
+    OtherRecord,
+    /// The backup is older than what the overwrite record still covers (six months).
+    BeforeHorizon,
+}
+
+impl fmt::Display for UnknownReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnknownReason::NoRecord => write!(f, "the repository has no overwrite record"),
+            UnknownReason::UnreadableRecord(reason) => {
+                write!(f, "the overwrite record is unreadable: {reason}")
+            }
+            UnknownReason::OtherRecord => write!(
+                f,
+                "the backup was taken before the current overwrite record was created"
+            ),
+            UnknownReason::BeforeHorizon => write!(
+                f,
+                "the backup is older than what the overwrite record still covers"
+            ),
+        }
+    }
+}
+
+/// Checks the metadata backup at `backup_path` against the overwrite record of the repository at
+/// `repo_root`. Reads only, and needs no lock.
+pub fn check_backup(repo_root: &Path, backup_path: &Path) -> Result<BackupCheck, Error> {
+    let invalid_backup = || Error::InvalidBackup(backup_path.to_path_buf());
+    let conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| invalid_backup())?;
+    read_settings(&conn).map_err(|_| invalid_backup())?;
+    let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
+        Ok(record) => record,
+        Err(RecordError::Unreadable(reason)) => {
+            return Ok(BackupCheck {
+                validity: Validity::Unknown(UnknownReason::UnreadableRecord(reason)),
+                session_open: session::first_chunk_id(&conn)?.is_some(),
+            });
+        }
+        Err(RecordError::Io(err)) => return Err(err.into()),
+    };
+    check_connection(&conn, record.as_ref())
+}
+
+/// The check of [`check_backup`] on an open connection to the backup.
+pub(crate) fn check_connection(
+    conn: &Connection,
+    record: Option<&OverwriteRecord>,
+) -> Result<BackupCheck, Error> {
+    let session_open = session::first_chunk_id(conn)?.is_some();
+    let unknown = |reason| {
+        Ok(BackupCheck {
+            validity: Validity::Unknown(reason),
+            session_open,
+        })
+    };
+    let Some(record) = record else {
+        return unknown(UnknownReason::NoRecord);
+    };
+    let (counter, record_id): (i64, Option<i64>) = conn.query_row(
+        "SELECT overwrite_counter, overwrite_record_id FROM repository_settings WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if record_id != Some(record.id()) {
+        return unknown(UnknownReason::OtherRecord);
+    }
+    if counter < record.horizon() {
+        return unknown(UnknownReason::BeforeHorizon);
+    }
+    let overwritten = record.entries_after(counter);
+    // Both lists are sorted by start, so one merge pass finds every overlap. The extents are
+    // disjoint, and so are the entries.
+    let mut statement = conn.prepare(
+        "SELECT e.chunk_id, e.start, e.stop FROM chunk_extents e \
+         WHERE EXISTS (SELECT 1 FROM content_chunks c WHERE c.chunk_id = e.chunk_id) \
+         ORDER BY e.start",
+    )?;
+    let mut extents = statement.query([])?;
+    let mut chunk_ids = BTreeSet::new();
+    let mut entry = 0;
+    while let Some(row) = extents.next()? {
+        let chunk_id: i64 = row.get(0)?;
+        let start = row.get::<_, i64>(1)? as u64;
+        let stop = row.get::<_, i64>(2)? as u64;
+        while entry < overwritten.len() && overwritten[entry].1 <= start {
+            entry += 1;
+        }
+        if entry < overwritten.len() && overwritten[entry].0 < stop {
+            chunk_ids.insert(chunk_id);
+        }
+    }
+    if chunk_ids.is_empty() {
+        return Ok(BackupCheck {
+            validity: Validity::Valid,
+            session_open,
+        });
+    }
+    let mut content_ids = BTreeSet::new();
+    let mut contents_of_chunk =
+        conn.prepare("SELECT content_id FROM content_chunks WHERE chunk_id = ?1")?;
+    for chunk_id in &chunk_ids {
+        for content_id in contents_of_chunk.query_map([chunk_id], |row| row.get::<_, i64>(0))? {
+            content_ids.insert(content_id?);
+        }
+    }
+    let mut live_paths = Vec::new();
+    let mut files_of_content =
+        conn.prepare("SELECT id FROM tree_entries WHERE content_id = ?1 AND deleted_at IS NULL")?;
+    for content_id in &content_ids {
+        for id in files_of_content.query_map([content_id], |row| row.get::<_, i64>(0))? {
+            live_paths.push(crate::tree::full_path(conn, id?)?);
+        }
+    }
+    live_paths.sort();
+    Ok(BackupCheck {
+        validity: Validity::Invalid {
+            chunk_ids: chunk_ids.into_iter().collect(),
+            content_ids: content_ids.into_iter().collect(),
+            live_paths,
+        },
+        session_open,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::overwrite::{self, PERIOD_MILLIS, RECORD_FILE};
+    use crate::{Repository, RepositorySettings, init_repository, open_repository};
+
+    fn new_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
+        (dir, repo_root)
+    }
+
+    /// Stores a file `/<name>` of `length` bytes as one new chunk. Returns the chunk id and the
+    /// file's entry id.
+    fn add_file(repo: &Repository, name: &str, length: i64, fill: u8) -> (i64, i64) {
+        let (chunk, _) = crate::test_chunk(repo, length, &[fill; 20]).unwrap();
+        let content = repo
+            .find_or_create_content(length, &[fill ^ 0xFF; 20], &[chunk])
+            .unwrap();
+        let entry = repo.settle_file(0, name, 100, content).unwrap();
+        (chunk, entry)
+    }
+
+    /// Runs `f` as one write session that ends regularly.
+    fn session(repo_root: &Path, f: impl FnOnce(&Repository)) {
+        let repo = open_repository(repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        f(&repo);
+        repo.end_session(|| Ok(())).unwrap();
+    }
+
+    fn backup(repo_root: &Path, dir: &Path) -> PathBuf {
+        let path = dir.join("backup.sqlite3");
+        open_repository(repo_root)
+            .unwrap()
+            .backup_metadata(&path)
+            .unwrap();
+        path
+    }
+
+    /// `/a.txt` at 0..100 and `/b.txt` at 100..150, written in one session, then a backup.
+    fn two_files_and_a_backup() -> (tempfile::TempDir, PathBuf, PathBuf, i64, i64) {
+        let (dir, repo_root) = new_repo();
+        let mut ids = (0, 0);
+        session(&repo_root, |repo| {
+            ids = add_file(repo, "a.txt", 100, 0xA0);
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        let backup = backup(&repo_root, dir.path());
+        (dir, repo_root, backup, ids.0, ids.1)
+    }
+
+    fn purge(repo_root: &Path, entry: i64) {
+        let repo = open_repository(repo_root).unwrap();
+        repo.unlink_file(entry, 200).unwrap();
+        repo.purge_deleted_entry(entry, false).unwrap();
+    }
+
+    #[test]
+    fn a_backup_is_valid_while_freed_space_was_not_reused() {
+        let (_dir, repo_root, backup, _, a_entry) = two_files_and_a_backup();
+        purge(&repo_root, a_entry);
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(check.validity, Validity::Valid);
+        assert!(!check.session_open);
+    }
+
+    #[test]
+    fn a_backup_is_invalid_once_space_it_references_was_reused() {
+        let (_dir, repo_root, backup, a_chunk, a_entry) = two_files_and_a_backup();
+        purge(&repo_root, a_entry);
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let check = check_backup(&repo_root, &backup).unwrap();
+        let Validity::Invalid {
+            chunk_ids,
+            content_ids,
+            live_paths,
+        } = check.validity
+        else {
+            panic!("expected invalid, got {:?}", check.validity);
+        };
+        assert_eq!(chunk_ids, vec![a_chunk]);
+        assert_eq!(content_ids.len(), 1);
+        assert_eq!(live_paths, vec!["/a.txt".to_string()]);
+    }
+
+    #[test]
+    fn the_check_ignores_chunks_that_no_content_links() {
+        let (dir, repo_root) = new_repo();
+        session(&repo_root, |repo| {
+            // Stored but never linked, as after a failed import.
+            crate::test_chunk(repo, 100, &[0x55; 20]).unwrap();
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        let backup = backup(&repo_root, dir.path());
+        {
+            let repo = open_repository(&repo_root).unwrap();
+            repo.reclaim(1_000, 0, false).unwrap();
+        }
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 100, 0xC0);
+        });
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(check.validity, Validity::Valid);
+    }
+
+    #[test]
+    fn a_repository_without_a_record_answers_unknown() {
+        let (dir, repo_root) = new_repo();
+        let backup = backup(&repo_root, dir.path());
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(check.validity, Validity::Unknown(UnknownReason::NoRecord));
+    }
+
+    #[test]
+    fn a_backup_without_a_record_identity_is_unknown() {
+        let (dir, repo_root) = new_repo();
+        let backup = backup(&repo_root, dir.path());
+        session(&repo_root, |repo| {
+            add_file(repo, "a.txt", 10, 0xA0);
+        });
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(
+            check.validity,
+            Validity::Unknown(UnknownReason::OtherRecord)
+        );
+    }
+
+    #[test]
+    fn a_backup_from_a_replaced_record_is_unknown() {
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |_| {});
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(
+            check.validity,
+            Validity::Unknown(UnknownReason::OtherRecord)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_answers_unknown() {
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        fs::write(repo_root.join(RECORD_FILE), "garbage\n").unwrap();
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert!(matches!(
+            check.validity,
+            Validity::Unknown(UnknownReason::UnreadableRecord(_))
+        ));
+    }
+
+    #[test]
+    fn a_backup_below_the_horizon_is_unknown() {
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        let path = repo_root.join(RECORD_FILE);
+        let mut record = overwrite::load(&path).unwrap().unwrap();
+        record.announce(&[(1000, 2000)], 0).unwrap();
+        record.maintain(PERIOD_MILLIS + 1).unwrap();
+        assert_eq!(record.horizon(), 1);
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert_eq!(
+            check.validity,
+            Validity::Unknown(UnknownReason::BeforeHorizon)
+        );
+    }
+
+    #[test]
+    fn the_check_reports_the_open_write_session_of_the_backup() {
+        let (dir, repo_root) = new_repo();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.load_free_space().unwrap();
+        repo.begin_groups().unwrap();
+        add_file(&repo, "a.txt", 10, 0xA0);
+        repo.end_group(|| Ok(())).unwrap();
+        let backup = dir.path().join("backup.sqlite3");
+        // Taken by another process while the session is running.
+        crate::open_repository_read_only(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup)
+            .unwrap();
+        let check = check_backup(&repo_root, &backup).unwrap();
+        assert!(check.session_open);
+        assert_eq!(check.validity, Validity::Valid);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_backup_is_refused() {
+        let (dir, repo_root) = new_repo();
+        let not_a_backup = dir.path().join("not-a-backup");
+        fs::write(&not_a_backup, "no database").unwrap();
+        assert!(matches!(
+            check_backup(&repo_root, &not_a_backup),
+            Err(crate::Error::InvalidBackup(_))
+        ));
+    }
+}

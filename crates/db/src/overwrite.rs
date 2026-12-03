@@ -118,14 +118,10 @@ impl OverwriteRecord {
         self.highest_seq
     }
 
-    // The backup check starts to use it in the next commit.
-    #[allow(dead_code)]
     pub(crate) fn horizon(&self) -> i64 {
         self.horizon
     }
 
-    // The backup check starts to use it in the next commit.
-    #[allow(dead_code)]
     /// Every range whose sequence number is greater than `seq`, as `(start, stop, seq)`, sorted
     /// by start.
     pub(crate) fn entries_after(&self, seq: i64) -> Vec<(u64, u64, i64)> {
