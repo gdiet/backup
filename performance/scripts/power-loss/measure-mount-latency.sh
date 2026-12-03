@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Measures how long metadata operations on a read-write mount take while the device is busy with
-# writes and while a group ends (DESIGN-DURABILITY-003). Run as root, after `slow-disk/setup.sh --write-ms 50 --wbps
-# 20000000`; the mount, the writer and the prober run as the given user. The bandwidth cap matters:
+# writes and while a group ends (DESIGN-DURABILITY-003). Run as root, after
+# `slow-disk/setup.sh --write-ms 50 --wbps 20000000`; the mount, the writer and the prober run as
+# the given user. The bandwidth cap matters:
 # dm-delay delays each request, but runs them in parallel, so without the cap a sync of 200 MiB
 # takes well under a second.
 #
