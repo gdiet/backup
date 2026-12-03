@@ -11,11 +11,11 @@
 # A writer copies one file of N MiB (default 200) into the mount and then waits, so that the group
 # ends by the idle bound with one long sync. A prober runs every 50 ms a lookup of a new name, a
 # mkdir and a directory listing on the mount, and logs the latency of each. A monitor logs every
-# 50 ms the sectors written to the slow device, which marks the write windows. --dfs measures
+# 50 ms the sectors written to the slow device, which marks the store sync. --dfs measures
 # another build of dfs.
 #
-# Prints the write windows and the slowest operations inside and outside them. The raw logs are in
-# .local/power-loss/latency/.
+# Prints the seconds in which the device was busy, and the slowest operations inside and outside
+# them. The raw logs are in .local/power-loss/latency/.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
@@ -115,20 +115,21 @@ prober_pid=""; monitor_pid=""
 as_user fusermount3 -u "$lat_mnt"
 wait "$mount_pid" || true
 
-# Write windows: runs of monitor samples in which the device wrote, closed by the first sample in
-# which it did not. They hold the store sync, and also the writeback during the copy.
-awk '
-  NR > 1 && $2 > prev && start == "" { start = t }
-  NR > 1 && $2 == prev && start != "" { print start, $1; start = "" }
-  { prev = $2; t = $1 }
-  END { if (start != "") print start, $1 }
-' "$out/monitor.log" > "$out/windows.log"
-echo "write windows (s): $(awk '{ printf "%.1f ", ($2 - $1) / 1e6 }' "$out/windows.log")"
-awk '
-  NR == FNR { ws[NR] = $1; we[NR] = $2; n = NR; next }
+# The evaluation works in whole seconds from the first monitor sample. A second in which the device
+# wrote at least 5 MiB is busy: the store sync then writes at the bandwidth cap. The probes write a
+# steady 2 MiB/s or so of their own (log and journal), which stays below that bound. A probe belongs
+# to the second in which it started.
+t0="$(head -1 "$out/monitor.log" | cut -d' ' -f1)"
+awk -v t0="$t0" '
+  NR == FNR {
+    s = int(($1 - t0) / 1e6)
+    if (FNR > 1) mib[s] += ($2 - prev) / 2048
+    prev = $2
+    next
+  }
   {
-    inside = 0
-    for (k = 1; k <= n; k++) if ($1 < we[k] && $1 + $2 + $3 + $4 > ws[k]) inside = 1
+    s = int(($1 - t0) / 1e6)
+    inside = mib[s] >= 5
     for (op = 2; op <= 4; op++) {
       if (inside) { if ($op > max_in[op]) max_in[op] = $op }
       else if ($op > max_out[op]) max_out[op] = $op
@@ -136,10 +137,16 @@ awk '
     probes++; if (inside) probes_in++
   }
   END {
+    for (s in mib) if (mib[s] >= 5) {
+      busy++
+      if (first == "" || s + 0 < first) first = s + 0
+      if (s + 0 > last) last = s + 0
+    }
+    printf "busy seconds: %d, from %d s to %d s\n", busy, first, last
     split("x lookup mkdir ls", name)
-    printf "probes: %d, inside write windows: %d\n", probes, probes_in
+    printf "probes: %d, inside busy seconds: %d\n", probes, probes_in
     for (op = 2; op <= 4; op++)
       printf "%-6s max inside: %7.1f ms, max outside: %7.1f ms\n", name[op],
         max_in[op] / 1000, max_out[op] / 1000
   }
-' "$out/windows.log" "$out/prober.log"
+' "$out/monitor.log" "$out/prober.log"
