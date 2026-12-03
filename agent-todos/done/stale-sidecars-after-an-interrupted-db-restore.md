@@ -24,3 +24,21 @@ ignores it. Check that empirically first. If it does not, possible fixes to comp
 - Remove the sidecar files before the rename. That loses committed changes of the replaced
   database if the process ends before the rename, which a user who stops the restore does not
   expect.
+
+## Decision
+
+2026-12-03, by the developer: do it.
+
+## Done
+
+2026-12-03, by a native Windows session (Desktop app). A throwaway probe confirmed the gap: SQLite
+applied the stale `-wal` file of the replaced database to the restored one without any error, and
+`PRAGMA integrity_check` still reported `ok`. The restored database then held a table and a row
+that the backup did not have. With a `PRAGMA wal_checkpoint(TRUNCATE)` of the live database before
+the rename, the leftover `-wal` file was empty, and the restored database held only the backup's
+content.
+
+`restore_metadata` now calls `checkpoint_before_replacing` before the rename, best effort, so an
+unreadable live database is still replaced. Tests in `crates/db/src/lib.rs`:
+`checkpointing_before_a_restore_leaves_no_frames_in_the_wal`, which failed before the change, and
+`checkpointing_before_a_restore_ignores_an_unreadable_database`.

@@ -1881,7 +1881,9 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// (REQ-TREE-006-style atomicity - a failure partway through never leaves a half-written database
 /// in place), then removes any leftover `-wal`/`-shm` sidecar files next to it: those belong to the
 /// database file that was just replaced, and replaying their frames against the newly-restored file
-/// instead would corrupt it. REQ-MAINTENANCE-004's read-only-unblocked guarantee does not hold
+/// instead would corrupt it. Before the rename, the live database is checkpointed, so that sidecar
+/// files left behind by an end of the process between the rename and their removal hold no frames.
+/// REQ-MAINTENANCE-004's read-only-unblocked guarantee does not hold
 /// through this replace step - a concurrent read may fail or see an inconsistent result while it is
 /// in progress, an accepted, documented limitation (REQ-MAINTENANCE-002's own text).
 pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreReport, Error> {
@@ -1919,6 +1921,7 @@ pub fn restore_metadata(repo_root: &Path, backup_path: &Path) -> Result<RestoreR
             return Err(err);
         }
     };
+    checkpoint_before_replacing(&db_path);
     fs::rename(&temp_path, &db_path)?;
 
     let mut wal_name = db_path.clone().into_os_string();
@@ -1950,6 +1953,19 @@ fn free_unlinked_chunks_of(path: &Path) -> Result<u64, Error> {
     let bytes = content::delete_unlinked_chunks(&tx)?;
     tx.commit()?;
     Ok(bytes)
+}
+
+/// Moves every frame of the `-wal` file of the database at `db_path` into the database file and
+/// truncates the `-wal` file, best effort.
+// SQLite does not check that a `-wal` file belongs to the database file next to it. A process that
+// ends between the rename and the removal of the old sidecar files would otherwise leave frames of
+// the replaced database, which the next open applies to the restored one. With the frames moved
+// into the old database file first, such a leftover `-wal` file is empty and inert. A database that
+// cannot be opened is skipped: the restore must also work over an unreadable live database.
+fn checkpoint_before_replacing(db_path: &Path) {
+    if let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
 }
 
 /// Removes the database file at `path` and its `-wal`/`-shm` sidecar files, ignoring failures.
@@ -2738,6 +2754,56 @@ mod tests {
             repo.resolve_path("/after-backup").unwrap().is_none(),
             "an entry created after the backup was taken must not survive the restore"
         );
+    }
+
+    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    #[test]
+    fn checkpointing_before_a_restore_leaves_no_frames_in_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch("CREATE TABLE t(x TEXT); INSERT INTO t VALUES('in the wal');")
+            .unwrap();
+        // An abrupt end: the sidecar files stay with their frames.
+        let saved_wal = fs::read(sidecar(&db_path, "-wal")).unwrap();
+        let saved_shm = fs::read(sidecar(&db_path, "-shm")).unwrap();
+        drop(conn);
+        fs::write(sidecar(&db_path, "-wal"), &saved_wal).unwrap();
+        fs::write(sidecar(&db_path, "-shm"), &saved_shm).unwrap();
+
+        checkpoint_before_replacing(&db_path);
+
+        let wal_bytes = fs::metadata(sidecar(&db_path, "-wal")).map_or(0, |meta| meta.len());
+        assert_eq!(
+            wal_bytes, 0,
+            "a -wal file left next to the restored database stays inert"
+        );
+        // The database file alone now holds what the WAL held.
+        let alone = dir.path().join("alone.sqlite3");
+        fs::copy(&db_path, &alone).unwrap();
+        let row: String = Connection::open(&alone)
+            .unwrap()
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(row, "in the wal");
+    }
+
+    #[test]
+    fn checkpointing_before_a_restore_ignores_an_unreadable_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live.sqlite3");
+        fs::write(&db_path, b"not a database").unwrap();
+
+        checkpoint_before_replacing(&db_path);
+
+        assert_eq!(fs::read(&db_path).unwrap(), b"not a database");
     }
 
     /// A repository root whose `data/` exists, as the Scala migration tool finds it.
