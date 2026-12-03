@@ -48,6 +48,10 @@ chown "$owner": "$state/mnt"
 
 if [ -n "$wbps$iops" ]; then
   majmin="$(dmsetup info -c --noheadings -o major,minor dfs-slow | tr -s ' :' ':' | sed 's/^://')"
+  # io.max needs the io controller in the child cgroups of the root. Enabling it lasts until the
+  # next boot; `echo -io` into the same file turns it off again.
+  grep -qw io /sys/fs/cgroup/cgroup.subtree_control \
+    || echo +io > /sys/fs/cgroup/cgroup.subtree_control
   mkdir -p /sys/fs/cgroup/dfs-slow
   limits="$majmin"
   [ -n "$wbps" ] && limits="$limits wbps=$wbps"

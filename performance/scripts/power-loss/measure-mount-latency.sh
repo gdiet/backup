@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Measures how long metadata operations on a read-write mount take while a group ends with a long
-# store sync (DESIGN-DURABILITY-003). Run as root, after `slow-disk/setup.sh --write-ms 50`; the
-# mount, the writer and the prober run as the given user.
+# store sync (DESIGN-DURABILITY-003). Run as root, after `slow-disk/setup.sh --write-ms 50 --wbps
+# 20000000`; the mount, the writer and the prober run as the given user. The bandwidth cap matters:
+# dm-delay delays each request, but runs them in parallel, so without the cap a sync of 200 MiB
+# takes well under a second.
 #
 #   wsl.exe -d Debian -u root -- performance/scripts/power-loss/measure-mount-latency.sh \
 #     --user <name> [--mb N] [--dfs PATH]
@@ -31,7 +33,7 @@ done
 [ -n "$user" ] || die "--user <name> is required"
 require_root
 slow="$root/.local/slow-disk/mnt"
-mountpoint -q "$slow" || die "no slow device at $slow: run slow-disk/setup.sh --write-ms 50 first"
+mountpoint -q "$slow" || die "no slow device at $slow: run slow-disk/setup.sh first"
 dm="dm-$(dmsetup info -c --noheadings -o minor dfs-slow | tr -d ' ')"
 [ -r "/sys/block/$dm/stat" ] || die "no statistics for $dm"
 
@@ -58,7 +60,12 @@ trap cleanup EXIT
 rm -rf "$repo"
 as_user "$dfs" create-repo --repository "$repo" > /dev/null
 as_user mkdir -p "$lat_mnt"
-as_user "$dfs" mount --repository "$repo" --read-write "$lat_mnt" > "$out/mount.log" 2>&1 &
+# The mount runs in the cgroup of the slow device, if setup.sh made one, so that its bandwidth cap
+# applies to the writes of the mount.
+(
+  if [ -d /sys/fs/cgroup/dfs-slow ]; then echo "$BASHPID" > /sys/fs/cgroup/dfs-slow/cgroup.procs; fi
+  exec_as_user "$dfs" mount --repository "$repo" --read-write "$lat_mnt"
+) > "$out/mount.log" 2>&1 &
 mount_pid=$!
 for _ in $(seq 1 100); do
   as_user mountpoint -q "$lat_mnt" && break
@@ -77,8 +84,9 @@ as_user mkdir "$lat_mnt/probe"
 ) > "$out/monitor.log" &
 monitor_pid=$!
 
-# The prober: start time and the latency of each operation, all in microseconds.
-as_user bash -c '
+# The prober: start time and the latency of each operation, all in microseconds. exec_as_user keeps
+# its pid, so that kill below reaches the loop itself.
+(exec_as_user bash -c '
   dir="$1"; i=0
   while true; do
     i=$((i + 1))
@@ -92,7 +100,7 @@ as_user bash -c '
     echo "$t0 $((t1 - t0)) $((t2 - t1)) $((t3 - t2))"
     sleep 0.05
   done
-' prober "$lat_mnt/probe" > "$out/prober.log" &
+' prober "$lat_mnt/probe") > "$out/prober.log" 2> "$out/prober.err" &
 prober_pid=$!
 
 # The writer: a quiet start, one burst, then long enough for the idle bound and the sync.

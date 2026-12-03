@@ -2,7 +2,7 @@
 # Ingest A/B on the throttled device. Usage:
 #   measure.sh <files> <bytes-per-file> <runs> [outer]
 # "outer" sets DFS_EXPERIMENT_OUTER_TX (one transaction around the whole ingest); without it, the
-# default per-operation commits are measured. The "outer" mode needs the experiment patch from
+# default group commits are measured. The "outer" mode needs the experiment patch from
 # experiment-outer-transaction.patch in this directory. The source tree lives
 # in $SRC_BASE (default /tmp/dfs-slow-src), the repository on the throttled device under
 # <repository root>/.local/slow-disk/mnt. Prints seconds for ingest, seconds including a final
@@ -38,7 +38,10 @@ for run in $(seq 1 "$runs"); do
   sync
   t2=$(date +%s.%N)
   w1=$(stat_field 5); s1=$(stat_field 7)
-  printf '%s run %d: ingest %.2fs, with sync %.2fs, device writes %d, %.1f MiB\n' \
-    "$mode" "$run" "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t0" | bc)" "$((w1 - w0))" "$(echo "($s1 - $s0) / 2048" | bc -l)"
+  awk -v m="$mode" -v r="$run" -v t0="$t0" -v t1="$t1" -v t2="$t2" -v w=$((w1 - w0)) \
+    -v s=$((s1 - s0)) 'BEGIN {
+      printf "%s run %d: ingest %.2fs, with sync %.2fs, device writes %d, %.1f MiB\n",
+        m, r, t1 - t0, t2 - t0, w, s / 2048
+    }'
   rm -rf "$repo"
 done
