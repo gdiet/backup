@@ -11,7 +11,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 state="$root/.local/slow-disk"
-dfs="$root/target/release/dfs"
+# DFS_BIN measures another build of dfs, for example one with an experimental change.
+dfs="${DFS_BIN:-$root/target/release/dfs}"
 maxsec="${MAXSEC:-90}"  # abort a single ingest after this many seconds
 files="$1"; size="$2"; runs="$3"; mode="${4:-default}"
 src="${SRC_BASE:-/tmp/dfs-slow-src}/f$files-b$size"
