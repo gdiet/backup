@@ -40,6 +40,13 @@ operating system writes its caches in. The write-ahead log may reach the device 
 data files. The guarantee does not depend on that order, because the commit record itself is only
 written after `sync()` has returned.
 
+The commit itself is durable when it returns. The write connection uses `synchronous = FULL`, so
+every commit syncs the write-ahead log (DESIGN-METADATA-003 in
+[`metadata-storage.md`](metadata-storage.md)). Group commits are rare, so this costs one sync of a
+small file per group. The alternative `synchronous = NORMAL` was considered and rejected. With it, a
+commit becomes durable only at the next checkpoint. A power loss then loses every group since that
+checkpoint, which is often the whole session, and not only the open group.
+
 An abrupt termination loses the open group. Its bytes were written into space that the committed
 metadata still knows as free, so they cost nothing and are overwritten later. The repository after
 the termination is the state of the last committed group (REQ-RELIABILITY-001).
@@ -143,17 +150,17 @@ cache, because the first sync can take long enough for hundreds of megabytes to 
 ## DESIGN-DURABILITY-004: Freed space is durable before it is reused
 Status: implemented
 
-A purge or reclaim frees byte ranges in a commit. With `synchronous = NORMAL`, a commit becomes
-durable at the next WAL checkpoint, not at commit time. A later session could therefore reuse freed
-ranges, write new bytes there and sync them, while the commit that freed them is still only in the
-operating system's cache. A power loss would then bring the old chunks back with overwritten bytes,
-and nothing would detect it.
+A purge or reclaim frees byte ranges in a commit. If a later session reused freed ranges and wrote
+new bytes there while the commit that freed them was still only in the operating system's cache, a
+power loss would bring the old chunks back with overwritten bytes, and nothing would detect it.
 
-Every write session therefore runs `PRAGMA wal_checkpoint(FULL)` after acquiring the write lock
-and before it builds its free space (DESIGN-STORE-006). With `synchronous = NORMAL`, a checkpoint
-syncs the write-ahead log before it copies pages and syncs the database file after. A trace of the
-system calls confirmed both syncs for an explicit `wal_checkpoint(FULL)`. Every commit
-that freed space is then durable before any of that space can be handed out.
+Every commit syncs the write-ahead log before it returns (DESIGN-DURABILITY-001), so the commit
+that freed space is durable before a later session can reuse that space. In addition, every write
+session runs `PRAGMA wal_checkpoint(FULL)` after acquiring the write lock and before it builds its
+free space (DESIGN-STORE-006). A checkpoint syncs the write-ahead log before it copies pages and
+syncs the database file after. A trace of the system calls confirmed both syncs for an explicit
+`wal_checkpoint(FULL)`. The checkpoint makes the freeing commit durable also when the process that
+committed it did not sync its commits.
 
 Space freed during a session is never reused by the same session (DESIGN-STORE-006). The
 checkpoint at the start of the next session is therefore enough. It costs one checkpoint per
@@ -301,6 +308,9 @@ the decisions above.
   DESIGN-DURABILITY-005: no write session starts before the check.
 - **Freed space could be overwritten before the freeing commit was durable.** Closed by
   DESIGN-DURABILITY-004.
+- **A power loss could lose committed groups, not only the open one.** A commit in WAL mode is
+  durable only after a sync of the write-ahead log. Closed by DESIGN-DURABILITY-001: every commit
+  syncs the write-ahead log. The power-loss loop of DESIGN-DURABILITY-007 checks it.
 - **A clean point needed more than a store sync.** In a mount, files still wait in the write cache,
   in memory or in a temporary spill file. Under DESIGN-DURABILITY-001, a file is in the repository
   once the group holding its settled content is committed. Before that, it is lost by an abrupt

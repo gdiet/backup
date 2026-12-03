@@ -561,11 +561,12 @@ already set:**
 1. `foreign_keys = ON` - off by default per connection in SQLite. Without it, this schema's
    `REFERENCES`/`ON DELETE CASCADE` constraints (DESIGN-METADATA-004) are pure documentation - not
    enforced, and cascade deletes silently do not happen at all.
-2. `synchronous = NORMAL` - the standard pairing with WAL mode (below): safe against database
-   corruption even on a crash or power loss, at the cost of potentially losing the last few
-   committed transactions - an acceptable trade for the performance `FULL` would give up, and no
-   worse than what DESIGN-REPOSITORY-001's own crash-safety reasoning already assumes at the
-   file-rename level.
+2. `synchronous = FULL` - every commit syncs the write-ahead log, so a commit is durable when it
+   returns. A write session commits in groups (DESIGN-DURABILITY-001 in
+   [`durable-group-commit.md`](durable-group-commit.md)), so commits are rare and the sync per
+   commit costs little. The common WAL pairing `synchronous = NORMAL` was considered and rejected.
+   It is also safe against database corruption, but a commit becomes durable only at the next
+   checkpoint. A power loss can then lose every group since that checkpoint, not only the open one.
 3. `busy_timeout = 5000` (milliseconds) - wait instead of failing outright with `SQLITE_BUSY` on
    *transient* contention (e.g. another connection mid-checkpoint). Not a substitute for
    REQ-MAINTENANCE-004's real cross-process exclusivity, which has its own separate mechanism

@@ -2704,6 +2704,23 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_syncs_the_write_ahead_log() {
+        // DESIGN-DURABILITY-001: a committed group survives a power loss. With `synchronous =
+        // NORMAL`, a WAL commit would be durable only at the next checkpoint. 2 = FULL.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).expect("init must succeed");
+        let repo = open_repository(&repo_root).expect("open must succeed");
+
+        let synchronous: i64 = repo
+            .with_connection(|conn, _cache| {
+                Ok(conn.query_row("PRAGMA synchronous", (), |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(synchronous, 2);
+    }
+
+    #[test]
     fn init_repository_actually_enables_incremental_auto_vacuum() {
         // auto_vacuum only takes effect for free on a database with no tables yet - a real,
         // previously-hit regression here specifically is it silently staying at NONE (0) because

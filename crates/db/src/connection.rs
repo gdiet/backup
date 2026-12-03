@@ -20,7 +20,7 @@ use crate::Error;
 pub(crate) fn configure_write_connection(conn: &Connection) -> Result<(), Error> {
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(wrap_unreliable_connection_error)?;
-    conn.pragma_update(None, "synchronous", "NORMAL")
+    conn.pragma_update(None, "synchronous", "FULL")
         .map_err(wrap_unreliable_connection_error)?;
     conn.pragma_update(None, "busy_timeout", 5000)
         .map_err(wrap_unreliable_connection_error)?;
@@ -68,9 +68,10 @@ pub(crate) fn set_cache_size(conn: &Connection, cache_size: i64) -> Result<(), E
 }
 
 /// Runs `PRAGMA wal_checkpoint(FULL)` and fails with [`Error::CheckpointIncomplete`] unless every
-/// committed change reached the main database file. With `synchronous = NORMAL`, this checkpoint
-/// syncs the WAL before it copies pages and syncs the main file after, so every earlier commit is
-/// durable once it returns (DESIGN-DURABILITY-004 in `docs/design/durable-group-commit.md`).
+/// committed change reached the main database file. This checkpoint syncs the WAL before it copies
+/// pages and syncs the main file after, so every earlier commit is durable once it returns, also
+/// one that a connection without `synchronous = FULL` made (DESIGN-DURABILITY-004 in
+/// `docs/design/durable-group-commit.md`).
 pub(crate) fn checkpoint_full(conn: &Connection) -> Result<(), Error> {
     let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))?;
     if busy != 0 {
