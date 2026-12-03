@@ -738,10 +738,24 @@ mod tests {
         record.maintain(PERIOD_MILLIS + 1).unwrap();
         assert!(record.entries_after(0).is_empty());
         assert_eq!(reload(&path).announce(&[(0, 10)], 1).unwrap(), 2);
-        // The same after a rewrite, which no longer holds the announcement of number 1.
+        // The same after a rewrite, which no longer holds the announcement of number 1. Dropping
+        // a range up to the horizon lifts the highest number to at least the horizon, so the
+        // horizon line alone carries it here; the `sequence` line is pinned below.
         let mut record = reload(&path);
         record.rewrite().unwrap();
         assert_eq!(reload(&path).highest_seq(), 2);
+    }
+
+    #[test]
+    fn a_rewrite_keeps_a_highest_sequence_number_that_only_the_sequence_line_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        create(&path, 1000).unwrap();
+        append_raw(&path, &checksummed_line("sequence 7"));
+        let mut record = reload(&path);
+        assert_eq!(record.highest_seq(), 7);
+        record.rewrite().unwrap();
+        assert_eq!(reload(&path).highest_seq(), 7);
     }
 
     #[test]
