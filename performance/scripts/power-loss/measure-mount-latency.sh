@@ -90,6 +90,7 @@ monitor_pid=$!
 
 # The prober: start time and the latency of each operation, all in microseconds. exec_as_user keeps
 # its pid, so that kill below reaches the loop itself.
+# shellcheck disable=SC2016 # The single quotes are deliberate: the inner bash expands them.
 (exec_as_user bash -c '
   dir="$1"; i=0
   while true; do

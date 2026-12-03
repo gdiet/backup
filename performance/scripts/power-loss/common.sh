@@ -1,3 +1,8 @@
+# shellcheck shell=bash
+# The variables below are used by the scripts that source this file, and the functions use $user,
+# which those scripts set.
+# shellcheck disable=SC2034,SC2154
+#
 # Shared by the power-loss scripts. Sourced, not run.
 #
 # The repository root defaults to the checkout that holds these scripts. DFS_REPO_ROOT overrides
@@ -10,7 +15,7 @@ dfs="$root/target/release/dfs"
 # Where the flakey file system is mounted, and where a dfs mount of the workload goes.
 mnt="$state/mnt"
 fuse_mnt="$state/fuse"
-flakey=dfs-flakey
+flakey="dfs-flakey"
 # Both options make ext4 stricter: `data=writeback` drops the ordering of file data before
 # metadata, and `noauto_da_alloc` drops the implicit flush on rename and truncate. Together they
 # keep ext4 from hiding a missing fsync.
@@ -74,8 +79,7 @@ allow_writes() {
 # writes would reach the device after allow_writes, on top of a state that misses the dropped
 # writes. Fails if the device is still open after 30 s.
 unmount_after_loss() {
-  local i
-  for i in $(seq 1 300); do
+  for _ in $(seq 1 300); do
     if mountpoint -q "$mnt"; then umount "$mnt" 2> /dev/null || true; fi
     if ! mountpoint -q "$mnt" \
       && [ "$(dmsetup info -c --noheadings -o open "$flakey")" -eq 0 ]; then
