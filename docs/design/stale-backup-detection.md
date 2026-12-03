@@ -211,7 +211,9 @@ data was there.
 **Crash safety.** Every announcement is synced before any byte of the space it announces is
 written, so the record never misses an overwrite. Entries carry a checksum. A torn entry at the end
 of the record is dropped: none of its space was handed out, because handing out waits for the sync.
-A damaged entry anywhere else makes the record unreadable.
+A damaged entry anywhere else makes the record unreadable. One crash damages at most the one entry
+that was being appended, so a damaged complete entry followed by a torn one makes the record
+unreadable as well.
 
 **Compaction.** The file only grows while a write session runs: later announcements of the same
 place, the horizon and every new high-water mark make older lines obsolete. When a write session

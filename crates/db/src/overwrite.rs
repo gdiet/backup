@@ -387,7 +387,7 @@ impl OverwriteRecord {
 fn parse(path: &Path, bytes: &[u8]) -> Result<OverwriteRecord, RecordError> {
     let mut segments: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
     // What follows the last newline is a torn line, or nothing.
-    segments.pop();
+    let torn_tail = segments.pop().is_some_and(|tail| !tail.is_empty());
     let last = segments.len().saturating_sub(1);
     let mut intact: Vec<&str> = Vec::with_capacity(segments.len());
     let mut valid_len = 0u64;
@@ -400,8 +400,10 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<OverwriteRecord, RecordError> {
                 valid_len = offset;
             }
             // A crash during the last append can only damage the last line. Nothing that it
-            // announced was handed out, because handing out waits for the sync.
-            None if index == last => {}
+            // announced was handed out, because handing out waits for the sync. With a torn line
+            // after it, that torn line is the damage of the last append, and this line was
+            // synced before: its damage is not explained by a crash.
+            None if index == last && !torn_tail => {}
             None => {
                 return Err(RecordError::Unreadable(format!(
                     "line {} is damaged",
@@ -655,6 +657,20 @@ mod tests {
         create(&path, 1000).unwrap();
         append_raw(&path, "announce 1 10 0 10 0000000000000000\n");
         assert!(reload(&path).entries_after(0).is_empty());
+    }
+
+    #[test]
+    fn a_bad_line_before_a_torn_last_line_makes_the_record_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        create(&path, 1000).unwrap();
+        // One crashed append damages one line. Two damaged lines mean damage the record cannot
+        // explain, so it is not trusted.
+        append_raw(
+            &path,
+            "announce 1 10 0 10 0000000000000000\nannounce 2 20 10 2",
+        );
+        assert!(matches!(load(&path), Err(RecordError::Unreadable(_))));
     }
 
     #[test]
