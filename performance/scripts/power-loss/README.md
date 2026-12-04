@@ -9,6 +9,7 @@ the repository that the power loss left on the device.
 
 - Linux with the device-mapper target `dm-flakey`, `losetup`, `dmsetup`, `mkfs.ext4`,
   `fusermount3`, `setpriv`, `setsid`, `findmnt` and `openssl`. WSL2 qualifies.
+- `strace` for the options `--trace` and `--sync-delay` of `run.sh`.
 - Root for the device setup. Every `dfs` call, the workload and the checks run as a normal user,
   given with `--user`. That user owns the checkout and has the Rust toolchain in
   `~/.cargo/bin`.
@@ -28,9 +29,12 @@ wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name>
   `/a`, of which every second file is deleted and reclaimed. The free space of the template
   therefore has many gaps, and every workload reuses freed space. A second run keeps the sources
   and rebuilds the template.
-- `run.sh --user <name> --iterations N [--workload ingest|mount|both] [--seed S]` runs the loop.
-  `both` (the default) alternates the two workloads. The seed fixes the sequence of power-loss
-  moments.
+- `run.sh --user <name> --iterations N [--workload ingest|mount|both] [--seed S] [--trace]
+  [--sync-delay MS]` runs the loop. `both` (the default) alternates the two workloads. The seed
+  fixes the sequence of power-loss moments. `--trace` records the syncs of every `dfs ingest`, so
+  that the phase of a session that a power loss cut is known (see below). `--sync-delay MS`
+  implies `--trace` and holds every sync of `dfs ingest` for MS milliseconds before it starts and
+  after it returns.
 - `DFS_REPO_ROOT=<checkout>` makes the scripts of one checkout use the build and the state of
   another, for example the scripts of a Windows checkout under `/mnt/c` with a WSL clone.
 
@@ -38,7 +42,8 @@ State lives in the git-excluded `.local/power-loss` of the checkout, about 3 GB:
 `results.tsv` with one line per iteration of every run, `logs/` with the output of each iteration of
 the last run, and the image of a failed iteration as `failed-<n>.img`, at most 3. The image holds
 the state after the check, which can have changed it, for example by marking damage. The metadata
-as the power loss left it lies next to it as `failed-<n>.meta-before`.
+as the power loss left it lies next to it as `failed-<n>.meta-before`, together with the events and
+the trace of the workload.
 
 ## How an iteration works
 
@@ -47,7 +52,9 @@ The file system is ext4 on a loop device behind a `dm-flakey` target. ext4 is mo
 ordering of file data before metadata, and `noauto_da_alloc` drops the implicit flush on rename
 and truncate. Together they keep ext4 from hiding a missing `fsync`.
 
-Each iteration copies the template and starts a workload that writes `src/b` as `/b`:
+Each iteration copies the template, syncs the copy, and starts a workload that writes `src/b` as
+`/b`. Without the sync, the first flush of the workload would also write the copy back, and the
+duration of a workload would vary by seconds. The workloads:
 
 - `ingest` runs one `dfs ingest` per top-level directory of `src/b`, four sessions in a row. Power
   losses can therefore also hit the start and the end of a session.
@@ -64,8 +71,48 @@ Then the workload is killed, the file system is unmounted, writes are allowed ag
 system is mounted again, which replays its journal. What the device holds then is what a power
 loss at that moment leaves behind.
 
-A calibration run per workload comes first. It measures the duration that the delays are drawn
-from, and it checks that `check.sh` passes without a power loss.
+Four calibration runs per workload come first. Each checks that `check.sh` passes without a power
+loss. The duration of an `ingest` varies by a second or more from run to run. The delays are
+therefore drawn up to the median duration of the last three runs, which run with warm caches.
+
+## Which phase a power loss cut
+
+The workload writes `events.txt` next to `committed.txt`: the start and the end of each session,
+burst and pause, and of the unmount. With `--trace`, each `dfs ingest` runs under `strace`, which
+records every `fsync` and `fdatasync` of dfs with its file and its duration. `strace` runs in a
+process group of its own, so the power loss does not stop it. It still records the end of a sync
+that was running at that moment. [`phase.awk`](phase.awk) derives from both the phase of the
+power loss, and `run.sh` writes it into the column `phase` of `results.tsv`.
+
+The phases of a traced `ingest` session follow the order of its syncs:
+
+| Phase | From | To |
+|---|---|---|
+| `session-start` | the start of the session | the WAL checkpoint |
+| `checkpoint` | the WAL sync before the first sync of the database file | the end of that sync |
+| `writing` | the end of the checkpoint | the store sync of the group |
+| `record` | a sync of an announcement in the overwrite record, while the session writes | its end |
+| `store-sync` | a sync of a store file | its end |
+| `high-water` | a sync of the overwrite record's high-water mark, after the store sync | its end |
+| `sync-to-commit` | the end of the store sync, apart from `high-water` | the end of the commit |
+| `after-commit` | the end of the commit | the end of the session |
+
+Outside a session, the phases are `startup`, `between-sessions` and `finished`. Without `--trace`,
+a power loss within a session shows as `session`. The phases of `mount` are `mount-start`,
+`burst`, `pause`, `unmount` and `finished`.
+
+Store syncs take most of the time of a session. The phases around the other syncs last only about
+10 ms each, so random moments rarely hit them. `--sync-delay MS` holds each sync for MS
+milliseconds before it starts, with its data written but not yet durable, and after it returns,
+with its data durable but the next step not yet begun. These phases then last long enough for
+random moments to hit them often. The delay changes only the timing of dfs, not the order of its
+writes and syncs.
+
+On julius, three runs of 100 `ingest` iterations, one with `--trace` and two with
+`--sync-delay 50`, all pass. Of their 300 power losses, 35 hit the time between a store sync and
+its commit, 12 the sync of a line of the overwrite record, and 7 the WAL checkpoint at the start
+of a session. The
+[test record](../../notes/2026-12-03-julius-power-loss-loop.md) lists every phase.
 
 ## Mount latency
 
@@ -115,6 +162,12 @@ describes for a device that is unplugged right after a regular end. With the syn
 is as wide as the time until the page cache is written back, so it is far wider than on a real
 device.
 
+With `--workload mount`, 17 of 50 iterations fail. Every failure lies in a pause, after the idle
+bound had ended the group of the burst before. The recovery check finds the damage in all 17: a
+mount keeps its write session open across its groups, so the flag is set at every power loss.
+The list of committed files catches none of them, because the workload adds the files of a burst
+to it only at the end of the pause.
+
 ## What the loop shows, and what it does not
 
 It shows that the order of store sync, commit and reuse of freed space holds under the `fsync`
@@ -128,11 +181,8 @@ It does not show:
   loss, flushed or not. A real device can lose writes from its own cache. The recovery check
   covers that case. After a power loss right after a regular end, it runs only when started with
   `dfs recovery-check --force` (DESIGN-DURABILITY-005).
-- **Which phase a power loss cut.** A power loss can hit the start or the end of a session, the
-  WAL checkpoint at the start of a session, a change of the overwrite record, or the moment
-  between a store sync and its commit. The loop does not record which phase it cut. A run
-  therefore does not show how often it hit each of these phases. Each phase is short, so a
-  run with random moments hits it rarely.
+- **The phases of a mount.** Only `dfs ingest` runs under `strace`. The phase of a power loss in
+  a mount is known only by burst and pause, not by sync.
 - **Every possible moment.** The moments are random, not exhaustive. An alternative that replays
   every write and every flush of a run (`dm-log-writes`) was considered and rejected; see
   DESIGN-DURABILITY-007.

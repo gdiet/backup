@@ -122,7 +122,7 @@ files, so this is low impact. Consider passing the workload mode and allowing em
 ## What was done
 
 - The rerun of Important finding 1 is parked in
-  [`../power-loss-loop-phase-coverage.md`](../power-loss-loop-phase-coverage.md), together with a
+  [`power-loss-loop-phase-coverage.md`](power-loss-loop-phase-coverage.md), together with a
   negative control for the mount workload.
 - Minor 2: DESIGN-DURABILITY-005 and the code comments say that the flag is durable before the
   session commits any change, and that a session can write chunk bytes before that.

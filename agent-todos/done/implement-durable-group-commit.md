@@ -113,7 +113,7 @@ The measurements behind the design are in
   review of the draft requirements.
 - [`../error-output-after-a-lost-device.md`](../error-output-after-a-lost-device.md): the error
   output after a lost device.
-- [`../power-loss-loop-phase-coverage.md`](../power-loss-loop-phase-coverage.md): a rerun of the
+- [`power-loss-loop-phase-coverage.md`](power-loss-loop-phase-coverage.md): a rerun of the
   power-loss loop that shows which phases it hits.
 - [`../real-device-gaps-on-windows.md`](../real-device-gaps-on-windows.md): measurements on further
   real devices under Windows.
