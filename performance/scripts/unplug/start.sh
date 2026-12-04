@@ -113,7 +113,8 @@ log "template: ready, $(wc -l < "$ustate/a-kept.txt") files kept in /a"
 
 if [ -n "$pull_event" ]; then
   start_waiter
-  notify "Get ready: the workload starts now. Pull the device when the next window says so ($pull_event+${pull_delay}s)."
+  notify "Get ready: the workload starts now.
+Pull the device when the next window says so ($pull_event+${pull_delay}s)."
 fi
 t0=$SECONDS
 log "workload $mode: start"
