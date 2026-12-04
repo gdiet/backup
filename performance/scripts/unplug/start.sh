@@ -3,9 +3,14 @@
 # device, then runs a write workload that the developer interrupts by pulling the device. Runs in
 # Git Bash on Windows, after prepare.sh.
 #
-#   performance/scripts/unplug/start.sh <drive or directory> ingest|mount
+#   performance/scripts/unplug/start.sh <drive or directory> ingest|mount [--pull-at <moment>]
 #
 # The repository is <drive or directory>/dfs-unplug-repo. An existing one is deleted first.
+#
+# --pull-at tells the developer when to pull the device: a sound and a window "PULL THE DEVICE NOW"
+# at the given moment, and a window "Get ready" when the workload starts. A moment is start:<dir>
+# (when the session or the burst of the directory starts) or end:<dir> (when it is committed),
+# optionally followed by +<seconds>, for example start:d1+20 or end:d1.
 #
 # The template is a repository with /a ingested, of which every second file is deleted and
 # reclaimed, so that the workload reuses freed space. Its metadata backup and the list of the files
@@ -24,18 +29,64 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 . "$here/common.sh"
 
-[ $# -eq 2 ] || die "usage: start.sh <drive or directory> ingest|mount"
-base="$1"; mode="$2"
+usage="usage: start.sh <drive or directory> ingest|mount [--pull-at <moment>]"
+[ $# -eq 2 ] || [ $# -eq 4 ] || die "$usage"
+base="$1"; mode="$2"; pull_event=""; pull_delay=0
 case "$mode" in ingest|mount) ;; *) die "unknown workload: $mode" ;; esac
+if [ $# -eq 4 ]; then
+  [ "$3" = "--pull-at" ] || die "$usage"
+  [[ "$4" =~ ^(start|end):(d[0-9])(\+([0-9]+))?$ ]] || die "not a moment: $4"
+  pull_event="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+  pull_delay="${BASH_REMATCH[4]:-0}"
+fi
 [ -d "$src/b" ] || die "no sources in $src: run prepare.sh first"
 repo="$(repo_of "$base")"
 committed="$ustate/committed.txt"
 mnt="$ustate/mnt"
+trigger="$ustate/pull.now"
 : > "$committed"
+rm -f "$trigger"
+mount_pid=""; waiter_pid=""
+cleanup() {
+  if [ -n "$mount_pid" ]; then kill "$mount_pid" 2> /dev/null || true; fi
+  if [ -n "$waiter_pid" ]; then kill "$waiter_pid" 2> /dev/null || true; fi
+  rm -f "$trigger"
+}
+trap cleanup EXIT
 
 t0=$SECONDS
 log() {
   echo "[$(printf '%4d' $((SECONDS - t0))) s] $*"
+}
+
+# Shows a window with the text $1 on top of every other window, after a sound. Returns at once.
+notify() {
+  powershell.exe -NoProfile -Command "
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Media.SystemSounds]::Exclamation.Play()
+    [void][System.Windows.Forms.MessageBox]::Show('$1', 'dfs unplug test', 'OK', 'Warning',
+      'Button1', 'DefaultDesktopOnly')" > /dev/null 2>&1 &
+}
+
+# Starts a PowerShell process that waits for the trigger file and then shows the pull window.
+# Starting PowerShell takes about a second, so it starts ahead of time, and the window appears
+# within 0.1 s of the trigger.
+start_waiter() {
+  powershell.exe -NoProfile -Command "
+    Add-Type -AssemblyName System.Windows.Forms
+    while (-not (Test-Path '$(win "$trigger")')) { Start-Sleep -Milliseconds 100 }
+    [System.Media.SystemSounds]::Hand.Play()
+    [void][System.Windows.Forms.MessageBox]::Show('PULL THE DEVICE NOW', 'dfs unplug test', 'OK',
+      'Error', 'Button1', 'DefaultDesktopOnly')" > /dev/null 2>&1 &
+  waiter_pid=$!
+}
+
+# Marks the moment $1 (start:<dir> or end:<dir>) in the log, and triggers the pull window if it is
+# the moment of --pull-at.
+moment() {
+  if [ "$1" = "$pull_event" ]; then
+    (sleep "$pull_delay"; touch "$trigger"; log "PULL signalled") &
+  fi
 }
 
 # The template. The repository has a fixed name, so that the deletion never reaches anything else.
@@ -60,6 +111,10 @@ mv "$ustate/backup.tmp"/* "$ustate/template-backup.sqlite3"
 rmdir "$ustate/backup.tmp"
 log "template: ready, $(wc -l < "$ustate/a-kept.txt") files kept in /a"
 
+if [ -n "$pull_event" ]; then
+  start_waiter
+  notify "Get ready: the workload starts now. Pull the device when the next window says so ($pull_event+${pull_delay}s)."
+fi
 t0=$SECONDS
 log "workload $mode: start"
 case "$mode" in
@@ -67,9 +122,11 @@ case "$mode" in
     for dir in "$src/b"/d*/; do
       sub="$(basename "$dir")"
       log "session $sub: start ($(bytes_below "$dir") bytes)"
+      moment "start:$sub"
       "$dfs" ingest --repository "$repo" "$(win "$dir")" /+b
       (cd "$src/b" && find "$sub" -type f | sort) >> "$committed"
       log "session $sub: ended, committed"
+      moment "end:$sub"
     done
     ;;
   mount)
@@ -77,7 +134,6 @@ case "$mode" in
     if [ -d "$mnt" ]; then rmdir "$mnt"; fi
     "$dfs" mount --repository "$repo" --read-write "$(win "$mnt")" &
     mount_pid=$!
-    trap 'kill "$mount_pid" 2> /dev/null || true' EXIT
     for _ in $(seq 1 100); do
       [ -d "$mnt" ] && break
       sleep 0.1
@@ -87,18 +143,21 @@ case "$mode" in
     for sub in d0 d1; do
       want="$(bytes_below "$src/b/$sub")"
       log "burst $sub: copy ($want bytes)"
+      moment "start:$sub"
       cp -r "$src/b/$sub" "$mnt/b/"
       log "burst $sub: copied, waiting for the commit"
       until [ "$(committed_bytes "$repo" "/b/$sub")" = "$want" ]; do
+        [ -d "$repo" ] || die "the repository is gone"
         sleep 1
       done
       (cd "$src/b" && find "$sub" -type f | sort) >> "$committed"
       log "burst $sub: committed"
+      moment "end:$sub"
     done
     # The mount ends abruptly, as after a pull. Everything it wrote is committed by now.
     kill "$mount_pid"
     wait "$mount_pid" || true
-    trap - EXIT
+    mount_pid=""
     ;;
 esac
 log "workload $mode: done"

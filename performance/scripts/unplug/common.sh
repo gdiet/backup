@@ -23,7 +23,12 @@ win() {
 repo_of() {
   local base="$1"
   [ -d "$base/" ] || die "no such drive or directory: $base"
-  echo "$(win "$base")/dfs-unplug-repo"
+  # cygpath would read a bare drive such as E: as a relative path.
+  if [[ "$base" =~ ^[A-Za-z]:$ ]]; then
+    echo "$base/dfs-unplug-repo"
+  else
+    echo "$(win "$base")/dfs-unplug-repo"
+  fi
 }
 
 # The size in bytes of all files below $1.
