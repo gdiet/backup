@@ -48,6 +48,40 @@ exec_as_user() {
     env HOME="$home" PATH="/usr/local/bin:/usr/bin:/bin" "$@"
 }
 
+# Generates a source set of about $2 MiB in the directory $1, from the seed $3: files in d0 to d3,
+# each with e0 to e2 below it. Mostly small files, some large ones, and every tenth file a duplicate
+# of the one before it, so that deduplication takes part. Sizes and contents are deterministic: the
+# sizes come from the seeded RANDOM, the contents from AES-CTR over zeros, keyed by the seed and
+# the file number. Also used by the unplug scripts, in Git Bash on Windows.
+make_set() {
+  local dir="$1" budget=$(( $2 * 1024 * 1024 )) seed="$3" total=0 i=0 size prev=""
+  RANDOM="$seed"
+  mkdir -p "$dir"
+  while [ "$total" -lt "$budget" ]; do
+    local sub="$dir/d$((i % 4))/e$((i % 3))"
+    mkdir -p "$sub"
+    if [ -n "$prev" ] && [ $((i % 10)) -eq 9 ]; then
+      cp "$prev" "$sub/f$i"
+    else
+      if [ $((i % 5)) -eq 0 ]; then
+        size=$(( (RANDOM * 32768 + RANDOM) % (16 * 1024 * 1024) + 1024 ))
+      else
+        size=$(( (RANDOM * 32768 + RANDOM) % (1024 * 1024) + 1024 ))
+      fi
+      [ "$size" -le "$budget" ] || size="$budget"
+      # The zeros come through a pipe: the openssl of Git Bash is a Windows program and cannot
+      # read /dev/zero itself. CTR mode adds no padding, so the output has exactly $size bytes.
+      head -c "$size" /dev/zero \
+        | openssl enc -aes-128-ctr -nosalt -K "$(printf '%016x%016x' "$seed" "$i")" -iv 0 \
+          2> /dev/null > "$sub/f$i"
+    fi
+    prev="$sub/f$i"
+    [ -s "$prev" ] || { echo "make_set: $prev is empty" >&2; return 1; }
+    total=$(( total + $(stat -c %s "$prev") ))
+    i=$((i + 1))
+  done
+}
+
 # Attaches the image $1 through a loop device and a pass-through flakey target, and mounts it.
 attach() {
   modprobe dm-flakey

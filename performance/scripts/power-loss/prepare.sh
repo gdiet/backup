@@ -34,33 +34,7 @@ chown "$user": "$state"
 home="$(getent passwd "$user" | cut -d: -f6)"
 as_user "$home/.cargo/bin/cargo" build --quiet --release --manifest-path "$root/Cargo.toml" -p cli
 
-# Sources: mostly small files, some large ones, and every tenth file a duplicate of the one before
-# it, so that deduplication takes part. Sizes and contents are deterministic: the sizes come from
-# the seeded RANDOM, the contents from AES-CTR over zeros, keyed by the seed and the file number.
-make_set() {
-  local dir="$1" budget=$(( $2 * 1024 * 1024 )) seed="$3" total=0 i=0 size prev=""
-  RANDOM="$seed"
-  mkdir -p "$dir"
-  while [ "$total" -lt "$budget" ]; do
-    local sub="$dir/d$((i % 4))/e$((i % 3))"
-    mkdir -p "$sub"
-    if [ -n "$prev" ] && [ $((i % 10)) -eq 9 ]; then
-      cp "$prev" "$sub/f$i"
-    else
-      if [ $((i % 5)) -eq 0 ]; then
-        size=$(( (RANDOM * 32768 + RANDOM) % (16 * 1024 * 1024) + 1024 ))
-      else
-        size=$(( (RANDOM * 32768 + RANDOM) % (1024 * 1024) + 1024 ))
-      fi
-      [ "$size" -le "$budget" ] || size="$budget"
-      openssl enc -aes-128-ctr -nosalt -K "$(printf '%016x%016x' "$seed" "$i")" -iv 0 \
-        < /dev/zero 2> /dev/null | head -c "$size" > "$sub/f$i"
-    fi
-    prev="$sub/f$i"
-    total=$(( total + $(stat -c %s "$prev") ))
-    i=$((i + 1))
-  done
-}
+# The sources, see make_set in common.sh.
 if [ ! -d "$state/src" ]; then
   rm -rf "$state/src.tmp"
   as_user bash -c "$(declare -f make_set)
