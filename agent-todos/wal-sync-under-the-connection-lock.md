@@ -21,8 +21,7 @@ queued.
 On a device with a write cache, the log sync also flushes the device cache. During phase 1, settle
 jobs may keep writing chunk bytes. If those writes are queued at the device when the commit runs,
 the flush waits for them, and the mount stalls for that long. That is the concern behind the
-rejected alternative "a second, short sync under the lock" in DESIGN-DURABILITY-003. It is not
-measured yet.
+rejected alternative "a second, short sync under the lock" in DESIGN-DURABILITY-003.
 
 `synchronous = FULL` itself stays: without it, a commit is durable only at the next checkpoint,
 and a power loss can lose far more than the open group. The question is only where its sync runs.
@@ -44,3 +43,20 @@ Options, as discussed with the developer:
   for the log sync. This is the largest change, and it also brings parallel reads.
 
 The developer's plan: measure A first, then decide between "keep it", B and C with real numbers.
+
+## Measurement, 2026-12-04
+
+[`../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md`](../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md),
+on the emulated device in WSL2, with a copy of 1500 MiB and strace and blktrace:
+
+- 19 group commits right after a store sync: log sync 229 to 303 ms each, no store data written
+  during any of them. A probe that arrived then waited 210 to 261 ms, once per group.
+- The concern above does not materialize there. The commit follows directly on the store sync,
+  which has drained the device and its cache. Bytes that settle jobs write while the group closes
+  stay in the page cache until the next store sync.
+- Slow probes of up to 850 ms during the copy and the settling of the file come from the load of
+  the machine. The `NORMAL` build shows them as well, without any log sync.
+- Not measured: a real hard disk with a write cache, and Windows, whose background writeback may
+  put store data at the device during a commit.
+
+Open: the developer decides between "keep it" (A, with a sentence in the manual), B and C.

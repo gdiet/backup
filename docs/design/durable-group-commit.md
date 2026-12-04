@@ -142,9 +142,14 @@ write request and 20 MB/s, the criterion holds: during a store sync of about 11 
 
 The commit of phase 2 is not free. Under `synchronous = FULL` (DESIGN-DURABILITY-001), it syncs
 the write-ahead log while it holds the lock. A metadata operation that arrives then waits for that
-sync, about 200 ms once per group on the emulated device. That was measured with no other writes
-queued at the device. Writes that a settle job queues during the commit can make the log sync wait
-behind them.
+sync, about 250 ms once per group on the emulated device. The log sync does not wait for store
+writes, also during a large copy. The commit runs right after the store sync, which has written
+the group's store data and flushed the device cache. Bytes that settle jobs write while the group
+closes stay in the page cache of the operating system until the next store sync. On Linux, the
+emulated device wrote no store data during any log sync
+([`2026-12-04-julius-log-sync-at-group-commit-under-load.md`](../../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md)).
+The background writeback of the operating system can still write such bytes during a commit. That
+was not observed on Linux, and Windows was not measured.
 
 ### Alternative considered and rejected: holding the connection during the sync
 
