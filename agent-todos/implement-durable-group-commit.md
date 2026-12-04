@@ -27,9 +27,8 @@ The developer approved the design on 2026-12-02. All decisions below are `Status
 
 The requirements behind them are draft requirements REQ-RELIABILITY-003 to -006,
 REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to -011. The developer wants to review and agree them
-later, once they have proven themselves during the design work. Points for that review:
-REQ-MAINTENANCE-007 is meant to become `superseded-by REQ-MAINTENANCE-009`, and the wording of
-REQ-RELIABILITY-004 promises more than a device that ignores flushes allows. REQ-RELIABILITY-006
+later, once they have proven themselves during the design work. The points for that review are in
+[`review-crash-safety-requirements.md`](review-crash-safety-requirements.md). REQ-RELIABILITY-006
 was narrowed on 2026-12-02, with the developer's agreement: a failed write leaves the repository
 consistent, and only a failed sync makes it possibly damaged, as DESIGN-DURABILITY-006 already
 decided.
@@ -99,4 +98,6 @@ The measurements behind the design are in
      own transaction and a recovery check across sessions (DESIGN-DURABILITY-005), and
      `dfs recovery-check --force`. The log sync under the connection lock stays, see
      [`done/wal-sync-under-the-connection-lock.md`](done/wal-sync-under-the-connection-lock.md).
-     Open: task 4, the unplug test on the USB stick, and the final review.
+     Task 4, the unplug test, is done: all four pulls on a USB stick pass, see
+     [`../performance/notes/2026-12-04-julius-unplug-test.md`](../performance/notes/2026-12-04-julius-unplug-test.md).
+     An SD card failed the device check and is not suitable. Open: the final review.

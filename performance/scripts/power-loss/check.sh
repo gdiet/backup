@@ -22,6 +22,9 @@ fail() {
 
 rm -rf "$work"
 mkdir -p "$work"
+# The metadata as the power loss left it. Every dfs command below may change it, for example by
+# moving the database log into the database when it closes.
+cp -r "$repo/meta" "$work/meta-before"
 
 # 1. A write lock that the killed process left behind.
 "$dfs" unlock --repository "$repo" > "$work/unlock.out" 2>&1 || true

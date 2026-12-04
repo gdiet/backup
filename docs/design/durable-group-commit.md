@@ -244,6 +244,11 @@ group ended by the idle bound can hold only a few kilobytes, and the device's ca
 data of the groups before it. Reading on while damage is found follows the damage back to its end
 instead of guessing its size. 256 MiB read at 30 MB/s from a USB2 hard disk take about 9 s.
 
+Some devices do worse than that. When they lose power, they damage data that they confirmed long
+before, or data that was not being written at all. No check of recent writes finds such damage,
+and it can hit the metadata database as well. dfs cannot protect against such a device. The manual
+warns about it, and a metadata backup on another device is the way back.
+
 An alternative bound, the first chunk of the interrupted session, was considered and rejected. A
 short session can end abruptly while the device's cache still holds the end of the session before
 it, and that bound would never read it.
@@ -317,7 +322,7 @@ The in-memory state of the session has to match the rolled-back database. The na
 Stopping the session after a rollback keeps this simple: nothing is written after the rollback.
 
 ## DESIGN-DURABILITY-007: How crash safety is tested
-Status: decided
+Status: implemented
 
 Three levels, from cheap and automatic to manual:
 
@@ -341,9 +346,20 @@ Three levels, from cheap and automatic to manual:
    But the target is not part of the WSL2 kernel. Using it would need a custom kernel, rebuilt on
    every kernel update. Random moments over many iterations find the same class of ordering
    error, as long as the negative control shows that the loop detects it.
-3. **Unplug tests on real devices** on Windows: a USB stick and a USB hard disk with each removal
-   policy, unplugged during an ingest and during a mount. These are manual and confirm that real
-   devices honour flushes.
+3. **Unplug tests on real devices** on Windows, in `performance/scripts/unplug/`: a device is
+   unplugged during an ingest and during a mount, at chosen moments, and checked as in level 2.
+   These are manual. They cover Windows, NTFS and a real device with its own cache.
+
+   A device first passes a device check without dfs. It appends blocks to a file and flushes
+   after each, and the device is unplugged during that. Every block the flush confirmed must be
+   intact afterwards. A device that fails this check cannot tell a fault in dfs from its own
+   behaviour, so it is not used for the unplug test. Losing only the very last confirmed write is
+   accepted, because the order of everything before it stays intact.
+
+   A run on a USB stick is recorded in
+   [`2026-12-04-julius-unplug-test.md`](../../performance/notes/2026-12-04-julius-unplug-test.md).
+   An SD card in a built-in card reader failed the device check: it destroyed data that it had
+   confirmed seconds before. A USB hard disk with a write cache is not yet covered.
 
 ## Left to the implementation
 

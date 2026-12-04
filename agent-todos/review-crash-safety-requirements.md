@@ -1,0 +1,22 @@
+# Review the crash-safety requirements with the developer
+
+**Why parked**: the developer wants to review and agree these draft requirements once they have
+proven themselves during the design work. That work is done. The review needs the developer.
+**Size**: medium/large (confirm with the user first)
+**Opened**: 2026-12-04, by the Windows desktop session on julius, from the points collected in
+[`implement-durable-group-commit.md`](implement-durable-group-commit.md)
+**Context**: [`../requirements/non-functional/reliability.md`](../requirements/non-functional/reliability.md),
+[`../requirements/functional/maintenance.md`](../requirements/functional/maintenance.md),
+[`../requirements/functional/integrity.md`](../requirements/functional/integrity.md)
+
+The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to
+-011 are implemented. Their statuses are the developer's call. Points for the review:
+
+1. REQ-MAINTENANCE-007 is meant to become `superseded-by REQ-MAINTENANCE-009`.
+2. The wording of REQ-RELIABILITY-004 promises more than a device that ignores flushes allows.
+3. REQ-RELIABILITY-001 says that, to the best of the project's knowledge, no sequence of abrupt
+   terminations destroys the metadata database. The unplug test found a device for which this
+   cannot hold: an SD card that destroys data it confirmed long before the pull, see
+   [`../performance/notes/2026-12-04-julius-unplug-test.md`](../performance/notes/2026-12-04-julius-unplug-test.md).
+   The requirement could state its premise, a device that keeps what it confirmed as written, in
+   the way DESIGN-DURABILITY-001 does. The manual now warns about such devices.

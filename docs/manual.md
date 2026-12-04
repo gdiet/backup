@@ -169,6 +169,28 @@ then no longer runs. If the replaced metadata cannot be read, it notes that as w
 check may have been dropped. It also notes when the restored metadata records an open write
 session. The recovery check then runs before the next write session.
 
+### Storage devices that lose confirmed data
+
+All of the above assumes a storage device that keeps what it has reported as written. Such a
+device loses at most its newest writes when it loses power. The repository then reflects an
+earlier point in time, and the recovery check deals with the rest.
+
+Some devices do not keep that promise, in particular memory cards and some USB sticks. When they
+lose power or are unplugged during writing, they can damage data that they reported as written
+long before, or data that was not being written at all. In a test, an SD card in a card reader
+built into a laptop did this with both removal policies of Windows. The repository's metadata can
+then be damaged so badly that no command can open the repository. No program can prevent this,
+and a device does not show from outside whether it behaves like this.
+
+So a repository is safe from such damage if:
+
+- its device is unplugged only after the operating system has removed it safely, or after `umount`
+  on Linux, and
+- the device keeps power while a write session runs.
+
+On a memory card or a USB stick, keep a recent metadata backup (`dfs db-backup`) on another device.
+`dfs db-restore` brings the repository back from it if its metadata is ever lost.
+
 ### Backup validity
 
 Write sessions reuse the space of deleted data. A metadata backup taken before such a reuse can

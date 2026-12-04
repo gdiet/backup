@@ -3,14 +3,16 @@
 # device, then runs a write workload that the developer interrupts by pulling the device. Runs in
 # Git Bash on Windows, after prepare.sh.
 #
-#   performance/scripts/unplug/start.sh <drive or directory> ingest|mount [--pull-at <moment>]
+#   performance/scripts/unplug/start.sh <drive or directory> ingest|mount
+#     [--pull-at <moment> [--ready-at <moment>]]
 #
 # The repository is <drive or directory>/dfs-unplug-repo. An existing one is deleted first.
 #
 # --pull-at tells the developer when to pull the device: a sound and a window "PULL THE DEVICE NOW"
-# at the given moment, and a window "Get ready" when the workload starts. A moment is start:<dir>
-# (when the session or the burst of the directory starts) or end:<dir> (when it is committed),
-# optionally followed by +<seconds>, for example start:d1+20 or end:d1.
+# at the given moment. A window "Get ready" comes before it, at the moment of --ready-at, or when
+# the workload starts. A moment is start:<dir> (when the session or the burst of the directory
+# starts) or end:<dir> (when it is committed), optionally followed by +<seconds>, for example
+# start:d1+20 or end:d1. On a slow device, --ready-at spares the developer a long wait.
 #
 # The template is a repository with /a ingested, of which every second file is deleted and
 # reclaimed, so that the workload reuses freed space. Its metadata backup and the list of the files
@@ -29,16 +31,25 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 . "$here/common.sh"
 
-usage="usage: start.sh <drive or directory> ingest|mount [--pull-at <moment>]"
-[ $# -eq 2 ] || [ $# -eq 4 ] || die "$usage"
-base="$1"; mode="$2"; pull_event=""; pull_delay=0
+usage="usage: start.sh <drive or directory> ingest|mount [--pull-at <moment> [--ready-at <moment>]]"
+[ $# -eq 2 ] || [ $# -eq 4 ] || [ $# -eq 6 ] || die "$usage"
+base="$1"; mode="$2"; pull_event=""; pull_delay=0; ready_event=""; ready_delay=0
 case "$mode" in ingest|mount) ;; *) die "unknown workload: $mode" ;; esac
-if [ $# -eq 4 ]; then
+# Splits the moment $1 into the variables <$2>_event and <$2>_delay.
+parse_moment() {
+  [[ "$1" =~ ^(start|end):(d[0-9])(\+([0-9]+))?$ ]] || die "not a moment: $1"
+  printf -v "$2_event" '%s' "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+  printf -v "$2_delay" '%s' "${BASH_REMATCH[4]:-0}"
+}
+if [ $# -ge 4 ]; then
   [ "$3" = "--pull-at" ] || die "$usage"
-  [[ "$4" =~ ^(start|end):(d[0-9])(\+([0-9]+))?$ ]] || die "not a moment: $4"
-  pull_event="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
-  pull_delay="${BASH_REMATCH[4]:-0}"
+  parse_moment "$4" pull
 fi
+if [ $# -eq 6 ]; then
+  [ "$5" = "--ready-at" ] || die "$usage"
+  parse_moment "$6" ready
+fi
+ready_text="Get ready: pull the device when the next window says so ($pull_event+${pull_delay}s)."
 [ -d "$src/b" ] || die "no sources in $src: run prepare.sh first"
 repo="$(repo_of "$base")"
 committed="$ustate/committed.txt"
@@ -81,9 +92,12 @@ start_waiter() {
   waiter_pid=$!
 }
 
-# Marks the moment $1 (start:<dir> or end:<dir>) in the log, and triggers the pull window if it is
-# the moment of --pull-at.
+# Triggers the pull window if $1 (start:<dir> or end:<dir>) is the moment of --pull-at, and the
+# get-ready window if it is the moment of --ready-at.
 moment() {
+  if [ "$1" = "$ready_event" ]; then
+    (sleep "$ready_delay"; notify "$ready_text"; log "get ready signalled") &
+  fi
   if [ "$1" = "$pull_event" ]; then
     (sleep "$pull_delay"; touch "$trigger"; log "PULL signalled") &
   fi
@@ -113,8 +127,7 @@ log "template: ready, $(wc -l < "$ustate/a-kept.txt") files kept in /a"
 
 if [ -n "$pull_event" ]; then
   start_waiter
-  notify "Get ready: the workload starts now.
-Pull the device when the next window says so ($pull_event+${pull_delay}s)."
+  if [ -z "$ready_event" ]; then notify "$ready_text"; fi
 fi
 t0=$SECONDS
 log "workload $mode: start"

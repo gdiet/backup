@@ -109,6 +109,11 @@ of the first experiment with these scripts are in
 losses during an ingest or a mount on a `dm-flakey` device, each followed by a check of the
 repository. Needs root. See `power-loss/README.md`.
 
+`unplug/` - not a measurement either, but the unplug test of DESIGN-DURABILITY-007 on Windows: a
+real device is pulled during an ingest or a mount, and the repository on it is checked afterwards.
+`flush-test.ps1` first checks whether the device keeps what it confirmed as written. See
+`unplug/README.md`.
+
 `location: db-direct` - there is no script here - it is a Rust benchmark instead, since
 `db-direct` means calling `db::Repository`'s methods directly, not shelling out to anything. See
 `../../crates/db/examples/db_bench.rs` (directory creation only so far, since `db::Repository` has
