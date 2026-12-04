@@ -359,7 +359,9 @@ Three levels, from cheap and automatic to manual:
    A run on a USB stick is recorded in
    [`2026-12-04-julius-unplug-test.md`](../../performance/notes/2026-12-04-julius-unplug-test.md).
    An SD card in a built-in card reader failed the device check: it destroyed data that it had
-   confirmed seconds before. A USB hard disk with a write cache is not yet covered.
+   confirmed seconds before. Level 3 covers a USB stick with the default removal policy of Windows.
+   A USB hard disk and the removal policy "better performance" are not part of it. The same
+   scripts can test such a device, after the device check.
 
 ## Left to the implementation
 

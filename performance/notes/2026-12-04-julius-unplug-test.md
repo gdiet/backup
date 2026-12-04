@@ -92,7 +92,8 @@ The SD card in this card reader does not keep confirmed data, with either remova
 repository on such a medium can be destroyed by a pull, also when dfs works correctly. A metadata
 backup on another device is then the only way back.
 
-Not covered: a USB hard disk, and the stick with "better performance".
+A USB hard disk and the stick with "better performance" are not part of level 3, and were not
+tested.
 
 ## Findings about the error output
 
