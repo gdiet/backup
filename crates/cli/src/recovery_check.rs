@@ -2,7 +2,8 @@
 //! write session that did not end regularly, reads the newest chunks backwards, also those of
 //! sessions before it, hands every chunk whose bytes no longer match its hash to
 //! [`db::Repository::record_damage`], and clears the "write session open" flag. Runs before the
-//! next write session, and as `dfs recovery-check`.
+//! next write session, and as `dfs recovery-check`. `dfs recovery-check --force` runs it also when
+//! the last write session ended regularly.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,8 @@ pub(crate) const WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 /// What one run of the check read and found.
 #[derive(Debug, Default)]
 pub(crate) struct CheckOutcome {
+    /// Whether the check was due: the last write session did not end regularly.
+    pub due: bool,
     pub chunks_read: u64,
     pub bytes_read: u64,
     /// The findings, as [`db::Repository::record_damage`] recorded them.
@@ -51,21 +54,27 @@ impl std::fmt::Display for CheckError {
     }
 }
 
-/// Runs the check if one is due, reading `window_bytes` at a time. `Ok(None)` when the flag is not
-/// set. A failed read of the store stops the check before anything is marked, and the flag stays
-/// set: a device that is gone again must not turn every chunk into damage. `stop` ends the check
-/// before its next window in the same way, with [`CheckError::Stopped`].
+/// Runs the check if one is due, or always with `force`, reading `window_bytes` at a time.
+/// `Ok(None)` when the flag is not set and `force` is not given. A failed read of the store stops
+/// the check before anything is marked, and the flag stays set: a device that is gone again must
+/// not turn every chunk into damage. `stop` ends the check before its next window in the same way,
+/// with [`CheckError::Stopped`].
 pub(crate) fn run_check(
     repo: &db::Repository,
     store: &store::ByteStore,
     now_millis: i64,
     window_bytes: u64,
+    force: bool,
     stop: &AtomicBool,
 ) -> Result<Option<CheckOutcome>, CheckError> {
-    if !repo.write_session_open().map_err(CheckError::failed)? {
+    let due = repo.write_session_open().map_err(CheckError::failed)?;
+    if !due && !force {
         return Ok(None);
     }
-    let mut outcome = CheckOutcome::default();
+    let mut outcome = CheckOutcome {
+        due,
+        ..CheckOutcome::default()
+    };
     let mut damaged = Vec::new();
     let mut below = None;
     loop {
@@ -131,8 +140,13 @@ fn is_intact(store: &store::ByteStore, chunk: &db::ChunkLocation) -> Result<bool
 
 /// The report of a check that ran.
 pub(crate) fn report(outcome: &CheckOutcome) -> String {
+    let cause = if outcome.due {
+        "the last write session did not end regularly; "
+    } else {
+        ""
+    };
     let mut lines = vec![format!(
-        "the last write session did not end regularly; recovery check: read {} chunk(s), {}",
+        "{cause}recovery check: read {} chunk(s), {}",
         outcome.chunks_read,
         crate::stats::human_size(outcome.bytes_read)
     )];
@@ -163,7 +177,7 @@ pub(crate) fn run_before_write_session(
     now_millis: i64,
     stop: &AtomicBool,
 ) -> Result<Option<String>, CheckError> {
-    run_check(repo, store, now_millis, WINDOW_BYTES, stop)
+    run_check(repo, store, now_millis, WINDOW_BYTES, false, stop)
         .map(|outcome| outcome.as_ref().map(report))
 }
 
@@ -176,6 +190,7 @@ fn try_run(
     repo_path: &Path,
     default_path_used: bool,
     now_millis: i64,
+    force: bool,
     write_lock: &crate::interrupt::LockSlot,
 ) -> Result<String, String> {
     let repo = match db::open_repository(repo_path) {
@@ -200,6 +215,7 @@ fn try_run(
         &store,
         now_millis,
         WINDOW_BYTES,
+        force,
         &AtomicBool::new(false),
     ) {
         Ok(Some(outcome)) => Ok(report(&outcome)),
@@ -210,12 +226,14 @@ fn try_run(
     }
 }
 
-pub fn run(repo_path: &Path, default_path_used: bool, now_millis: i64) {
+/// Runs the check if one is due, or always with `force`, and prints its report.
+pub fn run(repo_path: &Path, default_path_used: bool, now_millis: i64, force: bool) {
     let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repo_path,
         default_path_used,
         now_millis,
+        force,
         &interrupt.write_lock,
     ) {
         Ok(message) => println!("{message}"),
@@ -283,7 +301,26 @@ mod tests {
 
         fn check(&self) -> Result<Option<CheckOutcome>, CheckError> {
             let repo = db::open_repository(&self.root).unwrap();
-            run_check(&repo, &self.store(), NOW, WINDOW, &AtomicBool::new(false))
+            run_check(
+                &repo,
+                &self.store(),
+                NOW,
+                WINDOW,
+                false,
+                &AtomicBool::new(false),
+            )
+        }
+
+        fn forced_check(&self) -> Result<Option<CheckOutcome>, CheckError> {
+            let repo = db::open_repository(&self.root).unwrap();
+            run_check(
+                &repo,
+                &self.store(),
+                NOW,
+                WINDOW,
+                true,
+                &AtomicBool::new(false),
+            )
         }
 
         fn flag(&self) -> bool {
@@ -495,8 +532,15 @@ mod tests {
         f.damage(&ranges[1]);
         let repo = db::open_repository(&f.root).unwrap();
 
-        let err = run_check(&repo, &f.store(), NOW, WINDOW, &AtomicBool::new(true))
-            .expect_err("a set stop flag must end the check");
+        let err = run_check(
+            &repo,
+            &f.store(),
+            NOW,
+            WINDOW,
+            false,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set stop flag must end the check");
 
         assert!(matches!(err, CheckError::Stopped), "got: {err:?}");
         assert!(repo.damage_events().unwrap().is_empty());
@@ -507,10 +551,43 @@ mod tests {
     #[test]
     fn try_run_reports_that_no_check_is_due() {
         let f = Fixture::new();
-        let message = try_run(&f.root, false, NOW, &LockSlot::default()).unwrap();
+        let message = try_run(&f.root, false, NOW, false, &LockSlot::default()).unwrap();
         assert_eq!(
             message,
             "no recovery check is due: the last write session ended regularly"
+        );
+    }
+
+    #[test]
+    fn a_forced_check_reads_the_newest_data_after_a_regular_end() {
+        // A device that ignores flushes can lose data of a session that ended regularly, if it
+        // loses power right after that end.
+        let f = Fixture::new();
+        let ranges = f.session(&["a", "b"], true);
+        f.damage(&ranges[1]);
+        let outcome = f.forced_check().unwrap().expect("a forced check runs");
+        assert_eq!(paths(&outcome), vec!["/b"]);
+        assert!(!outcome.due);
+        assert!(!f.flag());
+    }
+
+    #[test]
+    fn a_forced_check_after_an_irregular_end_is_reported_as_due() {
+        let f = Fixture::new();
+        f.session(&["a"], false);
+        let outcome = f.forced_check().unwrap().expect("a forced check runs");
+        assert!(outcome.due);
+        assert!(!f.flag());
+    }
+
+    #[test]
+    fn try_run_reports_a_forced_check_without_an_irregular_end() {
+        let f = Fixture::new();
+        f.session(&["a"], true);
+        let message = try_run(&f.root, false, NOW, true, &LockSlot::default()).unwrap();
+        assert_eq!(
+            message,
+            "recovery check: read 1 chunk(s), 40 bytes\nno damage found"
         );
     }
 

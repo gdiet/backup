@@ -228,8 +228,9 @@ short session can end abruptly while the device's cache still holds the end of t
 it, and that bound would never read it.
 
 The flag does not cover a device that is unplugged right after a regular end, before it has
-written its cache. The flag is already cleared then. Only a check of the whole repository
-(REQ-INTEGRITY-001) finds such damage.
+written its cache. The flag is already cleared then. `dfs recovery-check --force` runs the same
+check without the flag, for an operator who knows that this happened. Otherwise, only a check of
+the whole repository (REQ-INTEGRITY-001) finds such damage.
 
 **When it runs.** Automatically before the next write session on a possibly damaged repository
 starts, and as the command `dfs recovery-check`. A read-only operation does not run it and does not

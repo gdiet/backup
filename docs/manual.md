@@ -159,6 +159,11 @@ check usually reads at most 256 MiB, and reads further back only while it still 
 Every other command that opens the repository prints a warning while the record is set. The record
 is also set while another process runs a write session, so the warning names both cases.
 
+A device can still hold data in its cache after a write session ended regularly. Unplug it only
+after the operating system has removed it safely, or after `umount` on Linux. If a device lost
+power or was unplugged right after a regular end anyway, `dfs recovery-check --force` runs the
+check even though no record says that it is due.
+
 `dfs db-restore` notes when the replaced metadata recorded an open write session. Its recovery check
 then no longer runs. If the replaced metadata cannot be read, it notes that as well, because such a
 check may have been dropped. It also notes when the restored metadata records an open write

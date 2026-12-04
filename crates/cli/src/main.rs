@@ -346,6 +346,10 @@ enum Commands {
         /// executable.
         #[arg(long)]
         repository: Option<PathBuf>,
+        /// Runs the check even if the last write session ended regularly, for example after the
+        /// device lost power or was unplugged right after that end.
+        #[arg(long)]
+        force: bool,
     },
     // REQ-RELIABILITY-005.
     /// Lists every finding of damaged data, and what was done about it.
@@ -741,10 +745,10 @@ fn main() {
             usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
             unlock::run(&path, default_path_used);
         }
-        Commands::RecoveryCheck { repository } => {
+        Commands::RecoveryCheck { repository, force } => {
             let (path, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
-            recovery_check::run(&path, default_path_used, time_millis);
+            recovery_check::run(&path, default_path_used, time_millis, force);
         }
         Commands::Reclaim {
             repository,
