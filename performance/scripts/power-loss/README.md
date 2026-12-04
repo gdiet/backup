@@ -48,7 +48,7 @@ and truncate. Together they keep ext4 from hiding a missing `fsync`.
 Each iteration copies the template and starts a workload that writes `src/b` as `/b`:
 
 - `ingest` runs one `dfs ingest` per top-level directory of `src/b`, four sessions in a row. Power
-  losses therefore also hit the start and the end of a session.
+  losses can therefore also hit the start and the end of a session.
 - `mount` mounts the repository read-write and copies the files in three bursts with pauses of
   10 s, longer than the idle bound of a group (DESIGN-DURABILITY-002). Then it unmounts.
 
@@ -115,8 +115,7 @@ device.
 ## What the loop shows, and what it does not
 
 It shows that the order of store sync, commit and reuse of freed space holds under the `fsync`
-contract of Linux, on a file system that is configured not to hide a missing `fsync`. It also
-covers the start and the end of a session, the WAL checkpoint and the overwrite record.
+contract of Linux, on a file system that is configured not to hide a missing `fsync`.
 
 It does not show:
 
@@ -126,6 +125,11 @@ It does not show:
   loss, flushed or not. A real device can lose writes from its own cache. The recovery check
   covers that case. After a power loss right after a regular end, it runs only when started with
   `dfs recovery-check --force` (DESIGN-DURABILITY-005).
+- **Which phase a power loss cut.** A power loss can hit the start or the end of a session, the
+  WAL checkpoint at the start of a session, a change of the overwrite record, or the moment
+  between a store sync and its commit. The loop does not record which phase it cut. A run
+  therefore does not show how often it hit each of these phases. Each phase is short, so a
+  run with random moments hits it rarely.
 - **Every possible moment.** The moments are random, not exhaustive. An alternative that replays
   every write and every flush of a run (`dm-log-writes`) was considered and rejected; see
   DESIGN-DURABILITY-007.

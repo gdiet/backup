@@ -30,7 +30,14 @@ All 200 iterations pass. The run took 43 minutes.
 In 71 of the 100 `ingest` iterations and 8 of the 100 `mount` iterations, the workload had already
 finished when the power loss came. Those iterations test the state after a regular end. The other
 121 iterations cut a running workload. The `ingest` workload ran faster in the loop than in its
-calibration run, so its delays cover the running workload less evenly than intended.
+calibration run, so its delays cover the running workload less evenly than intended. With uniform
+delays up to 6456 ms, 29 unfinished iterations mean that an `ingest` in the loop took about 1.9 s.
+Only 29 power losses therefore cut a running `ingest`, across four sessions of about 0.5 s each.
+
+The loop does not record which phase of a session a power loss cut. This run therefore gives no
+evidence that a power loss hit the WAL checkpoint at the start of a session, a change of the
+overwrite record, or the moment between a store sync and its commit. With so few cuts in a
+running `ingest`, such a hit is unlikely.
 
 ## An earlier run, and the harness fault it found
 
