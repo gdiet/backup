@@ -76,7 +76,7 @@ A 19-byte hash would also never match a lookup. It loses part of the original ha
 unique either.
 
 ## DESIGN-INTEGRITY-002: Files with damaged recent data become placeholders, and every finding is recorded
-Status: decided
+Status: implemented
 
 When the recovery check finds damaged chunks, it marks them and the contents that use them as in
 DESIGN-INTEGRITY-001. For every live file whose content is marked:

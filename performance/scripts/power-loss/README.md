@@ -65,6 +65,13 @@ loss at that moment leaves behind.
 A calibration run per workload comes first. It measures the duration that the delays are drawn
 from, and it checks that `check.sh` passes without a power loss.
 
+## Mount latency
+
+`measure-mount-latency.sh` does not belong to the loop. It measures how long metadata operations
+of a read-write mount take while the store syncs and while a group commits (DESIGN-DURABILITY-003).
+It needs the slow device of [`../slow-disk/setup.sh`](../slow-disk/setup.sh). Its header lists the
+options.
+
 ## What `check.sh` checks
 
 1. A write lock that the killed process left behind is removed with `dfs unlock`.
@@ -117,7 +124,8 @@ It does not show:
   the WSL2 kernel. The unplug tests of DESIGN-DURABILITY-007 cover Windows.
 - **Devices that ignore flushes.** `dm-flakey` keeps every write that reached it before the power
   loss, flushed or not. A real device can lose writes from its own cache. The recovery check
-  covers that case, except for a power loss right after a regular end (DESIGN-DURABILITY-005).
+  covers that case. After a power loss right after a regular end, it runs only when started with
+  `dfs recovery-check --force` (DESIGN-DURABILITY-005).
 - **Every possible moment.** The moments are random, not exhaustive. An alternative that replays
   every write and every flush of a run (`dm-log-writes`) was considered and rejected; see
   DESIGN-DURABILITY-007.

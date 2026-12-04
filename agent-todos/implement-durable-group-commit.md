@@ -93,3 +93,10 @@ The measurements behind the design are in
      findings are in
      [`done/backup-validity-review-deferred-findings.md`](done/backup-validity-review-deferred-findings.md).
   5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.
+     Tasks 1 to 3 are done: the power-loss loop passes 200 of 200 iterations, its negative control
+     fails 39 of 50, and the acceptance criterion of DESIGN-DURABILITY-003 holds on the emulated
+     device. Along the way: `synchronous = FULL` (DESIGN-DURABILITY-001), the session flag in its
+     own transaction and a recovery check across sessions (DESIGN-DURABILITY-005), and
+     `dfs recovery-check --force`. The log sync under the connection lock stays, see
+     [`done/wal-sync-under-the-connection-lock.md`](done/wal-sync-under-the-connection-lock.md).
+     Open: task 4, the unplug test on the USB stick, and the final review.
