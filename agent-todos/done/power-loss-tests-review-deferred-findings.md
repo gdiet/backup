@@ -8,7 +8,7 @@ fresh Opus subagent. The findings are waiting for the developer's decision.
 decided
 **Opened**: 2026-12-04, by a native Windows session (Desktop app)
 **Context**: commits `432ebf19..73453dc8` on `crash-recovery-requirements`;
-[`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md)
+[`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md)
 
 The reviewer's verdict was "Ready to merge: with fixes", with no Critical finding. Its Important
 finding 1 has two parts. The overclaim in the power-loss `README.md` and the missing statement in
@@ -117,4 +117,32 @@ files, so this is low impact. Consider passing the workload mode and allowing em
 
 ## The developer's decision
 
-Not made yet.
+2026-12-04: fix the Minor findings now, and park the rerun as a task of its own.
+
+## What was done
+
+- The rerun of Important finding 1 is parked in
+  [`../power-loss-loop-phase-coverage.md`](../power-loss-loop-phase-coverage.md), together with a
+  negative control for the mount workload.
+- Minor 2: DESIGN-DURABILITY-005 and the code comments say that the flag is durable before the
+  session commits any change, and that a session can write chunk bytes before that.
+- Minor 3: `run.sh` keeps the metadata as the power loss left it as `failed-<n>.meta-before`, next
+  to the kept image, and says that the image holds the state after the check. Not run: the change
+  needs a failing iteration of the loop. shellcheck is clean.
+- Minor 4: the mount-latency note drops the wrong sentence about the control build and states that
+  the measurement covers only the case without contention.
+- Minor 5: the power-loss note records the control with `synchronous = NORMAL`.
+- Minor 6: the unplug `README.md`, the unplug note and DESIGN-DURABILITY-007 say that the
+  consistency of a repository relies on no more than that, and that the last committed group can
+  be lost.
+- Minor 7: the unplug `README.md` says that exFAT was not tested.
+- Minor 8: `check.sh` takes the workload as a third argument and accepts an empty file in `/b` only
+  after a mount. The unplug `start.sh` records the workload for the unplug `check.sh`. A throwaway
+  test with a repository that holds an empty `/b` file failed before the change (the ingest was
+  accepted) and passed after it (rejected after an ingest, accepted after a mount).
+- Minor 9: the overlong header line of `run.sh` is wrapped.
+
+The points the reviewer set aside are recorded in the ledger rulings of the plan. Two of them are
+parked as tasks: the mount negative control in the rerun above, and the measurements on further
+real devices under Windows in
+[`../real-device-gaps-on-windows.md`](../real-device-gaps-on-windows.md).

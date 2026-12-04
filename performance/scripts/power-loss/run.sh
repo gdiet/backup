@@ -11,7 +11,10 @@
 # that check.sh passes on an undisturbed state.
 #
 # Results go to .local/power-loss/results.tsv, one line per iteration, and the output of each
-# iteration to logs/, which holds only the last run. The image of a failed iteration is kept as failed-<n>.img, at most 3.
+# iteration to logs/, which holds only the last run. The image of a failed iteration is kept as
+# failed-<n>.img, at most 3. It holds the state after the check, which can have changed it, for
+# example by marking damage. The metadata as the power loss left it is kept next to it as
+# failed-<n>.meta-before.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
@@ -61,16 +64,21 @@ start_workload() {
   workload_pid=$!
 }
 
-# Runs check.sh on the mounted repository; its output goes to $1.
+# Runs check.sh for the workload $2 on the mounted repository; its output goes to $1.
 check() {
-  as_user "$here/check.sh" "$mnt/repo" "$state" >> "$1" 2>&1
+  as_user "$here/check.sh" "$mnt/repo" "$state" "$2" >> "$1" 2>&1
 }
 
-# Detaches, and keeps the image of a failed iteration $1 if fewer than 3 are kept.
+# Detaches, and keeps the image and the metadata copy of check.sh of a failed iteration $1 if fewer
+# than 3 are kept.
 finish_image() {
   detach
   if [ "$2" = fail ] && [ "$(find "$state" -maxdepth 1 -name 'failed-*.img' | wc -l)" -lt 3 ]; then
     mv "$image" "$state/failed-$1.img"
+    rm -rf "$state/failed-$1.meta-before"
+    if [ -d "$state/work/meta-before" ]; then
+      mv "$state/work/meta-before" "$state/failed-$1.meta-before"
+    fi
   else
     rm -f "$image"
   fi
@@ -92,7 +100,7 @@ for mode in "${modes[@]}"; do
   # Remount, as after a power loss, so that the check sees what reached the device.
   umount "$mnt"
   mount -o "$ext4_opts" "/dev/mapper/$flakey" "$mnt"
-  if check "$log"; then result=pass; else result=fail; fi
+  if check "$log" "$mode"; then result=pass; else result=fail; fi
   printf 'calibration\t%s\t%s\t-\t%s\t-\t%s\n' "$mode" "$seed" "${duration[$mode]}" "$result" \
     >> "$results"
   finish_image "calibration-$mode" "$result"
@@ -124,7 +132,7 @@ for n in $(seq 1 "$iterations"); do
   allow_writes
   mount -o "$ext4_opts" "/dev/mapper/$flakey" "$mnt"
   echo "--- check after a power loss at $delay_ms ms ---" >> "$log"
-  if check "$log"; then
+  if check "$log" "$mode"; then
     result=pass; passed=$((passed + 1))
   else
     result=fail; failed=$((failed + 1))

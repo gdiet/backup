@@ -36,7 +36,9 @@ wsl.exe -d Debian -u root -- performance/scripts/power-loss/run.sh --user <name>
 
 State lives in the git-excluded `.local/power-loss` of the checkout, about 3 GB:
 `results.tsv` with one line per iteration of every run, `logs/` with the output of each iteration of
-the last run, and the image of a failed iteration as `failed-<n>.img`, at most 3.
+the last run, and the image of a failed iteration as `failed-<n>.img`, at most 3. The image holds
+the state after the check, which can have changed it, for example by marking damage. The metadata
+as the power loss left it lies next to it as `failed-<n>.meta-before`.
 
 ## How an iteration works
 
@@ -79,8 +81,9 @@ options.
 3. `dfs damage-events` lists no damage.
 4. `dfs restore --verify` of `/a` and `/b` succeeds: every live file matches its stored hash.
 5. Every file that the template kept in `/a` equals its source, and `/a` holds no other file. Every
-   file in `/b` equals its source or is empty: a mount commits a new file before its content, and
-   the content can be lost with the open group.
+   file in `/b` equals its source. After a mount, a file can also be empty: a mount commits a new
+   file before its content, and the content can be lost with the open group. An ingest commits a
+   file only with its content.
 6. Every file in `committed.txt` exists in `/b` and equals its source: a power loss loses at most
    the open group (DESIGN-DURABILITY-001).
 7. A follow-up `dfs ingest` succeeds and does not replace the overwrite record.

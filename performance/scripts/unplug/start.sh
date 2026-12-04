@@ -56,6 +56,8 @@ committed="$ustate/committed.txt"
 mnt="$ustate/mnt"
 trigger="$ustate/pull.now"
 : > "$committed"
+# check.sh needs the workload: after a mount, a committed file in /b can be empty.
+echo "$mode" > "$ustate/workload"
 rm -f "$trigger"
 mount_pid=""; waiter_pid=""
 cleanup() {

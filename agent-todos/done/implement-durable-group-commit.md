@@ -13,28 +13,28 @@ is on branch `spike/group-commit-sync` and is not merged.
 
 The developer approved the design on 2026-12-02. All decisions below are `Status: decided`:
 
-- [`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md):
+- [`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md):
   DESIGN-DURABILITY-001 to -007. Chunk bytes are durable before their row is committed, through a
   store sync before every group commit. Also the group bounds, a sync that never blocks the
   database connection, the checkpoint before freed space is reused, the session flag and the
   recovery check, failed writes and syncs, and how crash safety is tested.
-- [`../docs/design/damaged-data.md`](../docs/design/damaged-data.md): DESIGN-INTEGRITY-001 to -003.
+- [`../../docs/design/damaged-data.md`](../../docs/design/damaged-data.md): DESIGN-INTEGRITY-001 to -003.
   Damaged rows carry an extended hash, files with damaged recent data become placeholders, and a
   reference ingest skips damaged content.
-- [`../docs/design/stale-backup-detection.md`](../docs/design/stale-backup-detection.md):
+- [`../../docs/design/stale-backup-detection.md`](../../docs/design/stale-backup-detection.md):
   DESIGN-MAINTENANCE-004 to -006. A record of overwritten store ranges next to the store, the
   validity check of a backup, and the partial restore.
 
 The requirements behind them are draft requirements REQ-RELIABILITY-003 to -006,
 REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to -011. The developer wants to review and agree them
 later, once they have proven themselves during the design work. The points for that review are in
-[`review-crash-safety-requirements.md`](review-crash-safety-requirements.md). REQ-RELIABILITY-006
+[`../review-crash-safety-requirements.md`](../review-crash-safety-requirements.md). REQ-RELIABILITY-006
 was narrowed on 2026-12-02, with the developer's agreement: a failed write leaves the repository
 consistent, and only a failed sync makes it possibly damaged, as DESIGN-DURABILITY-006 already
 decided.
 
 The measurements behind the design are in
-[`../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
+[`../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md`](../../performance/notes/2026-12-02-julius-ingest-group-commit-with-store-sync.md).
 
 ## How to start
 
@@ -78,26 +78,42 @@ The measurements behind the design are in
   2. **Plan 2a, damaged data (done):** DESIGN-INTEGRITY-001 to -004. Commits `3e49b2ea` to
      `7199a1b2`. The final review found nothing Critical or Important. Its nine Minor findings
      are fixed, see
-     [`done/damaged-data-review-deferred-findings.md`](done/damaged-data-review-deferred-findings.md).
+     [`damaged-data-review-deferred-findings.md`](damaged-data-review-deferred-findings.md).
   3. **Plan 2b (done):** DESIGN-DURABILITY-005 and the rest of DESIGN-DURABILITY-006: session
      flag, recovery check, per-file reporting of a rolled-back group, ingest Ctrl+C, the report of
      `dfs db-restore`. Commits `4e18dda1` to `87691ae2`, including the fixes of the final review.
      Its seven deferred Minor findings are in
-     [`done/session-flag-review-deferred-findings.md`](done/session-flag-review-deferred-findings.md).
+     [`session-flag-review-deferred-findings.md`](session-flag-review-deferred-findings.md).
      A failed chunk write still aborts an ingest, as REQ-INGEST-004 requires;
      DESIGN-DURABILITY-006 says so now.
   4. **Plan 3 (done):** DESIGN-MAINTENANCE-004 to -006: the overwrite
      record, `dfs db-check-backup`, and the validity check of `dfs db-restore` with placeholders.
      Commits `9a9ad84a` to `c7be1784`, including the fixes of the final review. Its deferred
      findings are in
-     [`done/backup-validity-review-deferred-findings.md`](done/backup-validity-review-deferred-findings.md).
+     [`backup-validity-review-deferred-findings.md`](backup-validity-review-deferred-findings.md).
   5. **Plan 4:** DESIGN-DURABILITY-007 levels 2 and 3, and the mount acceptance measurement.
      Tasks 1 to 3 are done: the power-loss loop passes 200 of 200 iterations, its negative control
      fails 39 of 50, and the acceptance criterion of DESIGN-DURABILITY-003 holds on the emulated
      device. Along the way: `synchronous = FULL` (DESIGN-DURABILITY-001), the session flag in its
      own transaction and a recovery check across sessions (DESIGN-DURABILITY-005), and
      `dfs recovery-check --force`. The log sync under the connection lock stays, see
-     [`done/wal-sync-under-the-connection-lock.md`](done/wal-sync-under-the-connection-lock.md).
+     [`wal-sync-under-the-connection-lock.md`](wal-sync-under-the-connection-lock.md).
      Task 4, the unplug test, is done: all four pulls on a USB stick pass, see
-     [`../performance/notes/2026-12-04-julius-unplug-test.md`](../performance/notes/2026-12-04-julius-unplug-test.md).
-     An SD card failed the device check and is not suitable. Open: the final review.
+     [`../../performance/notes/2026-12-04-julius-unplug-test.md`](../../performance/notes/2026-12-04-julius-unplug-test.md).
+     An SD card failed the device check and is not suitable. The final review found nothing
+     Critical. Its findings are fixed or parked, see
+     [`power-loss-tests-review-deferred-findings.md`](power-loss-tests-review-deferred-findings.md).
+
+## Closed
+
+2026-12-04, Windows desktop session on julius: all five plans are done, on branch
+`crash-recovery-requirements`. What is left is parked in tasks of its own:
+
+- [`../review-crash-safety-requirements.md`](../review-crash-safety-requirements.md): the developer's
+  review of the draft requirements.
+- [`../error-output-after-a-lost-device.md`](../error-output-after-a-lost-device.md): the error
+  output after a lost device.
+- [`../power-loss-loop-phase-coverage.md`](../power-loss-loop-phase-coverage.md): a rerun of the
+  power-loss loop that shows which phases it hits.
+- [`../real-device-gaps-on-windows.md`](../real-device-gaps-on-windows.md): measurements on further
+  real devices under Windows.

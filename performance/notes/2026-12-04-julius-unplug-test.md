@@ -86,7 +86,7 @@ device check had shown by then that the card is not suitable.
 On the USB stick, every pull leaves a repository without damage, with every committed group
 complete. That holds for a pull during a session, during the commit of a mount, and right at the
 start of the next session. The stick loses at most the last confirmed write, and it keeps the order
-of everything before it. dfs relies on no more than that.
+of everything before it. The consistency of a repository relies on no more than that.
 
 The SD card in this card reader does not keep confirmed data, with either removal policy. A
 repository on such a medium can be destroyed by a pull, also when dfs works correctly. A metadata

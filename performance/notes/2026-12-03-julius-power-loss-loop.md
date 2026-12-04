@@ -65,3 +65,9 @@ With [`no-store-sync.patch`](../scripts/power-loss/no-store-sync.patch), 39 of 5
 iterations fail, and the recovery check finds damage in 16 of them. The power-loss
 [`README.md`](../scripts/power-loss/README.md) explains the numbers. The loop therefore detects a
 missing store sync.
+
+A second control comes from the loop itself. With `synchronous = NORMAL`, SQLite syncs the log
+only at a checkpoint, so a commit returns before it is durable. 3 of 6 `mount` iterations then
+fail: files of a committed group are missing after the power loss (check 6). With
+`synchronous = FULL` (DESIGN-DURABILITY-001), a run of 6 iterations of both workloads passes. The
+loop therefore also detects a commit that is not durable.

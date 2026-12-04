@@ -4,7 +4,7 @@
 proven themselves during the design work. That work is done. The review needs the developer.
 **Size**: medium/large (confirm with the user first)
 **Opened**: 2026-12-04, by the Windows desktop session on julius, from the points collected in
-[`implement-durable-group-commit.md`](implement-durable-group-commit.md)
+[`done/implement-durable-group-commit.md`](done/implement-durable-group-commit.md)
 **Context**: [`../requirements/non-functional/reliability.md`](../requirements/non-functional/reliability.md),
 [`../requirements/functional/maintenance.md`](../requirements/functional/maintenance.md),
 [`../requirements/functional/integrity.md`](../requirements/functional/integrity.md)

@@ -4,7 +4,7 @@ Level 3 of DESIGN-DURABILITY-007 in
 [`../../../docs/design/durable-group-commit.md`](../../../docs/design/durable-group-commit.md): a
 USB stick is pulled during a write session on Windows, and the repository on it is checked
 afterwards. It covers what the power-loss loop of [`../power-loss/`](../power-loss/README.md)
-cannot: Windows, NTFS or exFAT, and a real device with its own cache.
+cannot: Windows, NTFS, and a real device with its own cache. exFAT was not tested.
 
 ## Requirements
 
@@ -70,8 +70,9 @@ pull window, as a dry run.
 
 A device is suitable if, over a few pulls, it loses at most the very last confirmed block. Losing
 that block means that the device confirms a write before it is durable. Everything before it still
-arrives in order, which is all that `dfs` relies on. A device that damages blocks it confirmed
-earlier is not suitable.
+arrives in order. The consistency of a repository relies on no more than that. The lost write can
+be the commit of the last group, as after a power loss a moment earlier. A device that damages
+blocks it confirmed earlier is not suitable.
 
 ## Procedure
 

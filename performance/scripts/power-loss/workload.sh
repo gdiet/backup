@@ -24,8 +24,8 @@ mode="$1"; repo="$2"; src="$3"; committed="$4"
 mapfile -t files < <(cd "$src" && find . -type f | sed 's|^\./||' | sort)
 case "$mode" in
   ingest)
-    # One session per top-level directory, so that power losses also hit the start and the end of
-    # a session.
+    # One session per top-level directory, so that power losses can also hit the start and the
+    # end of a session.
     name="$(basename "$src")"
     for dir in "$src"/*/; do
       sub="$(basename "$dir")"

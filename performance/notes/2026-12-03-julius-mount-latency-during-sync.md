@@ -42,8 +42,8 @@ takes longer than 37 ms.
 **What the slow probe at the group end is.** The commit of a group runs under the connection lock
 (DESIGN-DURABILITY-003, phase 2). With `FULL`, it includes the sync of the write-ahead log, which
 costs a few write requests on this device: about 200 ms at 50 ms each. A probe that arrives during
-the commit waits for it. The control build has no log sync, but its store sync still runs under
-the lock, which costs about the same here because the copy's data was already written back.
+the commit waits for it. The control build has no log sync, and its store sync also runs without
+the lock. Why one of its probes is slow at the group end was not determined.
 
 **A/B of an ingest, `NORMAL` against `FULL`.** [`../scripts/slow-disk/measure.sh`](../scripts/slow-disk/measure.sh),
 3 interleaved runs each, mean wall time including the final sync:
@@ -65,6 +65,10 @@ every 30 s, so the share shrinks with their length.
 - The acceptance criterion of DESIGN-DURABILITY-003 holds on this device: no metadata operation
   waits for a running store sync. This was measured on an emulated device, without a contended
   settle job.
+- The measurement covers only the case without contention. The control build syncs an
+  announcement of the overwrite record under the connection lock, so a probe could wait for it
+  there. During the busy seconds, no probe of the control build took longer than 15 ms. The measurement therefore does not show that it
+  detects a metadata operation that waits for a sync.
 - With `synchronous = FULL`, a metadata operation can wait for the log sync of a group commit.
   On this device, that is about 200 ms once per group.
 - The steady writes of a freshly formatted ext4 (lazy init) distorted the first runs of this

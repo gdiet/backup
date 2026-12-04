@@ -476,7 +476,7 @@ fn run_in_group<T>(
         Some(_) => {}
         None => {
             // The first group of a session commits the flag on its own before it begins, so the
-            // flag is durable before the session changes anything (DESIGN-DURABILITY-005).
+            // flag is durable before the session commits any change (DESIGN-DURABILITY-005).
             if !group.session_marked {
                 let tx = conn.transaction()?;
                 session::mark_open(&tx)?;
@@ -3738,7 +3738,7 @@ mod session_flag_tests {
 
     #[test]
     fn the_flag_is_committed_when_the_first_group_begins() {
-        // The flag is durable before the session writes anything, so that any abrupt end of a
+        // The flag is durable before the session commits any change, so that any abrupt end of a
         // session that changed something runs the check (DESIGN-DURABILITY-005).
         let (_dir, repo_root, repo, _other) = repo();
         repo.begin_groups().unwrap();

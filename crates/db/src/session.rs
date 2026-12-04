@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use crate::Error;
 
 /// Sets the flag. Runs in a transaction of its own when the first group of a write session begins,
-/// so the flag is durable before the session changes anything.
+/// so the flag is durable before the session commits any change.
 pub(crate) fn mark_open(conn: &Connection) -> Result<(), Error> {
     conn.execute(
         "UPDATE repository_settings SET write_session_open = 1 WHERE id = 1",

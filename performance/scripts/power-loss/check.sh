@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Checks one repository state after a simulated power loss. Runs as the normal user, never as root.
 #
-#   check.sh <repo> <state-dir>
+#   check.sh <repo> <state-dir> ingest|mount
 #
 # Uses what prepare.sh left in <state-dir>: the sources src/a and src/b, the list a-kept.txt of the
 # files of /a that the template keeps, the template's metadata backup, the small directory
 # src/small, and the list committed.txt that the workload writes. Prints one line per failed check
-# and exits with 1 if any check failed.
+# and exits with 1 if any check failed. The workload that wrote /b decides whether an empty file in
+# /b is accepted.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 . "$here/common.sh"
 
-repo="$1"; st="$2"
+repo="$1"; st="$2"; workload="$3"
+case "$workload" in ingest | mount) ;; *) die "unknown workload: $workload" ;; esac
 work="$st/work"
 failures=0
 fail() {
@@ -53,8 +55,9 @@ if "$dfs" list --repository "$repo" /b > /dev/null 2>&1; then
 fi
 
 # 5. Every file that the template kept in /a is unchanged, and /a holds nothing else. Every file in
-# /b equals its source, or is empty: a file that a mount created in a committed group can lose its
-# content with the open group.
+# /b equals its source. After a mount, a file in /b can also be empty: a file that a mount created
+# in a committed group can lose its content with the open group. An ingest commits a file only with
+# its content.
 while IFS= read -r rel; do
   if [ ! -f "$work/restore/a/$rel" ]; then
     fail "/a/$rel is missing"
@@ -70,7 +73,9 @@ if $has_b && [ -d "$work/restore/b" ]; then
   while IFS= read -r rel; do
     if [ ! -f "$st/src/b/$rel" ]; then
       fail "/b/$rel has no source"
-    elif [ -s "$work/restore/b/$rel" ] && ! cmp -s "$st/src/b/$rel" "$work/restore/b/$rel"; then
+    elif [ "$workload" = mount ] && [ ! -s "$work/restore/b/$rel" ]; then
+      :
+    elif ! cmp -s "$st/src/b/$rel" "$work/restore/b/$rel"; then
       fail "/b/$rel differs from its source"
     fi
   done < <(cd "$work/restore/b" && find . -type f | sed 's|^\./||')

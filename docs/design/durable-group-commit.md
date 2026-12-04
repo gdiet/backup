@@ -209,16 +209,18 @@ It also gives the user the state of REQ-RELIABILITY-003.
 **Session state.** The repository settings hold a flag "write session open":
 
 - A write session sets it in a commit of its own, right before its first group begins. The flag
-  is therefore durable before the session writes any data.
+  is therefore durable before the session commits any change. A session can write chunk bytes
+  before that, for example when it ingests a single file into an existing directory. No committed
+  row references those bytes yet.
 - The final commit of a regular end clears it, after the final sync.
 - An abrupt termination leaves it set. The next session sees that the repository is possibly
   damaged. This also holds for a termination before the first group was committed.
 - A session that changes nothing never begins a group and never sets the flag.
 
-The flag is set before the session writes data, because the device's cache can still hold data of
-earlier sessions. A session that ended regularly synced its data, but a device that ignores
-flushes may not have written it yet. A flag that only the first group commit sets would miss a
-termination during the first group, while that older data is still in the cache.
+The flag is set before the first group, and not by its commit, because the device's cache can
+still hold data of earlier sessions. A session that ended regularly synced its data, but a device
+that ignores flushes may not have written it yet. A flag that only the first group commit sets
+would miss a termination during the first group, while that older data is still in the cache.
 
 The flag lives in the metadata, so every metadata backup carries it (REQ-RELIABILITY-003). Every
 command that opens a repository with the flag set says that the repository is possibly damaged and
@@ -354,7 +356,8 @@ Three levels, from cheap and automatic to manual:
    after each, and the device is unplugged during that. Every block the flush confirmed must be
    intact afterwards. A device that fails this check cannot tell a fault in dfs from its own
    behaviour, so it is not used for the unplug test. Losing only the very last confirmed write is
-   accepted, because the order of everything before it stays intact.
+   accepted, because the order of everything before it stays intact. The repository then stays
+   consistent. It can lose the group committed last, as after a power loss a moment earlier.
 
    A run on a USB stick is recorded in
    [`2026-12-04-julius-unplug-test.md`](../../performance/notes/2026-12-04-julius-unplug-test.md).
