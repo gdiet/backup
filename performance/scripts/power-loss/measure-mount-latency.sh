@@ -7,29 +7,31 @@
 # takes well under a second.
 #
 #   wsl.exe -d Debian -u root -- performance/scripts/power-loss/measure-mount-latency.sh \
-#     --user <name> [--mb N] [--copy-after S] [--dfs PATH]
+#     --user <name> [--mb N] [--copy-after S] [--dfs PATH] [--trace]
 #
 # A writer copies one file of N MiB (default 200) into the mount S seconds (default 3) after the
 # probes start, and then waits 30 s. The probes change the mount every 50 ms, so the group never
 # reaches its idle bound: it ends by its age bound, 30 s after the first probe. A prober runs every
 # 50 ms a lookup of a new name, a mkdir and a directory listing on the mount, and logs the latency
 # of each. A monitor logs every 50 ms the sectors written to the slow device. --dfs measures another
-# build of dfs.
+# build of dfs. --trace runs the mount under strace, which logs every fsync and fdatasync with its
+# file and duration, and records the requests of the slow device with blktrace.
 #
 # Prints the seconds in which the device was busy, and the slowest operations inside and outside
-# them. The raw logs are in .local/power-loss/latency/.
+# them, and with --trace the slowest syncs. The raw logs are in .local/power-loss/latency/.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 . "$here/common.sh"
 
-user=""; mb=200; copy_after=3
+user=""; mb=200; copy_after=3; trace=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --user) user="$2"; shift 2 ;;
     --mb) mb="$2"; shift 2 ;;
     --copy-after) copy_after="$2"; shift 2 ;;
     --dfs) dfs="$2"; shift 2 ;;
+    --trace) trace=1; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -45,7 +47,7 @@ lat_mnt="$state/fuse-latency"
 repo="$slow/repo-latency"
 mkdir -p "$out" "$state"
 chown "$user": "$out" "$state" "$slow"
-rm -f "$out"/*.log
+rm -f "$out"/*.log "$out"/blktrace.*
 source_file="$state/latency-source-$mb.bin"
 if [ ! -f "$source_file" ]; then
   as_user bash -c "openssl enc -aes-128-ctr -nosalt -K 00000000000000000000000000000004 -iv 0 \
@@ -55,6 +57,7 @@ fi
 cleanup() {
   [ -n "${prober_pid:-}" ] && kill "$prober_pid" 2> /dev/null
   [ -n "${monitor_pid:-}" ] && kill "$monitor_pid" 2> /dev/null
+  [ -n "${blktrace_pid:-}" ] && kill -INT "$blktrace_pid" 2> /dev/null
   if findmnt -n "$lat_mnt" > /dev/null 2>&1; then umount -l "$lat_mnt" || true; fi
   true
 }
@@ -65,8 +68,26 @@ as_user "$dfs" create-repo --repository "$repo" > /dev/null
 as_user mkdir -p "$lat_mnt"
 # The mount runs in the cgroup of the slow device, if setup.sh made one, so that its bandwidth cap
 # applies to the writes of the mount.
+blktrace_pid=""
+if [ -n "$trace" ]; then
+  mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+  blktrace -d /dev/mapper/dfs-slow -D "$out" -o blktrace > /dev/null 2>&1 &
+  blktrace_pid=$!
+  # blkparse counts time from the start of the trace. This is that start, close enough to relate
+  # the trace to the other logs.
+  echo "${EPOCHREALTIME/./}" > "$out/blktrace.start"
+fi
 (
   if [ -d /sys/fs/cgroup/dfs-slow ]; then echo "$BASHPID" > /sys/fs/cgroup/dfs-slow/cgroup.procs; fi
+  if [ -n "$trace" ]; then
+    # strace runs as root and starts the mount as the user. A tracer without root makes the kernel
+    # ignore the setuid bit of fusermount3, and the mount fails. --seccomp-bpf would stop the mount
+    # only at the traced calls, but its filter needs `no_new_privs`, which also makes the kernel
+    # ignore that setuid bit. strace therefore stops the mount at every system call.
+    exec strace -f -e 'trace=fsync,fdatasync' -ttt -T -y -o "$out/strace.log" \
+      -u "$user" env HOME="$(getent passwd "$user" | cut -d: -f6)" \
+      PATH="/usr/local/bin:/usr/bin:/bin" "$dfs" mount --repository "$repo" --read-write "$lat_mnt"
+  fi
   exec_as_user "$dfs" mount --repository "$repo" --read-write "$lat_mnt"
 ) > "$out/mount.log" 2>&1 &
 mount_pid=$!
@@ -118,6 +139,12 @@ wait "$prober_pid" "$monitor_pid" 2> /dev/null || true
 prober_pid=""; monitor_pid=""
 as_user fusermount3 -u "$lat_mnt"
 wait "$mount_pid" || true
+if [ -n "$trace" ]; then
+  kill -INT "$blktrace_pid"
+  wait "$blktrace_pid" || true
+  blktrace_pid=""
+  blkparse -D "$out" -i blktrace -o "$out/blktrace.txt" > /dev/null
+fi
 
 # The evaluation works in whole seconds from the first monitor sample. A second in which the device
 # wrote at least 5 MiB is busy: the store sync then writes at the bandwidth cap. The probes write a
@@ -154,3 +181,22 @@ awk -v t0="$t0" '
         max_in[op] / 1000, max_out[op] / 1000
   }
 ' "$out/monitor.log" "$out/prober.log"
+
+# The slowest syncs: start in seconds from the first monitor sample, duration and file. A strace
+# line reads `<pid> <epoch seconds> fdatasync(<fd></path>) = 0 <duration>`. A sync that overlaps
+# a call of another thread is split into an `<unfinished ...>` line and a `<... fdatasync resumed>`
+# line of the same pid.
+if [ -n "$trace" ]; then
+  echo "slowest syncs:"
+  awk -v t0="$t0" '
+    function report(start, duration, file) {
+      gsub(/[<>]/, "", duration)
+      printf "%7.2f s %8.1f ms %s\n", start - t0 / 1e6, duration * 1000, file
+    }
+    $3 ~ /^f(data)?sync\(/ {
+      f = $3; sub(/^[^<]*</, "", f); sub(/>.*$/, "", f)
+      if (/unfinished/) { file[$1] = f; start[$1] = $2 } else report($2, $NF, f)
+    }
+    $3 == "<..." && $4 ~ /^f(data)?sync$/ { report(start[$1], $NF, file[$1]) }
+  ' "$out/strace.log" | sort -k3 -n -r | head -8
+fi
