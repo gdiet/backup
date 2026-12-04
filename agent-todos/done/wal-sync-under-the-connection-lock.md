@@ -7,8 +7,8 @@ in WSL2 follows right away; a real USB hard disk with a write cache would give b
 **Size**: medium/large (confirm with the user first)
 **Opened**: 2026-12-04, by the Windows session with the WSL2 clone on `julius`
 **Context**: DESIGN-DURABILITY-001 and DESIGN-DURABILITY-003 in
-[`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md);
-[`../performance/notes/2026-12-03-julius-mount-latency-during-sync.md`](../performance/notes/2026-12-03-julius-mount-latency-during-sync.md)
+[`../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md);
+[`../performance/notes/2026-12-03-julius-mount-latency-during-sync.md`](../../performance/notes/2026-12-03-julius-mount-latency-during-sync.md)
 
 A group ends in two phases (DESIGN-DURABILITY-003). The long store sync runs without the lock of
 the database connection, and the measurement confirmed that no mount operation waits for it. The
@@ -46,7 +46,7 @@ The developer's plan: measure A first, then decide between "keep it", B and C wi
 
 ## Measurement, 2026-12-04
 
-[`../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md`](../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md),
+[`../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md`](../../performance/notes/2026-12-04-julius-log-sync-at-group-commit-under-load.md),
 on the emulated device in WSL2, with a copy of 1500 MiB and strace and blktrace:
 
 - 19 group commits right after a store sync: log sync 229 to 303 ms each, no store data written
@@ -59,4 +59,11 @@ on the emulated device in WSL2, with a copy of 1500 MiB and strace and blktrace:
 - Not measured: a real hard disk with a write cache, and Windows, whose background writeback may
   put store data at the device during a commit.
 
-Open: the developer decides between "keep it" (A, with a sentence in the manual), B and C.
+## Decision and closing, 2026-12-04
+
+The developer chose A: keep the log sync under the lock. As long as no stalls over 500 ms show up,
+and as long as stalls stay rare, the manual does not mention it. The result and the options B and
+C are recorded in DESIGN-DURABILITY-003, in
+[`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md) ("Alternatives
+considered and deferred: moving the log sync out of the lock"), so that they are found again if
+longer stalls appear. Closed by the Windows session on `julius`.

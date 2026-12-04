@@ -163,6 +163,22 @@ The first sync runs without the lock. A second sync under the lock covers the by
 the first one, and then the commit runs. The second sync is not short on a device with a write
 cache, because the first sync can take long enough for hundreds of megabytes to arrive.
 
+### Alternatives considered and deferred: moving the log sync out of the lock
+
+A stall of about 250 ms, once per group, is accepted. The manual does not mention it. Two ways to
+remove the stall were considered. They are worth revisiting if metadata operations of a mount wait
+longer than 500 ms at a commit, or if such waits become frequent.
+
+- **`synchronous = NORMAL` and an own sync of the log outside the lock.** The commit then writes
+  the log without a sync. After the lock is released, the session syncs the `-wal` file through a
+  handle of its own, and only then counts the group as committed. The cost of the sync stays, but
+  the stall goes away. This relies on details of SQLite: the name and the lifetime of the `-wal`
+  file, and that a sync through another handle covers the same data. On Windows, whether
+  `FlushFileBuffers` on another handle does that is unverified.
+- **A separate read-only connection for lookups and listings.** In WAL mode, a reader does not wait
+  for a commit. Only changing operations such as `mkdir` would still wait for the log sync. This is
+  the largest change, and it also allows parallel reads.
+
 ## DESIGN-DURABILITY-004: Freed space is durable before it is reused
 Status: implemented
 
