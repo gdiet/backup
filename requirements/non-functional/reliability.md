@@ -10,6 +10,10 @@ To the best of the project's knowledge, no sequence of such events destroys the 
 or makes the file tree unreachable. A sequence that is later found to do so is a defect, not an
 accepted limitation.
 
+The guarantee assumes a storage device that keeps the data it has confirmed as written. A device
+that damages such data, for example data it confirmed seconds before it was unplugged, can damage
+the repository in a way that no software can prevent. Such damage is not a defect of DedupFS.
+
 Changes that were not yet durable at the time of the termination may be lost. The next start of
 the software finds a consistent repository that reflects an earlier point in time.
 
@@ -41,6 +45,10 @@ session that ends regularly leaves the repository **clean**. A write session tha
 leaves it **possibly damaged** until the recovery check of REQ-RELIABILITY-004 has run. Abrupt
 termination has the same meaning as in REQ-RELIABILITY-001.
 
+The state reflects what the software knows. A device that confirms writes before they are durable
+can still lose data of a session that ended regularly, if it loses power right after. The state
+does not show that. REQ-RELIABILITY-004 lets the user run the check anyway.
+
 The user can see the state of a repository at any time. Every command that opens a possibly
 damaged repository says so. A read-only operation does not change the state. Removing a stale lock
 (REQ-MAINTENANCE-008 in [`../functional/maintenance.md`](../functional/maintenance.md)) does not
@@ -59,9 +67,10 @@ taking a backup. A user who knows that it is possibly damaged knows that a check
 Status: draft
 Importance: must
 
-A recovery check finds the damage an abrupt termination may have caused. It examines only the data
-written after the last point at which all written data was known to be durable. All data written
-before that point is known to be undamaged by the termination, without examining it.
+A recovery check finds the damage an abrupt termination may have caused. It examines the most
+recently written data, at least everything written after the last point at which all written data
+was durable. It reads further back as long as it finds damage. On a device that keeps what it
+confirmed as written, data written before that point is undamaged by the termination.
 
 The repository reaches such points regularly during a long write session, not only at its end. A
 recovery check therefore takes seconds, not hours, also after a mount session that ran for days or
@@ -70,7 +79,9 @@ REQ-RELIABILITY-002.
 
 The recovery check runs automatically before the next write session on a possibly damaged
 repository starts. It can also be run on its own. Once it has run and has dealt with what it found
-(REQ-RELIABILITY-005), the repository is clean again.
+(REQ-RELIABILITY-005), the repository is clean again. After a regular end, the repository is clean
+and no check runs on its own. A user who knows that the device was unplugged or lost power right
+after a regular end can still run the check.
 
 The recovery check is not a general integrity check. Damage that is unrelated to an abrupt
 termination, such as a defect of the storage medium, is the subject of REQ-INTEGRITY-001 in

@@ -20,3 +20,15 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
    [`../performance/notes/2026-12-04-julius-unplug-test.md`](../performance/notes/2026-12-04-julius-unplug-test.md).
    The requirement could state its premise, a device that keeps what it confirmed as written, in
    the way DESIGN-DURABILITY-001 does. The manual now warns about such devices.
+
+## Progress
+
+- 2026-12-04: points 2 and 3 are done, with the developer's agreement to the wording.
+  REQ-RELIABILITY-001 states its premise, a device that keeps what it confirmed as written.
+  REQ-RELIABILITY-003 says that its state reflects what the software knows. REQ-RELIABILITY-004
+  describes the check as it is built: it reads the most recent data across sessions, and further
+  back as long as it finds damage. It also names the gap after a regular end. The statuses of the
+  draft requirements are still open.
+- Further point raised by the developer: whether REQ-MAINTENANCE-011, the restore of a partly
+  invalid backup, is worth its cost, and how precise REQ-MAINTENANCE-010 needs to be. Most of the
+  complexity of the overwrite record serves REQ-MAINTENANCE-010.
