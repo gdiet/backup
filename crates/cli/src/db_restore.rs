@@ -154,10 +154,7 @@ fn try_run(
         }
     }
     if report.record_replaced_next {
-        message.push_str(
-            "\nnote: the overwrite record does not belong to the replaced metadata; the next \
-             write session replaces it, and other backups then have the answer unknown",
-        );
+        message.push_str(replaced_record_note(&report.verification));
     }
     // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
     // in `docs/design/durable-group-commit.md`).
@@ -181,6 +178,25 @@ fn try_run(
         );
     }
     Ok(message)
+}
+
+/// The note of a restore over a record that the replaced metadata did not trust
+/// (DESIGN-MAINTENANCE-008): the restored metadata counts the record as older than itself.
+fn replaced_record_note(verification: &db::Verification) -> &'static str {
+    match verification {
+        db::Verification::Done {
+            reason: db::UnknownReason::ForeignRecord,
+            ..
+        } => {
+            "\nnote: the overwrite record is not the one the replaced metadata named; the \
+             restored metadata counts it as older than itself, so every other backup now has \
+             the answer unknown, and the next write session replaces the record"
+        }
+        _ => {
+            "\nnote: the overwrite record is an older copy of itself, so every other backup now \
+             has the answer unknown, and the next write session replaces the record"
+        }
+    }
 }
 
 /// What a verification read and found, with a note if some chunks could not be read.
@@ -515,6 +531,31 @@ mod tests {
                  validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
             ),
             "got: {message}"
+        );
+    }
+
+    fn done(reason: db::UnknownReason) -> db::Verification {
+        db::Verification::Done {
+            reason,
+            chunks: 1,
+            bytes: 100,
+            mismatches: 0,
+            unreadable: 0,
+        }
+    }
+
+    #[test]
+    fn the_note_on_a_replaced_record_names_its_case() {
+        assert_eq!(
+            replaced_record_note(&done(db::UnknownReason::ForeignRecord)),
+            "\nnote: the overwrite record is not the one the replaced metadata named; the restored \
+             metadata counts it as older than itself, so every other backup now has the answer \
+             unknown, and the next write session replaces the record"
+        );
+        assert_eq!(
+            replaced_record_note(&done(db::UnknownReason::OlderRecord)),
+            "\nnote: the overwrite record is an older copy of itself, so every other backup now \
+             has the answer unknown, and the next write session replaces the record"
         );
     }
 

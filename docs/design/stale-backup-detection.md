@@ -283,7 +283,7 @@ The check of a backup with counter value c:
    belongs to another repository state, or it was put back to an older copy of itself. The answer
    is **unknown** for every backup. A write session replaces such a record, because it would hand
    out sequence numbers again that the metadata already counts as known. If the current metadata
-   cannot be read, this step is left out.
+   cannot be read, or names no record, this step is left out.
 3. If the backup names another record identity, the answer is **unknown**. A backup that names no
    identity was taken before the record existed.
 4. If c is lower than the horizon H, or greater than the record's highest sequence number, the
@@ -375,9 +375,10 @@ high-water mark. Both let an overwrite during or after such a verification escap
 **What is read.** The candidates are the chunks of the backup that a content links, marked chunks
 included. The others are deleted by a restore in any case (DESIGN-STORE-009 in
 [`byte-store.md`](byte-store.md)). A candidate is skipped if the live metadata has an unmarked chunk
-with the same length, the same hash and the same extents in the same order. The data of such a
-chunk was written and is still referenced, so nothing overwrote it. A marked candidate carries the
-extended hash and never matches, so it is always read.
+that a content links, with the same length, the same hash and the same extents in the same order.
+The data of such a chunk was written and is still referenced, so nothing overwrote it. An unlinked
+live chunk does not count, because the record answers only for linked chunks. A marked candidate
+carries the extended hash and never matches, so it is always read.
 
 The shortcut applies only if the live metadata can be trusted:
 
@@ -395,7 +396,9 @@ The amount read grows with the data that changed between the backup and the live
 the size of the repository. For a backup that is older than the horizon or that names another
 record, this is usually a small part of the repository. If the live metadata is lost, which is the
 usual reason for a restore of an unknown backup, it is the whole backup. The restore therefore
-reports its progress while it reads.
+reports its progress while it reads. It lists all candidates before it reads the first one, and
+reads them in the order of their position in the store, so that the reads are mostly sequential.
+The list is held in memory.
 
 **Who reads.** The `db` crate does not read the store. The caller passes a verifier that reads the
 extents of one chunk, hashes them and compares the hash. The CLI uses the same function as the
@@ -436,9 +439,10 @@ overwritten.
 A restore after such an answer does not let the copy adopt the record. The copy names the record
 with a counter one above the record's highest sequence number. The next write session then replaces
 the record, as it does for the live metadata in this case (DESIGN-MAINTENANCE-004), and every other
-backup gets the answer "unknown". The restore says so. Every other restore adopts the current
-record as before: after a verification, the copy accounts for every overwrite that happened before
-it.
+backup gets the answer "unknown". The restore says so. For a foreign record, the restored metadata
+thus counts the record as older than itself, and the next write session names it as older. Every
+other restore adopts the current record as DESIGN-MAINTENANCE-006 describes: after a verification,
+the copy accounts for every overwrite that happened before it.
 
 If the live metadata is lost, an older copy of the record can be recognized only by a backup whose
 counter is higher than the record's. A record that a device put back to an earlier state, together

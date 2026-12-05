@@ -49,8 +49,11 @@ pub(crate) fn candidates(
     // record was read before, so every overwrite after this state has a higher sequence number.
     live.conn.execute_batch("BEGIN")?;
     let kept = skip_held_chunks(&live.conn, record, &mut all);
-    live.conn.execute_batch("COMMIT")?;
+    // The transaction only reads, so its end cannot lose anything. An error of the lookups comes
+    // first, because a failed COMMIT after it would only hide its cause.
+    let committed = live.conn.execute_batch("COMMIT");
     kept?;
+    committed?;
     Ok(all)
 }
 
@@ -104,8 +107,8 @@ fn skip_held_chunks(
     Ok(())
 }
 
-/// Every chunk of the backup behind `conn` that a content links, marked ones included, ascending
-/// by id.
+/// Every chunk of the backup behind `conn` that a content links, marked ones included, in the
+/// order of their first extent in the store, so that a verification reads mostly sequentially.
 fn linked_chunks(conn: &Connection) -> Result<Vec<Candidate>, Error> {
     let mut statement = conn.prepare(
         "SELECT c.id, c.hash, c.length, e.start, e.stop FROM chunks c \
@@ -130,6 +133,7 @@ fn linked_chunks(conn: &Connection) -> Result<Vec<Candidate>, Error> {
             }),
         }
     }
+    all.sort_by_key(|candidate| candidate.location.extents.first().map(|extent| extent.0));
     Ok(all)
 }
 
@@ -293,6 +297,29 @@ mod tests {
         assert_eq!(unlinked, 1);
         drop(live);
         assert_eq!(candidate_hashes(&repo_root, &backup), vec![vec![0xA0; 20]]);
+    }
+
+    #[test]
+    fn candidates_come_in_store_order() {
+        let (dir, repo_root) = new_repo();
+        let mut a_entry = 0;
+        session(&repo_root, |repo| {
+            a_entry = add_file(repo, "a.txt", 100, 0xA0).1;
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        purge(&repo_root, a_entry);
+        // `/c.txt` gets the highest chunk id and the lowest position.
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let backup = backup(&repo_root, dir.path());
+        let found = candidates(&open_backup(&backup), None, None).unwrap();
+        let hashes: Vec<Vec<u8>> = found
+            .iter()
+            .map(|candidate| candidate.location.hash.clone())
+            .collect();
+        assert_eq!(hashes, vec![vec![0xC0; 20], vec![0xB0; 20]]);
+        assert!(found[0].chunk_id > found[1].chunk_id);
     }
 
     #[test]

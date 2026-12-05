@@ -44,4 +44,25 @@ The reviewer's text, item by item (line numbers as of 1bb09c39):
 
 ## Decision
 
-Open: the developer decides per item whether to fix now, keep parked, or drop.
+2026-12-05: the developer decided to fix all seven items now.
+
+## Done
+
+2026-12-05, by the same Windows desktop-app session:
+
+- M1: the doc comment of `restore_metadata` is wrapped at 100 columns.
+- M2: the behaviour stays. A restore over a foreign record makes the restored metadata count the
+  record as older than itself, and DESIGN-MAINTENANCE-008 and the restore's note now say so.
+- M3: the note after such a restore names its case, foreign record or older copy, and says that
+  every other backup has the answer unknown already. Test
+  `the_note_on_a_replaced_record_names_its_case` (red before the fix).
+- M4: step 2 of DESIGN-MAINTENANCE-005 also names the case of live metadata without a record.
+- M5: the error of the lookups comes before the error of the `COMMIT` of the read transaction. No
+  test: no test setup makes both fail at once, and the change only reorders two `?`.
+- M6: candidates are sorted by the position of their first extent. Test
+  `candidates_come_in_store_order` (red before the fix). DESIGN-MAINTENANCE-008 names the read
+  order and that the list is held in memory.
+- M7: "as before" is replaced by "as DESIGN-MAINTENANCE-006 describes".
+
+DESIGN-MAINTENANCE-008 also says now that an unlinked live chunk does not count for the shortcut,
+which the fix of the review's finding I1 (113a5d82) put into the code.

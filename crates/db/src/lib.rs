@@ -2005,8 +2005,8 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// (DESIGN-MAINTENANCE-008). Without a verifier, such a backup is refused with
 /// [`Error::BackupValidityUnknown`], unless nothing needs reading. Chunks that mismatch or cannot
 /// be read make the backup invalid. An invalid backup is refused with [`Error::BackupInvalid`] if
-/// more live files are affected than [`RestoreOptions::max_affected_files`]. Otherwise its affected chunks are marked damaged in the
-/// copy, and every affected live file becomes an empty placeholder
+/// more live files are affected than [`RestoreOptions::max_affected_files`]. Otherwise its affected
+/// chunks are marked damaged in the copy, and every affected live file becomes an empty placeholder
 /// ([`DamageCheck::RestoreValidity`]). A refusal leaves the live metadata untouched.
 ///
 /// Replaces `repo_root`'s database file with a copy of `backup_path` via a temp-file-then-rename
