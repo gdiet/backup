@@ -346,3 +346,104 @@ nothing and reports the number.
 
 The affected chunks stay referenced by the soft-deleted originals, so the allocator does not hand
 out their ranges again until a purge frees them.
+
+## DESIGN-MAINTENANCE-008: Verifying a backup whose validity is unknown
+Status: draft
+
+When the overwrite record cannot answer, a restore reads the data of the backup and compares it
+with its hashes. `dfs db-restore` takes the option `--verify` for this. The verification runs only
+when the answer is "unknown". A valid or an invalid answer is already exact and needs no reading.
+
+Without `--verify`, a restore refuses an unknown backup. `dfs db-check-backup` reports it as
+unknown. Both name the number of chunks and bytes that a verification would read, so the user can
+judge its cost before starting it. If nothing needs to be read, the answer is "valid" without the
+option. Restoring an unknown backup as it is, without reading anything, was considered and
+rejected. The restored chunk rows would be unmarked. Deduplication would then link new files to
+data that may have been overwritten, which REQ-INTEGRITY-004 forbids.
+
+**Only the restore verifies.** The restore holds the write lock, so nothing writes to the store
+while it reads. Its result is kept in the restored metadata: the copy that replaces the live
+metadata names the current record, so the record answers for every later backup of it. A
+verification as part of `dfs db-check-backup` was considered and rejected. That command holds no
+lock, so a write session can reuse space while it reads. Its result would then be lost, or, if kept
+in a verified copy of the backup, it could report overwritten data as valid. A write session
+announces free space ahead of its reservations and writes into announced space without a new
+entry. A record created after a backup also does not cover the part of the store above its first
+high-water mark. Both let an overwrite during or after such a verification escape the record.
+
+**What is read.** The candidates are the chunks of the backup that a content links, marked chunks
+included. The others are deleted by a restore in any case (DESIGN-STORE-009 in
+[`byte-store.md`](byte-store.md)). A candidate is skipped if the live metadata has an unmarked chunk
+with the same length, the same hash and the same extents in the same order. The data of such a
+chunk was written and is still referenced, so nothing overwrote it. A marked candidate carries the
+extended hash and never matches, so it is always read.
+
+The shortcut applies only if the live metadata can be trusted:
+
+- It is readable, and its "write session open" flag is clear (DESIGN-DURABILITY-005). Otherwise it
+  may itself reference damaged data.
+- It names the current record, and the record answers "valid" for it. Otherwise it may reference
+  overwritten data, for example after a metadata file was copied into the repository by hand.
+
+The record is read first, then the live metadata in one read transaction. The shortcut compares
+content, never chunk ids. A restore copies the backup as it is, and chunk ids continue from the
+restored state. The same id can therefore name different data in the backup and in the live
+metadata.
+
+The amount read grows with the data that changed between the backup and the live state, not with
+the size of the repository. For a backup that is older than the horizon or that names another
+record, this is usually a small part of the repository. If the live metadata is lost, which is the
+usual reason for a restore of an unknown backup, it is the whole backup. The restore therefore
+reports its progress while it reads.
+
+**Who reads.** The `db` crate does not read the store. The caller passes a verifier that reads the
+extents of one chunk, hashes them and compares the hash. The CLI uses the same function as the
+recovery check (DESIGN-DURABILITY-005). Bytes missing from the store count as a mismatch.
+
+A chunk that cannot be read counts as a mismatch as well, and the answer reports such chunks
+separately. Ending the verification at a read error was considered and rejected. A permanent read
+error, such as a defective sector, would then make the backup impossible to restore, in exactly the
+situation a restore is meant for. The user sees that the cause was a read error, not overwritten
+data. After a temporary error, for example a device that was disconnected, the user restores
+again. After a permanent one, the user accepts the affected files as placeholders.
+
+**What a mismatch does.** The mismatched chunks lead to their contents and live files, as for an
+invalid answer of DESIGN-MAINTENANCE-005. The answer is then "invalid", and the restore deals with
+it as DESIGN-MAINTENANCE-006 describes, with the same maximum of affected files. A marked chunk that
+mismatches is not marked again, but the live files of its contents still become placeholders. A
+marked chunk that matches keeps its mark: the verification confirms only that its bytes are those
+of its hash now, not why it was marked.
+
+**More affected files than the maximum.** The restore refuses and reports the number, as for an
+invalid answer of the record. The result of the verification is then lost, and a second restore
+with a higher maximum reads the data again. The user avoids this by giving the maximum that is
+acceptable together with `--verify`, before the reading starts. Asking at a terminal whether to
+accept the affected files was considered and rejected. No other command reads input from the user.
+The restore would hold the write lock while it waits for an answer, and it would behave
+differently in a script. Keeping the result of a refused verification for a later restore was
+considered and rejected as well. The write lock is free between the two restores, so the kept
+result could miss overwrites, for the same reasons as a verification without the lock.
+
+**A record that does not belong to the live metadata.** The record is an older copy of itself if a
+metadata state that names it knows a higher sequence number than the record holds. The record is
+foreign if the live metadata names another record. In both cases it can miss overwrites that the
+live metadata already counts as known. The check compares the record with the backup and with the
+live metadata, if it is readable, and answers "unknown" in all these cases. A backup that is
+checked against such a record could otherwise be reported as valid although its data was
+overwritten.
+
+A restore after such an answer does not let the copy adopt the record. The copy names the record
+with a counter one above the record's highest sequence number. The next write session then replaces
+the record, as it does for the live metadata in this case (DESIGN-MAINTENANCE-004), and every other
+backup gets the answer "unknown". The restore says so. Every other restore adopts the current
+record as before: after a verification, the copy accounts for every overwrite that happened before
+it.
+
+If the live metadata is lost, an older copy of the record can be recognized only by a backup whose
+counter is higher than the record's. A record that a device put back to an earlier state, together
+with the metadata, is the case of a device that loses confirmed writes (REQ-RELIABILITY-001), which
+the check does not cover.
+
+**What the answer reports.** For an unknown answer, the number of chunks and bytes a verification
+would read. After a verification, the number it read, the number of mismatches, and the number of
+chunks that could not be read.
