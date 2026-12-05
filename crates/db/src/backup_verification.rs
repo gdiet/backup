@@ -136,24 +136,14 @@ pub(crate) fn amount(candidates: &[Candidate]) -> (u64, u64) {
 }
 
 /// What [`verify`] found.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the restore does not verify yet")
-)]
 pub(crate) struct Outcome {
     /// The ids of the chunks that mismatched or could not be read.
     pub(crate) mismatched: BTreeSet<i64>,
     pub(crate) mismatches: u64,
     pub(crate) unreadable: u64,
-    pub(crate) chunks: u64,
-    pub(crate) bytes: u64,
 }
 
 /// Lets `verifier` read every one of `candidates`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the restore does not verify yet")
-)]
 pub(crate) fn verify(candidates: &[Candidate], verifier: &mut dyn Verifier) -> Outcome {
     let (chunks, bytes) = amount(candidates);
     verifier.start(chunks, bytes);
@@ -161,8 +151,6 @@ pub(crate) fn verify(candidates: &[Candidate], verifier: &mut dyn Verifier) -> O
         mismatched: BTreeSet::new(),
         mismatches: 0,
         unreadable: 0,
-        chunks,
-        bytes,
     };
     for candidate in candidates {
         match verifier.verify_chunk(&candidate.location) {
@@ -404,8 +392,6 @@ mod tests {
         assert_eq!(called, vec![1, 2, 3]);
         assert_eq!(outcome.mismatches, 1);
         assert_eq!(outcome.unreadable, 1);
-        assert_eq!(outcome.chunks, 3);
-        assert_eq!(outcome.bytes, 60);
         assert_eq!(
             outcome.mismatched.into_iter().collect::<Vec<_>>(),
             vec![2, 3]

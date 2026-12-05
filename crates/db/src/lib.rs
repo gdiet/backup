@@ -132,8 +132,8 @@ pub enum Error {
     /// read) - checked before anything about the live repository is touched.
     InvalidBackup(PathBuf),
     /// [`restore_metadata`] refused a backup whose validity is unknown
-    /// (DESIGN-MAINTENANCE-006), because [`RestoreOptions::restore_unknown`] was not set. A
-    /// verification would read `chunks` chunks with `bytes` bytes (DESIGN-MAINTENANCE-008).
+    /// (DESIGN-MAINTENANCE-006), because no verifier was given. A verification would read `chunks`
+    /// chunks with `bytes` bytes (DESIGN-MAINTENANCE-008).
     BackupValidityUnknown {
         reason: UnknownReason,
         chunks: u64,
@@ -143,6 +143,8 @@ pub enum Error {
     /// than [`RestoreOptions::max_affected_files`] allows (DESIGN-MAINTENANCE-006).
     BackupInvalid {
         affected_files: usize,
+        /// Whether the answer came from a verification, which a second restore repeats.
+        verified: bool,
     },
     /// A path this crate needs to pass through as SQL text (e.g. [`Repository::backup_metadata`]'s
     /// own `VACUUM INTO` target) is not valid UTF-8 - rusqlite's parameter binding has no other way
@@ -293,7 +295,7 @@ impl std::fmt::Display for Error {
             Error::BackupValidityUnknown { reason, .. } => {
                 write!(f, "the validity of the backup is unknown: {reason}")
             }
-            Error::BackupInvalid { affected_files } => write!(
+            Error::BackupInvalid { affected_files, .. } => write!(
                 f,
                 "the backup is invalid: {affected_files} file(s) reference data that was \
                  overwritten since the backup was taken"
@@ -1984,11 +1986,12 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// Before the copy replaces anything, the chunks that no content of the backup links are deleted
 /// from it, and [`RestoreReport::unlinked_bytes`] reports the bytes they held.
 ///
-/// Then the copy is checked against the overwrite record (DESIGN-MAINTENANCE-006). A backup of
-/// unknown validity is refused with [`Error::BackupValidityUnknown`] unless
-/// [`RestoreOptions::restore_unknown`] is set. An invalid backup is refused with
-/// [`Error::BackupInvalid`] if more live files are affected than
-/// [`RestoreOptions::max_affected_files`]. Otherwise its affected chunks are marked damaged in the
+/// Then the copy is checked against the overwrite record (DESIGN-MAINTENANCE-006). If the record
+/// cannot answer, `verifier` reads the chunks of the backup that the live metadata does not hold
+/// (DESIGN-MAINTENANCE-008). Without a verifier, such a backup is refused with
+/// [`Error::BackupValidityUnknown`], unless nothing needs reading. Chunks that mismatch or cannot
+/// be read make the backup invalid. An invalid backup is refused with [`Error::BackupInvalid`] if
+/// more live files are affected than [`RestoreOptions::max_affected_files`]. Otherwise its affected chunks are marked damaged in the
 /// copy, and every affected live file becomes an empty placeholder
 /// ([`DamageCheck::RestoreValidity`]). A refusal leaves the live metadata untouched.
 ///
@@ -2005,6 +2008,7 @@ pub fn restore_metadata(
     repo_root: &Path,
     backup_path: &Path,
     options: &RestoreOptions,
+    verifier: Option<&mut dyn Verifier>,
 ) -> Result<RestoreReport, Error> {
     ensure_repository_exists(repo_root)?;
 
@@ -2028,7 +2032,9 @@ pub fn restore_metadata(
 
     let prepared = fs::copy(backup_path, &temp_path)
         .map_err(Error::from)
-        .and_then(|_| prepare_restore_copy(&temp_path, repo_root, live.as_ref(), options));
+        .and_then(|_| {
+            prepare_restore_copy(&temp_path, repo_root, live.as_ref(), options, verifier)
+        });
     // An open connection to the file that is about to be replaced can make the rename fail on
     // Windows.
     drop(live);
@@ -2054,6 +2060,7 @@ pub fn restore_metadata(
         restored_session_open,
         unlinked_bytes: prepared.unlinked_bytes,
         validity: prepared.validity,
+        verification: prepared.verification,
         placeholders: prepared.placeholders,
         record_replaced_next: prepared.record_replaced_next,
     })
@@ -2061,7 +2068,8 @@ pub fn restore_metadata(
 
 /// Prepares the copy of a backup at `path` before it replaces the live metadata: frees the chunks
 /// that no content links (DESIGN-STORE-009 in `docs/design/byte-store.md`), then checks the copy
-/// against the overwrite record and the replaced metadata `live`, marks what was overwritten
+/// against the overwrite record and the replaced metadata `live`, verifies it with `verifier` if
+/// the record cannot answer (DESIGN-MAINTENANCE-008), marks what was overwritten
 /// (DESIGN-MAINTENANCE-006), and lets the copy refer to the record. Everything runs on the copy, so
 /// a failure or a refusal leaves the live metadata untouched.
 // A restored chunk row that no content links can describe bytes that a later write session
@@ -2074,6 +2082,7 @@ fn prepare_restore_copy(
     repo_root: &Path,
     live: Option<&validity::LiveState>,
     options: &RestoreOptions,
+    verifier: Option<&mut dyn Verifier>,
 ) -> Result<PreparedCopy, Error> {
     let mut conn = Connection::open(path)?;
     connection::configure_write_connection(&conn)?;
@@ -2083,71 +2092,98 @@ fn prepare_restore_copy(
     tx.commit()?;
 
     let (check, record) = validity::check_against_record_of(&conn, repo_root, live)?;
-    let mut placeholders = Vec::new();
-    match &check.validity {
-        Validity::Valid => {}
-        Validity::Unknown(reason) => {
-            if !options.restore_unknown {
-                let candidates = backup_verification::candidates(&conn, record.as_ref(), live)?;
-                let (chunks, bytes) = backup_verification::amount(&candidates);
+    // Why the record cannot answer, kept after a verification has settled the answer.
+    let record_reason = match &check.validity {
+        Validity::Unknown(reason) => Some(reason.clone()),
+        Validity::Valid | Validity::Invalid { .. } => None,
+    };
+    let mut validity = check.validity;
+    let mut verification = Verification::NotNeeded;
+    if let Some(reason) = &record_reason {
+        let candidates = backup_verification::candidates(&conn, record.as_ref(), live)?;
+        let (chunks, bytes) = backup_verification::amount(&candidates);
+        let outcome = match verifier {
+            _ if chunks == 0 => None,
+            Some(verifier) => Some(backup_verification::verify(&candidates, verifier)),
+            None => {
                 return Err(Error::BackupValidityUnknown {
                     reason: reason.clone(),
                     chunks,
                     bytes,
                 });
             }
-        }
-        Validity::Invalid {
-            chunk_ids,
-            content_ids,
-            live_paths,
-        } => {
-            if live_paths.len() > options.max_affected_files {
-                return Err(Error::BackupInvalid {
-                    affected_files: live_paths.len(),
-                });
-            }
-            let tx = conn.transaction()?;
-            let empty_content_id =
-                content::find_or_create_content(&tx, 0, &options.empty_content_hash, &[])?;
-            // The copy has no other user, so a small cache of its own is enough.
-            let mut cache = name_cache::NameCache::new(16);
-            let mut events = damage::record_damage(
-                &tx,
-                &mut cache,
-                chunk_ids,
-                DamageCheck::RestoreValidity,
-                options.time_millis,
-                empty_content_id,
-            )?;
-            // A content that an earlier check marked but kept in the tree is not marked again, so
-            // its live files are replaced here (DESIGN-MAINTENANCE-006).
-            events.extend(damage::replace_live_files_of(
-                &tx,
-                &mut cache,
-                content_ids,
-                DamageCheck::RestoreValidity,
-                options.time_millis,
-                empty_content_id,
-            )?);
-            tx.commit()?;
-            placeholders = events
-                .into_iter()
-                .filter(|event| event.action == DamageAction::ReplacedByPlaceholder)
-                .filter_map(|event| event.path)
-                .collect();
-            placeholders.sort();
-        }
+        };
+        let (mismatches, unreadable) = outcome
+            .as_ref()
+            .map_or((0, 0), |outcome| (outcome.mismatches, outcome.unreadable));
+        validity = validity::affected(
+            &conn,
+            outcome
+                .map(|outcome| outcome.mismatched)
+                .unwrap_or_default(),
+        )?;
+        verification = Verification::Done {
+            reason: reason.clone(),
+            chunks,
+            bytes,
+            mismatches,
+            unreadable,
+        };
     }
-    // The copy now accounts for every overwrite the record knows: a valid backup references none
-    // of them, the overlaps of an invalid one are marked, and an unknown one is restored as it is
-    // on request. Naming the current record keeps it in place (DESIGN-MAINTENANCE-006), unless it
-    // does not belong to the replaced metadata (DESIGN-MAINTENANCE-008).
+    let mut placeholders = Vec::new();
+    if let Validity::Invalid {
+        chunk_ids,
+        content_ids,
+        live_paths,
+    } = &validity
+    {
+        if live_paths.len() > options.max_affected_files {
+            return Err(Error::BackupInvalid {
+                affected_files: live_paths.len(),
+                verified: record_reason.is_some(),
+            });
+        }
+        let tx = conn.transaction()?;
+        let empty_content_id =
+            content::find_or_create_content(&tx, 0, &options.empty_content_hash, &[])?;
+        // The copy has no other user, so a small cache of its own is enough.
+        let mut cache = name_cache::NameCache::new(16);
+        let mut events = damage::record_damage(
+            &tx,
+            &mut cache,
+            chunk_ids,
+            DamageCheck::RestoreValidity,
+            options.time_millis,
+            empty_content_id,
+        )?;
+        // A content that an earlier check marked but kept in the tree is not marked again, so
+        // its live files are replaced here (DESIGN-MAINTENANCE-006).
+        events.extend(damage::replace_live_files_of(
+            &tx,
+            &mut cache,
+            content_ids,
+            DamageCheck::RestoreValidity,
+            options.time_millis,
+            empty_content_id,
+        )?);
+        tx.commit()?;
+        placeholders = events
+            .into_iter()
+            .filter(|event| event.action == DamageAction::ReplacedByPlaceholder)
+            .filter_map(|event| event.path)
+            .collect();
+        placeholders.sort();
+    }
+    // The copy now accounts for every overwrite before this restore: a valid backup references
+    // none, and the overlaps or mismatches of an invalid one are marked. Naming the current record
+    // keeps it in place (DESIGN-MAINTENANCE-006), unless it does not belong to the replaced
+    // metadata (DESIGN-MAINTENANCE-008).
     let record_replaced_next =
-        validity::settle_record_reference(&conn, repo_root, &check.validity)?;
+        validity::settle_record_reference(&conn, repo_root, record_reason.as_ref())?;
     Ok(PreparedCopy {
         unlinked_bytes,
-        validity: check.validity,
+        validity,
+        verification,
         placeholders,
         record_replaced_next,
     })
@@ -2157,6 +2193,7 @@ fn prepare_restore_copy(
 struct PreparedCopy {
     unlinked_bytes: u64,
     validity: Validity,
+    verification: Verification,
     placeholders: Vec<String>,
     record_replaced_next: bool,
 }
@@ -2167,8 +2204,6 @@ struct PreparedCopy {
 pub struct RestoreOptions {
     /// The most live files that may become placeholders when the backup is invalid.
     pub max_affected_files: usize,
-    /// Restore a backup of unknown validity as it is.
-    pub restore_unknown: bool,
     /// The hash of the empty content, which a placeholder gets.
     pub empty_content_hash: Vec<u8>,
     /// The time of the placeholders and of their damage events.
@@ -2212,6 +2247,8 @@ pub struct RestoreReport {
     pub unlinked_bytes: u64,
     /// The validity of the backup (DESIGN-MAINTENANCE-006).
     pub validity: Validity,
+    /// Whether the data of the backup was read to settle its validity (DESIGN-MAINTENANCE-008).
+    pub verification: Verification,
     /// The paths of the live files that became placeholders because their data was overwritten.
     pub placeholders: Vec<String>,
     /// Whether the overwrite record does not belong to the replaced metadata, so that the next
@@ -2254,14 +2291,19 @@ mod tests {
     }
 
     /// Options for the restore tests that are not about the validity check: their repositories
-    /// have no overwrite record, so their backups are of unknown validity.
+    /// have no overwrite record, so their backups are of unknown validity and are verified with
+    /// [`all_intact`].
     fn restore_options() -> RestoreOptions {
         RestoreOptions {
             max_affected_files: 0,
-            restore_unknown: true,
             empty_content_hash: vec![0xEE; 20],
             time_millis: 0,
         }
+    }
+
+    /// A verifier that finds every chunk intact.
+    fn all_intact(_: &ChunkLocation) -> Result<bool, String> {
+        Ok(true)
     }
 
     #[test]
@@ -2999,8 +3041,13 @@ mod tests {
         repo.mkdir(0, "after-backup", 200).unwrap();
         drop(repo);
 
-        restore_metadata(&repo_root, &backup_path, &restore_options())
-            .expect("restore must succeed");
+        restore_metadata(
+            &repo_root,
+            &backup_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .expect("restore must succeed");
 
         let repo = open_repository(&repo_root).expect("open after restore must succeed");
         assert!(
@@ -3126,7 +3173,13 @@ mod tests {
         repo.backup_metadata(&backup_path).unwrap();
         drop(repo);
 
-        let report = restore_metadata(&repo_root, &backup_path, &restore_options()).unwrap();
+        let report = restore_metadata(
+            &repo_root,
+            &backup_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap();
 
         assert_eq!(report.unlinked_bytes, 25);
         let leftovers: Vec<_> = fs::read_dir(repo_root.join(META_DIR))
@@ -3165,7 +3218,13 @@ mod tests {
             .backup_metadata(&open_backup)
             .unwrap();
 
-        let report = restore_metadata(&repo_root, &clean_backup, &restore_options()).unwrap();
+        let report = restore_metadata(
+            &repo_root,
+            &clean_backup,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap();
         assert_eq!(
             (
                 report.replaced_session_open,
@@ -3174,7 +3233,13 @@ mod tests {
             ),
             (Some(true), false, 0)
         );
-        let report = restore_metadata(&repo_root, &open_backup, &restore_options()).unwrap();
+        let report = restore_metadata(
+            &repo_root,
+            &open_backup,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap();
         assert_eq!(
             (
                 report.replaced_session_open,
@@ -3201,7 +3266,13 @@ mod tests {
         )
         .unwrap();
 
-        let report = restore_metadata(&repo_root, &backup, &restore_options()).unwrap();
+        let report = restore_metadata(
+            &repo_root,
+            &backup,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap();
         assert_eq!(report.replaced_session_open, None);
         assert!(open_repository(&repo_root).is_ok());
     }
@@ -3225,8 +3296,13 @@ mod tests {
         fs::write(&wal_path, b"stale wal frames from a crashed prior session").unwrap();
         fs::write(&shm_path, b"stale shm").unwrap();
 
-        restore_metadata(&repo_root, &backup_path, &restore_options())
-            .expect("restore must succeed");
+        restore_metadata(
+            &repo_root,
+            &backup_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .expect("restore must succeed");
 
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());
@@ -3240,7 +3316,13 @@ mod tests {
         let bogus_path = dir.path().join("bogus.sqlite3");
         fs::write(&bogus_path, b"not a database").unwrap();
 
-        let err = restore_metadata(&repo_root, &bogus_path, &restore_options()).unwrap_err();
+        let err = restore_metadata(
+            &repo_root,
+            &bogus_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::InvalidBackup(_)));
 
         // The live repository must be left untouched by a refused restore.
@@ -3261,7 +3343,13 @@ mod tests {
             .unwrap();
         drop(unrelated);
 
-        let err = restore_metadata(&repo_root, &unrelated_path, &restore_options()).unwrap_err();
+        let err = restore_metadata(
+            &repo_root,
+            &unrelated_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::InvalidBackup(_)));
     }
 

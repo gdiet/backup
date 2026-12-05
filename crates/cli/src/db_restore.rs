@@ -51,13 +51,12 @@ fn try_run(
 
     let options = db::RestoreOptions {
         max_affected_files: choices.max_affected_files,
-        restore_unknown: choices.restore_unknown_validity,
         empty_content_hash: crate::settle::empty_content_hash().to_vec(),
         time_millis,
     };
     let report =
-        db::restore_metadata(repo_path, backup_path, &options).map_err(|err| match err {
-            db::Error::BackupInvalid { affected_files } => format!(
+        db::restore_metadata(repo_path, backup_path, &options, None).map_err(|err| match err {
+            db::Error::BackupInvalid { affected_files, .. } => format!(
                 "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
              files replaced by empty placeholders; dfs db-check-backup lists them."
             ),
@@ -253,10 +252,18 @@ mod tests {
     #[test]
     fn db_restore_names_the_option_for_a_backup_of_unknown_validity() {
         let (repo, dir) = setup();
-        let backup_path = dir.path().join("backup.sqlite3");
-        repo.backup_metadata(&backup_path).unwrap();
         drop(repo);
         let repo_root = dir.path().join("repo");
+        // The backup needs data: a backup without stored data has nothing to read and is valid.
+        session(&repo_root, |repo| {
+            add_file(repo, "a.txt", 100, 0xA0);
+        });
+        let backup_path = dir.path().join("backup.sqlite3");
+        db::open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup_path)
+            .unwrap();
+        std::fs::remove_file(repo_root.join("overwrite-record")).unwrap();
         let message = try_run(
             &repo_root,
             false,
@@ -271,22 +278,6 @@ mod tests {
             "error: the validity of the backup is unknown: the repository has no overwrite \
              record\nRestoring it may resolve files to overwritten data. Pass \
              --restore-unknown-validity to restore it anyway."
-        );
-        let message = try_run(
-            &repo_root,
-            false,
-            &backup_path,
-            ANY_VALIDITY,
-            0,
-            &LockSlot::default(),
-        )
-        .unwrap();
-        assert!(
-            message.contains(
-                "backup validity: unknown (the repository has no overwrite record); restored as \
-                 it is"
-            ),
-            "got: {message}"
         );
     }
 

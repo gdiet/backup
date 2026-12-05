@@ -197,8 +197,9 @@ pub(crate) fn check_against_record_of(
 }
 
 /// Lets the restore copy behind `conn` refer to the current overwrite record of the repository at
-/// `repo_root`. Nothing without a readable record. Returns whether the next write session replaces
-/// the record.
+/// `repo_root`. `record_reason` tells why the record could not answer for the backup, if it could
+/// not. Nothing without a readable record. Returns whether the next write session replaces the
+/// record.
 ///
 /// A record that belongs to the replaced metadata is adopted, with its highest sequence number as
 /// the counter (DESIGN-MAINTENANCE-006). The next write session then keeps it, so every other
@@ -209,7 +210,7 @@ pub(crate) fn check_against_record_of(
 pub(crate) fn settle_record_reference(
     conn: &Connection,
     repo_root: &Path,
-    validity: &Validity,
+    record_reason: Option<&UnknownReason>,
 ) -> Result<bool, Error> {
     let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
         Ok(Some(record)) => record,
@@ -217,8 +218,8 @@ pub(crate) fn settle_record_reference(
         Err(RecordError::Io(err)) => return Err(err.into()),
     };
     let untrusted = matches!(
-        validity,
-        Validity::Unknown(UnknownReason::OlderRecord | UnknownReason::ForeignRecord)
+        record_reason,
+        Some(UnknownReason::OlderRecord | UnknownReason::ForeignRecord)
     );
     let counter = if untrusted {
         record.highest_seq() + 1
@@ -585,10 +586,9 @@ mod tests {
 
     const EMPTY_HASH: [u8; 20] = [0xEE; 20];
 
-    fn options(max_affected_files: usize, restore_unknown: bool) -> crate::RestoreOptions {
+    fn options(max_affected_files: usize) -> crate::RestoreOptions {
         crate::RestoreOptions {
             max_affected_files,
-            restore_unknown,
             empty_content_hash: EMPTY_HASH.to_vec(),
             time_millis: 5_000,
         }
@@ -607,9 +607,15 @@ mod tests {
     #[test]
     fn restore_refuses_an_invalid_backup_and_leaves_the_live_metadata_untouched() {
         let (_dir, repo_root, backup) = an_invalid_backup();
-        let err = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap_err();
+        let err = crate::restore_metadata(&repo_root, &backup, &options(0), None).unwrap_err();
         assert!(
-            matches!(err, crate::Error::BackupInvalid { affected_files: 1 }),
+            matches!(
+                err,
+                crate::Error::BackupInvalid {
+                    affected_files: 1,
+                    verified: false
+                }
+            ),
             "{err:?}"
         );
         let repo = open_repository(&repo_root).unwrap();
@@ -620,7 +626,7 @@ mod tests {
     #[test]
     fn restore_turns_the_affected_files_into_placeholders_within_the_maximum() {
         let (_dir, repo_root, backup) = an_invalid_backup();
-        let report = crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        let report = crate::restore_metadata(&repo_root, &backup, &options(1), None).unwrap();
         assert!(matches!(report.validity, Validity::Invalid { .. }));
         assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
         let repo = open_repository(&repo_root).unwrap();
@@ -632,7 +638,7 @@ mod tests {
     #[test]
     fn a_restore_placeholder_is_recorded_as_a_damage_event_of_the_restore_check() {
         let (_dir, repo_root, backup) = an_invalid_backup();
-        crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        crate::restore_metadata(&repo_root, &backup, &options(1), None).unwrap();
         let events = open_repository(&repo_root)
             .unwrap()
             .damage_events()
@@ -647,31 +653,218 @@ mod tests {
     #[test]
     fn restore_of_a_valid_backup_reports_it_and_marks_nothing() {
         let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
-        let report = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap();
+        let report = crate::restore_metadata(&repo_root, &backup, &options(0), None).unwrap();
         assert_eq!(report.validity, Validity::Valid);
         assert!(report.placeholders.is_empty());
         let repo = open_repository(&repo_root).unwrap();
         assert!(repo.damage_events().unwrap().is_empty());
     }
 
+    /// A verifier that finds every chunk intact.
+    fn intact(_: &crate::ChunkLocation) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// A verifier that finds the chunk of `/a.txt` (filled with 0xA0) mismatched.
+    fn a_mismatched(chunk: &crate::ChunkLocation) -> Result<bool, String> {
+        Ok(chunk.original_hash() != [0xA0; 20])
+    }
+
+    /// A verifier that cannot read the chunk of `/a.txt`.
+    fn a_unreadable(chunk: &crate::ChunkLocation) -> Result<bool, String> {
+        if chunk.original_hash() == [0xA0; 20] {
+            Err("read error".to_string())
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn no_restore_temp_file(repo_root: &std::path::Path) -> bool {
+        !fs::read_dir(repo_root.join("meta")).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("dfs-restore-tmp")
+        })
+    }
+
     #[test]
-    fn restore_refuses_an_unknown_backup_unless_asked() {
-        let (dir, repo_root) = new_repo();
-        let backup = backup(&repo_root, dir.path());
-        let err = crate::restore_metadata(&repo_root, &backup, &options(0, false)).unwrap_err();
+    fn restore_refuses_an_unknown_backup_and_names_the_amount() {
+        let (_dir, repo_root, backup, _) = an_unknown_backup_with_a_purged_file();
+        let err = crate::restore_metadata(&repo_root, &backup, &options(0), None).unwrap_err();
         assert!(
             matches!(
                 err,
                 crate::Error::BackupValidityUnknown {
-                    reason: UnknownReason::NoRecord,
-                    ..
+                    reason: UnknownReason::OtherRecord,
+                    chunks: 1,
+                    bytes: 100
                 }
             ),
             "{err:?}"
         );
-        let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
-        assert_eq!(report.validity, Validity::Unknown(UnknownReason::NoRecord));
-        assert!(report.placeholders.is_empty());
+        let repo = open_repository(&repo_root).unwrap();
+        assert!(repo.resolve_path("/c.txt").unwrap().is_some());
+        assert!(repo.resolve_path("/a.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_verified_restore_keeps_the_current_record() {
+        let (dir, repo_root, backup, _) = an_unknown_backup_with_a_purged_file();
+        let current_id = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap()
+            .id();
+        let newer_dir = dir.path().join("newer");
+        fs::create_dir(&newer_dir).unwrap();
+        let newer_backup = super::test_support::backup(&repo_root, &newer_dir);
+        let mut calls = 0;
+        let mut counting = |chunk: &crate::ChunkLocation| {
+            calls += 1;
+            intact(chunk)
+        };
+        let report =
+            crate::restore_metadata(&repo_root, &backup, &options(0), Some(&mut counting)).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(report.validity, Validity::Valid);
+        assert!(matches!(
+            report.verification,
+            Verification::Done {
+                reason: UnknownReason::OtherRecord,
+                chunks: 1,
+                bytes: 100,
+                mismatches: 0,
+                unreadable: 0
+            }
+        ));
+        assert!(!report.record_replaced_next);
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.load_free_space().unwrap().record_replaced, None);
+        drop(repo);
+        let record = overwrite::load(&repo_root.join(RECORD_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.id(), current_id);
+        assert_eq!(
+            check_backup(&repo_root, &newer_backup).unwrap().validity,
+            Validity::Valid
+        );
+    }
+
+    #[test]
+    fn a_verified_mismatch_becomes_a_placeholder_within_the_maximum() {
+        let (_dir, repo_root, backup, _) = an_unknown_backup_with_a_purged_file();
+        let err =
+            crate::restore_metadata(&repo_root, &backup, &options(0), Some(&mut a_mismatched))
+                .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::BackupInvalid {
+                    affected_files: 1,
+                    verified: true
+                }
+            ),
+            "{err:?}"
+        );
+        let report =
+            crate::restore_metadata(&repo_root, &backup, &options(1), Some(&mut a_mismatched))
+                .unwrap();
+        assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
+        assert!(matches!(
+            report.verification,
+            Verification::Done { mismatches: 1, .. }
+        ));
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.resolve_path("/a.txt").unwrap().unwrap().size, 0);
+        assert_eq!(repo.resolve_path("/b.txt").unwrap().unwrap().size, 50);
+        let events = repo.damage_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].found_by, crate::DamageCheck::RestoreValidity);
+        assert_eq!(events[0].path.as_deref(), Some("/a.txt"));
+    }
+
+    #[test]
+    fn a_marked_chunk_that_mismatches_turns_its_kept_files_into_placeholders() {
+        let (dir, repo_root) = new_repo();
+        let mut a = (0, 0);
+        session(&repo_root, |repo| {
+            a = add_file(repo, "a.txt", 100, 0xA0);
+            add_file(repo, "b.txt", 50, 0xB0);
+        });
+        // A verification found /a.txt damaged and kept it in the tree.
+        open_repository(&repo_root)
+            .unwrap()
+            .record_damage(&[a.0], crate::DamageCheck::Verification, 150, 0)
+            .unwrap();
+        let backup_path = super::test_support::backup(&repo_root, dir.path());
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let mut calls = 0;
+        let mut counting = |chunk: &crate::ChunkLocation| {
+            calls += 1;
+            a_mismatched(chunk)
+        };
+        let report =
+            crate::restore_metadata(&repo_root, &backup_path, &options(1), Some(&mut counting))
+                .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(repo.resolve_path("/a.txt").unwrap().unwrap().size, 0);
+    }
+
+    #[test]
+    fn an_unreadable_chunk_counts_against_the_maximum() {
+        let (_dir, repo_root, backup, _) = an_unknown_backup_with_a_purged_file();
+        let err =
+            crate::restore_metadata(&repo_root, &backup, &options(0), Some(&mut a_unreadable))
+                .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::BackupInvalid {
+                    affected_files: 1,
+                    verified: true
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(no_restore_temp_file(&repo_root));
+        {
+            let repo = open_repository(&repo_root).unwrap();
+            assert!(repo.resolve_path("/c.txt").unwrap().is_some());
+        }
+        let report =
+            crate::restore_metadata(&repo_root, &backup, &options(1), Some(&mut a_unreadable))
+                .unwrap();
+        assert!(matches!(
+            report.verification,
+            Verification::Done {
+                mismatches: 0,
+                unreadable: 1,
+                ..
+            }
+        ));
+        assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
+    }
+
+    #[test]
+    fn nothing_to_read_restores_without_a_verifier() {
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        let report = crate::restore_metadata(&repo_root, &backup, &options(0), None).unwrap();
+        assert_eq!(report.validity, Validity::Valid);
+        assert!(matches!(
+            report.verification,
+            Verification::Done { chunks: 0, .. }
+        ));
     }
 
     /// [`two_files_and_a_backup`], then `/a.txt` purged and its space reused by `/c.txt`, a later
@@ -737,7 +930,8 @@ mod tests {
     #[test]
     fn a_restore_over_an_older_record_makes_the_next_session_replace_it() {
         let (_dir, repo_root, early, later) = a_record_older_than_the_backup();
-        let report = crate::restore_metadata(&repo_root, &later, &options(0, true)).unwrap();
+        let report =
+            crate::restore_metadata(&repo_root, &later, &options(0), Some(&mut intact)).unwrap();
         assert!(report.record_replaced_next);
         assert_eq!(
             check_backup(&repo_root, &early).unwrap().validity,
@@ -753,7 +947,8 @@ mod tests {
     #[test]
     fn a_restore_over_a_foreign_record_does_not_adopt_it() {
         let (_dir, repo_root, backup) = a_foreign_record();
-        let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
+        let report =
+            crate::restore_metadata(&repo_root, &backup, &options(0), Some(&mut intact)).unwrap();
         assert!(report.record_replaced_next);
         let repo = open_repository(&repo_root).unwrap();
         assert!(repo.load_free_space().unwrap().record_replaced.is_some());
@@ -798,7 +993,7 @@ mod tests {
             add_file(repo, "c.txt", 30, 0xC0);
         });
 
-        let report = crate::restore_metadata(&repo_root, &backup_path, &options(1, false)).unwrap();
+        let report = crate::restore_metadata(&repo_root, &backup_path, &options(1), None).unwrap();
         assert_eq!(report.placeholders, vec!["/a.txt".to_string()]);
         let repo = open_repository(&repo_root).unwrap();
         assert_eq!(repo.resolve_path("/a.txt").unwrap().unwrap().size, 0);
@@ -812,48 +1007,12 @@ mod tests {
     #[test]
     fn a_backup_taken_right_after_restoring_an_invalid_backup_is_valid() {
         let (dir, repo_root, backup_path) = an_invalid_backup();
-        crate::restore_metadata(&repo_root, &backup_path, &options(1, false)).unwrap();
+        crate::restore_metadata(&repo_root, &backup_path, &options(1), None).unwrap();
         let later_dir = dir.path().join("later");
         fs::create_dir(&later_dir).unwrap();
         let later = backup(&repo_root, &later_dir);
         assert_eq!(
             check_backup(&repo_root, &later).unwrap().validity,
-            Validity::Valid
-        );
-    }
-
-    #[test]
-    fn a_restore_of_unknown_validity_keeps_the_current_record() {
-        let (dir, repo_root, old_backup, _, _) = two_files_and_a_backup();
-        // A new record, so that the old backup names another one. The commit of the new file
-        // writes its identity into the newer backup.
-        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
-        session(&repo_root, |repo| {
-            add_file(repo, "c.txt", 30, 0xC0);
-        });
-        let current_id = overwrite::load(&repo_root.join(RECORD_FILE))
-            .unwrap()
-            .unwrap()
-            .id();
-        let newer_dir = dir.path().join("newer");
-        fs::create_dir(&newer_dir).unwrap();
-        let newer_backup = backup(&repo_root, &newer_dir);
-
-        let report = crate::restore_metadata(&repo_root, &old_backup, &options(0, true)).unwrap();
-        assert_eq!(
-            report.validity,
-            Validity::Unknown(UnknownReason::OtherRecord)
-        );
-        let repo = open_repository(&repo_root).unwrap();
-        let space = repo.load_free_space().unwrap();
-        assert_eq!(space.record_replaced, None);
-        drop(repo);
-        let record = overwrite::load(&repo_root.join(RECORD_FILE))
-            .unwrap()
-            .unwrap();
-        assert_eq!(record.id(), current_id);
-        assert_eq!(
-            check_backup(&repo_root, &newer_backup).unwrap().validity,
             Validity::Valid
         );
     }
@@ -865,7 +1024,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(before.highest_seq(), 1);
-        crate::restore_metadata(&repo_root, &backup, &options(1, false)).unwrap();
+        crate::restore_metadata(&repo_root, &backup, &options(1), None).unwrap();
         {
             // Frees the space of the damaged original of /a.txt.
             let repo = open_repository(&repo_root).unwrap();
