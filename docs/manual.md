@@ -129,7 +129,8 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 - `dfs db-check-backup <backup-file>` tells whether such a backup still matches the stored data.
   See "Backup validity" below.
 - `dfs db-restore <backup-file>` replaces the metadata with such a backup. It first runs the same
-  check and refuses a backup that is not valid. See "Backup validity" below.
+  check, and refuses a backup that is not valid unless only deleted files are affected or the user
+  allows it. See "Backup validity" below.
 - `dfs db-compact` shrinks the metadata store after many deletions. Take a new backup afterwards.
 - `dfs unlock` clears a write lock that a crashed process left behind. It never removes a
   lock that is still held. Ctrl+C leaves no write lock behind: `dfs db-restore`, `dfs db-compact`,
@@ -202,8 +203,9 @@ moving it.
 `dfs db-check-backup <backup-file>` compares a backup with that record. The answer is one of:
 
 - `valid`: every file of the backup still resolves to its stored data.
-- `invalid`: some files resolve to overwritten data. The command prints how many, and lists up to
-  20 of their paths.
+- `invalid`: some stored data that the backup references may have been overwritten. The command
+  prints how many files of the backup are affected, not counting deleted ones, and lists up to 20
+  of their paths. The number can be 0 when only deleted files are affected.
 - `unknown`: the record cannot tell. This happens when the repository has no record, when the
   record is unreadable, when the backup was taken before the current record was created, when the
   backup is older than what the record still covers, or when the record was put back to an older
@@ -216,10 +218,12 @@ for a valid backup and with 1 otherwise.
 `dfs db-restore` runs the same check before it replaces anything:
 
 - A valid backup is restored.
-- An invalid backup is refused by default. With `--max-affected-files N`, a backup that affects at
-  most N files is restored. Each affected file is replaced by an empty placeholder with the same
-  name and modification time, and the original is kept as a deleted entry. `dfs damage-events`
-  lists them as findings of the restore check.
+- An invalid backup in which only deleted files are affected is restored. The overwritten data is
+  marked as damaged and is never reused.
+- Any other invalid backup is refused by default. With `--max-affected-files N`, a backup that
+  affects at most N files is restored. Each affected file is replaced by an empty placeholder with
+  the same name and modification time, and the original is kept as a deleted entry.
+  `dfs damage-events` lists them as findings of the restore check.
 - A backup with the answer `unknown` is refused. `--restore-unknown-validity` restores it anyway
   (see "Potentially dangerous options" below).
 

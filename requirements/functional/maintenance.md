@@ -137,18 +137,18 @@ user needs a clear answer before deciding, not a general warning that applies to
 backup.
 
 ### REQ-MAINTENANCE-010: The validity check rarely rejects a valid backup
-Status: draft
+Status: agreed
 Importance: should
 
-The check of REQ-MAINTENANCE-009 reports a backup as invalid only when stored data that the backup
-references was actually overwritten, or in rare, explained cases where it cannot tell. Reclaiming or
-purging data alone does not make a backup invalid, as long as the freed space has not been reused.
-Writing new data does not make a backup invalid as long as it does not reuse space that the backup
-references.
+The check of REQ-MAINTENANCE-009 reports a backup as invalid only when space that holds data the
+backup references was freed and then taken for new data. Freed space close to the space actually
+written can count as taken. Reclaiming or purging data alone does not make a backup invalid, as
+long as the freed space has not been reused. Writing new data does not make a backup invalid as
+long as it does not reuse space that the backup references.
 
-This precision holds for every backup that is at most six months old. An older backup may get the
-answer "unknown" instead. A way to change the period is a possible later extension, added when a
-need for it arises.
+This precision holds for every backup that is at most six months old, unless the record of past
+overwrites reached its size limit. The software reports that case. An older backup may get the
+answer "unknown" instead.
 
 Rationale: a check that declares every backup older than the last purge invalid would be right in
 the dangerous case, but it would also reject most backups that are still perfectly usable. A user

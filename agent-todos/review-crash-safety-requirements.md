@@ -29,6 +29,14 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
   describes the check as it is built: it reads the most recent data across sessions, and further
   back as long as it finds damage. It also names the gap after a regular end. The statuses of the
   draft requirements are still open.
+- 2026-12-05: an independent reviewer (a fresh Opus agent) checked the requirements against the
+  code, the design and the test records. Its wording fixes are applied to REQ-RELIABILITY-001 and
+  -003 to -006, REQ-INTEGRITY-004, REQ-MAINTENANCE-010 and the manual. As agreed with the
+  developer, REQ-RELIABILITY-003 to -006 and REQ-MAINTENANCE-010 are now `agreed`.
+  REQ-INTEGRITY-004, REQ-MAINTENANCE-009 and -011 stay `draft`: they change with Plan 5, a
+  verifying restore that replaces `--restore-unknown-validity` and fixes the adoption of an older
+  copy of the overwrite record. REQ-MAINTENANCE-007 becomes `superseded-by REQ-MAINTENANCE-009`
+  together with that plan.
 - Further point raised by the developer: whether REQ-MAINTENANCE-011, the restore of a partly
   invalid backup, is worth its cost, and how precise REQ-MAINTENANCE-010 needs to be. Most of the
   complexity of the overwrite record serves REQ-MAINTENANCE-010.

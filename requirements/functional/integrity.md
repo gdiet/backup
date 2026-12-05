@@ -53,15 +53,20 @@ trusting the system to keep their data safe.
 Status: draft
 Importance: must
 
-Stored data whose bytes may not match their metadata is never reused for new content. This holds
-for deduplication and for an ingest that links a file to the content of a matching file in a
-reference without reading it (REQ-INGEST-003 in [`ingest.md`](ingest.md)). Such a file is read
-again instead. This covers data that a check found damaged, whether the recovery check of
-REQ-RELIABILITY-004 in [`../non-functional/reliability.md`](../non-functional/reliability.md) or the
-verification of REQ-INTEGRITY-001. It also covers recently written data after an abrupt termination
-or a failed write, from the moment the damage may have occurred until the recovery check has dealt
-with it. It holds for chunks and for whole-file content. New content that equals the original data
-is stored again, intact.
+Stored data whose bytes may not match their metadata is never reused for new content, as far as
+the software knows of the possible damage. This holds for deduplication and for an ingest that
+links a file to the content of a matching file in a reference without reading it (REQ-INGEST-003
+in [`ingest.md`](ingest.md)). The ingest then reads the source file instead. This covers data that
+a check found damaged, whether the recovery check of REQ-RELIABILITY-004 in
+[`../non-functional/reliability.md`](../non-functional/reliability.md) or the verification of
+REQ-INTEGRITY-001. It also covers recently written data after an abrupt termination or a failure
+to make written data durable, from the moment the damage may have occurred until the recovery
+check has dealt with it. It holds for chunks and for whole-file content. New content that equals
+the original data is stored again, intact.
+
+The software does not know of every possible damage. On a device that confirms writes before they
+are durable, data lost right after a regular end is not known to be damaged. It stays available for
+reuse until a recovery check finds it.
 
 Data that the verification of REQ-INTEGRITY-001 found damaged stays readable. The files that
 reference it stay in the tree as they are, unless the user remediates them.

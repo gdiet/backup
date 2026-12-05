@@ -12,10 +12,14 @@ accepted limitation.
 
 The guarantee assumes a storage device that keeps the data it has confirmed as written. A device
 that damages such data, for example data it confirmed seconds before it was unplugged, can damage
-the repository in a way that no software can prevent. Such damage is not a defect of DedupFS.
+the repository in a way that no software can prevent. Such damage is not a defect of DedupFS. A
+device that loses only the last write it confirmed still leaves a consistent repository. The
+repository may then lack the changes committed last.
 
 Changes that were not yet durable at the time of the termination may be lost. The next start of
-the software finds a consistent repository that reflects an earlier point in time.
+the software finds a consistent repository that reflects an earlier point in time. A long write
+session makes its changes durable regularly, not only at its end, so an abrupt termination loses
+only recent changes. The cost of this stays within the budget of REQ-RELIABILITY-002.
 
 Rationale: the metadata database is the only way to reach the stored content. Losing it loses the
 whole archive, which is a far larger harm than losing the last few changes. Removable storage in
@@ -37,13 +41,15 @@ goal (REQ-PERFORMANCE-004 in [`performance.md`](performance.md)). A small, bound
 acceptable because it buys a stronger statement about the archive.
 
 ### REQ-RELIABILITY-003: The repository knows whether it is clean or possibly damaged
-Status: draft
+Status: agreed
 Importance: must
 
 The repository always records whether all data written to it is known to be durable. A write
 session that ends regularly leaves the repository **clean**. A write session that ends abruptly
 leaves it **possibly damaged** until the recovery check of REQ-RELIABILITY-004 has run. Abrupt
-termination has the same meaning as in REQ-RELIABILITY-001.
+termination has the same meaning as in REQ-RELIABILITY-001. A write session is an ingest or a
+read-write mount. Once it has changed the repository, the repository counts as possibly damaged
+until the session ends regularly.
 
 The state reflects what the software knows. A device that confirms writes before they are durable
 can still lose data of a session that ended regularly, if it loses power right after. The state
@@ -52,7 +58,10 @@ does not show that. REQ-RELIABILITY-004 lets the user run the check anyway.
 The user can see the state of a repository at any time. Every command that opens a possibly
 damaged repository says so. A read-only operation does not change the state. Removing a stale lock
 (REQ-MAINTENANCE-008 in [`../functional/maintenance.md`](../functional/maintenance.md)) does not
-change it either.
+change it either. A metadata restore (REQ-MAINTENANCE-002 in
+[`../functional/maintenance.md`](../functional/maintenance.md)) sets the state that the backup
+recorded. It says so when it replaces a possibly damaged state, because the recovery check that was
+due then no longer runs.
 
 Every metadata backup (REQ-MAINTENANCE-001 in
 [`../functional/maintenance.md`](../functional/maintenance.md)) records the state the repository
@@ -64,18 +73,18 @@ user who knows that a repository is clean can rely on it, for example before cop
 taking a backup. A user who knows that it is possibly damaged knows that a check is due.
 
 ### REQ-RELIABILITY-004: The recovery check only examines recent writes
-Status: draft
+Status: agreed
 Importance: must
 
 A recovery check finds the damage an abrupt termination may have caused. It examines the most
-recently written data, at least everything written after the last point at which all written data
-was durable. It reads further back as long as it finds damage. On a device that keeps what it
-confirmed as written, data written before that point is undamaged by the termination.
+recently written data, also data of earlier write sessions, and reads further back as long as it
+finds damage. On a device that keeps what it confirmed as written, an abrupt termination damages
+nothing that the repository refers to. The check is there for devices that confirm writes before
+they are durable. Such a device usually loses its newest writes.
 
-The repository reaches such points regularly during a long write session, not only at its end. A
-recovery check therefore takes seconds, not hours, also after a mount session that ran for days or
-after a large ingest. The cost of reaching these points stays within the budget of
-REQ-RELIABILITY-002.
+The amount the check reads does not grow with the size of the repository or with the length of the
+write session. A recovery check therefore takes seconds, not hours, also after a mount session that
+ran for days or after a large ingest.
 
 The recovery check runs automatically before the next write session on a possibly damaged
 repository starts. It can also be run on its own. Once it has run and has dealt with what it found
@@ -93,17 +102,18 @@ of recent writes is cheap enough to run every time, and running it automatically
 write means that it cannot be forgotten.
 
 ### REQ-RELIABILITY-005: Files with damaged recent data are replaced by placeholders
-Status: draft
+Status: agreed
 Importance: must
 
-The recovery check of REQ-RELIABILITY-004 deals with every file that references damaged recently
-written data before the next write session starts. Such a file is soft-deleted and a zero-byte
-placeholder with the original's modification time takes its place, in the way
+The recovery check of REQ-RELIABILITY-004 deals with every live file that references damaged
+recently written data before the next write session starts. Such a file is soft-deleted and a
+zero-byte placeholder with the original's modification time takes its place, in the way
 REQ-INTEGRITY-002 in [`../functional/integrity.md`](../functional/integrity.md) describes for
 missing data. The soft-deleted original stays readable as far as its data is intact.
 
 The repository keeps a lasting record of every file the recovery check found, with its repository
-path and what was done to it. The user can list this record at any later time.
+path and what was done to it. The user can list this record at any later time, unless a metadata
+restore returns the repository to a state from before the finding.
 
 Rationale: damage among recently written data is the expected trace of an abrupt termination. It is
 not an unexplained defect that needs investigation first, unlike a hash mismatch in older data
@@ -117,18 +127,21 @@ recovery check usually runs unattended, before a mount or an ingest, so its find
 available after its output has scrolled away.
 
 ### REQ-RELIABILITY-006: A full storage device does not damage the repository
-Status: draft
+Status: agreed
 Importance: could
 
-A write that fails while the software is running, in particular because the storage device is full,
-fails the operation that made it. The repository stays consistent. Data written before stays
-intact, and nothing in the repository refers to the data that could not be written.
+A write that fails while the software is running, in particular because the storage device is
+full, fails the operation that made it. An ingest stops. In a read-write mount, the file whose data
+could not be stored is lost and reported, and the mount refuses further changes of file content.
+The repository stays consistent. Data written before stays intact, and nothing in the repository
+refers to the data that could not be written.
 
 Some file systems report a full device only when written data is made durable. A failure at that
-point leaves the repository in the same state an abrupt termination at that moment would leave: it
-is possibly damaged in the sense of REQ-RELIABILITY-003, and REQ-RELIABILITY-004 applies. The
-recovery check may need free space on the storage device. Until enough space is available, it
-reports what it needs instead of running, and the repository stays possibly damaged.
+point loses the changes that were not yet durable, and the software reports the affected files. The
+repository is then in the state an abrupt termination at that moment would leave: it is possibly
+damaged in the sense of REQ-RELIABILITY-003, and REQ-RELIABILITY-004 applies. If the recovery check
+cannot record its findings because the device is still full, it fails, and the repository stays
+possibly damaged.
 
 Rationale: a full removable device is a common event during a large backup. A failed write changes
 nothing that the repository refers to, so a recovery check after it would find nothing to repair. A
