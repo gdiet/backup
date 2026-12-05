@@ -2010,10 +2010,8 @@ pub fn restore_metadata(
 
     let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
     // Best-effort: a restore must still work over a live database that cannot be read.
-    let replaced_session_open =
-        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()
-            .and_then(|conn| session::is_open(&conn).ok());
+    let live = validity::LiveState::open(repo_root);
+    let replaced_session_open = live.as_ref().map(|live| live.session_open);
     let mut temp_name = db_path
         .file_name()
         .expect("db_path always ends in META_DB_FILE, which is a fixed non-empty literal")
@@ -2023,8 +2021,8 @@ pub fn restore_metadata(
 
     let prepared = fs::copy(backup_path, &temp_path)
         .map_err(Error::from)
-        .and_then(|_| prepare_restore_copy(&temp_path, repo_root, options));
-    let (unlinked_bytes, validity, placeholders) = match prepared {
+        .and_then(|_| prepare_restore_copy(&temp_path, repo_root, live.as_ref(), options));
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(err) => {
             remove_database_files(&temp_path);
@@ -2044,17 +2042,18 @@ pub fn restore_metadata(
     Ok(RestoreReport {
         replaced_session_open,
         restored_session_open,
-        unlinked_bytes,
-        validity,
-        placeholders,
+        unlinked_bytes: prepared.unlinked_bytes,
+        validity: prepared.validity,
+        placeholders: prepared.placeholders,
+        record_replaced_next: prepared.record_replaced_next,
     })
 }
 
 /// Prepares the copy of a backup at `path` before it replaces the live metadata: frees the chunks
 /// that no content links (DESIGN-STORE-009 in `docs/design/byte-store.md`), then checks the copy
-/// against the overwrite record and marks what was overwritten (DESIGN-MAINTENANCE-006). Returns
-/// the freed bytes, the validity, and the paths of the placeholders. Everything runs on the copy,
-/// so a failure or a refusal leaves the live metadata untouched.
+/// against the overwrite record and the replaced metadata `live`, marks what was overwritten
+/// (DESIGN-MAINTENANCE-006), and lets the copy refer to the record. Everything runs on the copy, so
+/// a failure or a refusal leaves the live metadata untouched.
 // A restored chunk row that no content links can describe bytes that a later write session
 // overwrote after it was freed. The deduplication lookup ignores `ref_count`, so a later import
 // would link that chunk and store a file with wrong bytes, unnoticed. Such a chunk belongs to no
@@ -2063,8 +2062,9 @@ pub fn restore_metadata(
 fn prepare_restore_copy(
     path: &Path,
     repo_root: &Path,
+    live: Option<&validity::LiveState>,
     options: &RestoreOptions,
-) -> Result<(u64, Validity, Vec<String>), Error> {
+) -> Result<PreparedCopy, Error> {
     let mut conn = Connection::open(path)?;
     connection::configure_write_connection(&conn)?;
     migrations::migrations().to_latest(&mut conn)?;
@@ -2072,7 +2072,7 @@ fn prepare_restore_copy(
     let unlinked_bytes = content::delete_unlinked_chunks(&tx)?;
     tx.commit()?;
 
-    let check = validity::check_against_record_of(&conn, repo_root)?;
+    let check = validity::check_against_record_of(&conn, repo_root, live)?;
     let mut placeholders = Vec::new();
     match &check.validity {
         Validity::Valid => {}
@@ -2125,9 +2125,24 @@ fn prepare_restore_copy(
     }
     // The copy now accounts for every overwrite the record knows: a valid backup references none
     // of them, the overlaps of an invalid one are marked, and an unknown one is restored as it is
-    // on request. Naming the current record keeps it in place (DESIGN-MAINTENANCE-006).
-    validity::adopt_current_record(&conn, repo_root)?;
-    Ok((unlinked_bytes, check.validity, placeholders))
+    // on request. Naming the current record keeps it in place (DESIGN-MAINTENANCE-006), unless it
+    // does not belong to the replaced metadata (DESIGN-MAINTENANCE-008).
+    let record_replaced_next =
+        validity::settle_record_reference(&conn, repo_root, &check.validity)?;
+    Ok(PreparedCopy {
+        unlinked_bytes,
+        validity: check.validity,
+        placeholders,
+        record_replaced_next,
+    })
+}
+
+/// What [`prepare_restore_copy`] did to the copy, for the [`RestoreReport`].
+struct PreparedCopy {
+    unlinked_bytes: u64,
+    validity: Validity,
+    placeholders: Vec<String>,
+    record_replaced_next: bool,
 }
 
 /// How [`restore_metadata`] deals with a backup that is not known to be valid
@@ -2183,6 +2198,10 @@ pub struct RestoreReport {
     pub validity: Validity,
     /// The paths of the live files that became placeholders because their data was overwritten.
     pub placeholders: Vec<String>,
+    /// Whether the overwrite record does not belong to the replaced metadata, so that the next
+    /// write session replaces it and every other backup then has the answer "unknown"
+    /// (DESIGN-MAINTENANCE-008).
+    pub record_replaced_next: bool,
 }
 
 /// Acquires `repo_root`'s repository-wide write lock, failing immediately (never blocking) if

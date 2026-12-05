@@ -48,9 +48,11 @@ pub enum UnknownReason {
     OtherRecord,
     /// The backup is older than what the overwrite record still covers (six months).
     BeforeHorizon,
-    /// The overwrite record is an older copy of itself: the backup knows sequence numbers that
-    /// the record does not.
+    /// The overwrite record is an older copy of itself: the backup or the current metadata knows
+    /// sequence numbers that the record does not.
     OlderRecord,
+    /// The overwrite record is not the one that the current metadata names.
+    ForeignRecord,
 }
 
 impl fmt::Display for UnknownReason {
@@ -69,8 +71,12 @@ impl fmt::Display for UnknownReason {
                 "the backup is older than what the overwrite record still covers"
             ),
             UnknownReason::OlderRecord => {
-                write!(f, "the overwrite record is older than the backup")
+                write!(f, "the overwrite record is older than the metadata")
             }
+            UnknownReason::ForeignRecord => write!(
+                f,
+                "the overwrite record is not the one the current metadata names"
+            ),
         }
     }
 }
@@ -82,14 +88,49 @@ pub fn check_backup(repo_root: &Path, backup_path: &Path) -> Result<BackupCheck,
     let conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| invalid_backup())?;
     read_settings(&conn).map_err(|_| invalid_backup())?;
-    check_against_record_of(&conn, repo_root)
+    let live = LiveState::open(repo_root);
+    check_against_record_of(&conn, repo_root, live.as_ref())
+}
+
+/// A read-only view of the live metadata of a repository. The check uses it to tell whether the
+/// overwrite record belongs to the live metadata (DESIGN-MAINTENANCE-008).
+pub(crate) struct LiveState {
+    /// The "write session open" flag (DESIGN-DURABILITY-005).
+    pub(crate) session_open: bool,
+    /// The overwrite counter of the live metadata.
+    pub(crate) counter: i64,
+    /// The identity of the overwrite record that the live metadata names.
+    pub(crate) record_id: Option<i64>,
+}
+
+impl LiveState {
+    /// Opens the live metadata of the repository at `repo_root` read-only. `None` if it cannot be
+    /// opened or its settings cannot be read, for example after the metadata was lost.
+    pub(crate) fn open(repo_root: &Path) -> Option<LiveState> {
+        let path = repo_root.join(crate::META_DIR).join(crate::META_DB_FILE);
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        let (counter, record_id, open): (i64, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT overwrite_counter, overwrite_record_id, write_session_open \
+                 FROM repository_settings WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok()?;
+        Some(LiveState {
+            session_open: open == 1,
+            counter,
+            record_id,
+        })
+    }
 }
 
 /// The check of [`check_backup`] on an open connection to a backup, against the overwrite record
-/// of the repository at `repo_root`.
+/// of the repository at `repo_root` and the live metadata `live`, if it is readable.
 pub(crate) fn check_against_record_of(
     conn: &Connection,
     repo_root: &Path,
+    live: Option<&LiveState>,
 ) -> Result<BackupCheck, Error> {
     let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
         Ok(record) => record,
@@ -101,32 +142,52 @@ pub(crate) fn check_against_record_of(
         }
         Err(RecordError::Io(err)) => return Err(err.into()),
     };
-    check_connection(conn, record.as_ref())
+    check_connection(conn, record.as_ref(), live)
 }
 
-/// Lets the metadata behind `conn` name the current overwrite record of the repository at
-/// `repo_root`, with its highest sequence number as the counter (DESIGN-MAINTENANCE-006). Nothing
-/// without a readable record. Every restore uses it on its copy: the next write session then
-/// keeps the record instead of replacing it, so every other backup stays checkable. The next group
-/// commit would write the same values.
-pub(crate) fn adopt_current_record(conn: &Connection, repo_root: &Path) -> Result<(), Error> {
+/// Lets the restore copy behind `conn` refer to the current overwrite record of the repository at
+/// `repo_root`. Nothing without a readable record. Returns whether the next write session replaces
+/// the record.
+///
+/// A record that belongs to the replaced metadata is adopted, with its highest sequence number as
+/// the counter (DESIGN-MAINTENANCE-006). The next write session then keeps it, so every other
+/// backup stays checkable. The next group commit would write the same values. A record that does
+/// not belong to it, the answer `OlderRecord` or `ForeignRecord`, can miss overwrites. The copy
+/// then names it with a counter above its highest sequence number, so the next write session
+/// replaces it (DESIGN-MAINTENANCE-008).
+pub(crate) fn settle_record_reference(
+    conn: &Connection,
+    repo_root: &Path,
+    validity: &Validity,
+) -> Result<bool, Error> {
     let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
         Ok(Some(record)) => record,
-        Ok(None) | Err(RecordError::Unreadable(_)) => return Ok(()),
+        Ok(None) | Err(RecordError::Unreadable(_)) => return Ok(false),
         Err(RecordError::Io(err)) => return Err(err.into()),
+    };
+    let untrusted = matches!(
+        validity,
+        Validity::Unknown(UnknownReason::OlderRecord | UnknownReason::ForeignRecord)
+    );
+    let counter = if untrusted {
+        record.highest_seq() + 1
+    } else {
+        record.highest_seq()
     };
     conn.execute(
         "UPDATE repository_settings SET overwrite_counter = ?1, overwrite_record_id = ?2 \
          WHERE id = 1",
-        (record.highest_seq(), record.id()),
+        (counter, record.id()),
     )?;
-    Ok(())
+    Ok(untrusted)
 }
 
-/// The check of [`check_backup`] on an open connection to the backup.
+/// The check of [`check_backup`] on an open connection to the backup, with the live metadata
+/// `live`, if it is readable.
 pub(crate) fn check_connection(
     conn: &Connection,
     record: Option<&OverwriteRecord>,
+    live: Option<&LiveState>,
 ) -> Result<BackupCheck, Error> {
     let session_open = session::is_open(conn)?;
     let unknown = |reason| {
@@ -138,6 +199,16 @@ pub(crate) fn check_connection(
     let Some(record) = record else {
         return unknown(UnknownReason::NoRecord);
     };
+    // A record that does not belong to the live metadata can miss overwrites that the live
+    // metadata already counts as known (DESIGN-MAINTENANCE-008).
+    if let Some(live_id) = live.and_then(|live| live.record_id) {
+        if live_id != record.id() {
+            return unknown(UnknownReason::ForeignRecord);
+        }
+        if live.is_some_and(|live| live.counter > record.highest_seq()) {
+            return unknown(UnknownReason::OlderRecord);
+        }
+    }
     let (counter, record_id): (i64, Option<i64>) = conn.query_row(
         "SELECT overwrite_counter, overwrite_record_id FROM repository_settings WHERE id = 1",
         [],
@@ -350,9 +421,12 @@ mod tests {
         fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
         session(&repo_root, |_| {});
         let check = check_backup(&repo_root, &backup).unwrap();
+        // No group commit wrote the new identity, so the live metadata still names the replaced
+        // record. A record put back from an old copy looks the same, so the new one is not trusted
+        // either.
         assert_eq!(
             check.validity,
-            Validity::Unknown(UnknownReason::OtherRecord)
+            Validity::Unknown(UnknownReason::ForeignRecord)
         );
     }
 
@@ -500,10 +574,12 @@ mod tests {
         assert!(report.placeholders.is_empty());
     }
 
-    /// A backup whose counter is 1, then the record put back to an older copy of itself, with the
-    /// same identity and the highest sequence number 0.
-    fn a_record_older_than_the_backup() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let (dir, repo_root, _, _, a_entry) = two_files_and_a_backup();
+    /// [`two_files_and_a_backup`], then `/a.txt` purged and its space reused by `/c.txt`, a later
+    /// backup with counter 1, and the record put back to an older copy of itself, with the same
+    /// identity and the highest sequence number 0. Returns the backup taken before the purge and
+    /// the later one.
+    fn a_record_older_than_the_backup() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (dir, repo_root, early, _, a_entry) = two_files_and_a_backup();
         let old_record = fs::read(repo_root.join(RECORD_FILE)).unwrap();
         purge(&repo_root, a_entry);
         session(&repo_root, |repo| {
@@ -513,12 +589,12 @@ mod tests {
         fs::create_dir(&later_dir).unwrap();
         let later = backup(&repo_root, &later_dir);
         fs::write(repo_root.join(RECORD_FILE), old_record).unwrap();
-        (dir, repo_root, later)
+        (dir, repo_root, early, later)
     }
 
     #[test]
     fn a_backup_newer_than_the_record_is_unknown() {
-        let (_dir, repo_root, later) = a_record_older_than_the_backup();
+        let (_dir, repo_root, _, later) = a_record_older_than_the_backup();
         assert_eq!(
             check_backup(&repo_root, &later).unwrap().validity,
             Validity::Unknown(UnknownReason::OlderRecord)
@@ -526,8 +602,66 @@ mod tests {
     }
 
     #[test]
+    fn a_record_older_than_the_live_state_makes_every_backup_unknown() {
+        // The early backup knows only sequence number 0, which the old record holds. But the old
+        // record misses the announcement that let /c.txt overwrite /a.txt.
+        let (_dir, repo_root, early, _) = a_record_older_than_the_backup();
+        assert_eq!(
+            check_backup(&repo_root, &early).unwrap().validity,
+            Validity::Unknown(UnknownReason::OlderRecord)
+        );
+    }
+
+    /// [`two_files_and_a_backup`], then the record replaced by a new one that the live metadata
+    /// names, then the first record put back.
+    fn a_foreign_record() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        let first_record = fs::read(repo_root.join(RECORD_FILE)).unwrap();
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        fs::write(repo_root.join(RECORD_FILE), first_record).unwrap();
+        (dir, repo_root, backup)
+    }
+
+    #[test]
+    fn a_foreign_record_makes_every_backup_unknown() {
+        let (_dir, repo_root, backup) = a_foreign_record();
+        assert_eq!(
+            check_backup(&repo_root, &backup).unwrap().validity,
+            Validity::Unknown(UnknownReason::ForeignRecord)
+        );
+    }
+
+    #[test]
+    fn a_restore_over_an_older_record_makes_the_next_session_replace_it() {
+        let (_dir, repo_root, early, later) = a_record_older_than_the_backup();
+        let report = crate::restore_metadata(&repo_root, &later, &options(0, true)).unwrap();
+        assert!(report.record_replaced_next);
+        assert_eq!(
+            check_backup(&repo_root, &early).unwrap().validity,
+            Validity::Unknown(UnknownReason::OlderRecord)
+        );
+        let repo = open_repository(&repo_root).unwrap();
+        assert_eq!(
+            repo.load_free_space().unwrap().record_replaced.as_deref(),
+            Some("the overwrite record is older than the metadata")
+        );
+    }
+
+    #[test]
+    fn a_restore_over_a_foreign_record_does_not_adopt_it() {
+        let (_dir, repo_root, backup) = a_foreign_record();
+        let report = crate::restore_metadata(&repo_root, &backup, &options(0, true)).unwrap();
+        assert!(report.record_replaced_next);
+        let repo = open_repository(&repo_root).unwrap();
+        assert!(repo.load_free_space().unwrap().record_replaced.is_some());
+    }
+
+    #[test]
     fn a_write_session_replaces_a_record_older_than_the_metadata() {
-        let (_dir, repo_root, _) = a_record_older_than_the_backup();
+        let (_dir, repo_root, _, _) = a_record_older_than_the_backup();
         let old_id = overwrite::load(&repo_root.join(RECORD_FILE))
             .unwrap()
             .unwrap()
