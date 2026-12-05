@@ -61,7 +61,7 @@ fn try_run(
                 "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
              files replaced by empty placeholders; dfs db-check-backup lists them."
             ),
-            db::Error::BackupValidityUnknown(_) => format!(
+            db::Error::BackupValidityUnknown { .. } => format!(
                 "error: {err}\nRestoring it may resolve files to overwritten data. Pass \
              --restore-unknown-validity to restore it anyway."
             ),

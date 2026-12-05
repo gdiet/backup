@@ -165,11 +165,15 @@ mod tests {
     fn db_check_backup_reports_an_unknown_validity_with_its_reason() {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = new_repo(dir.path());
+        session(&repo_root, |repo| {
+            add_file(repo, "a.txt", 100, 0xA0);
+        });
         let backup = dir.path().join("backup.sqlite3");
         db::open_repository(&repo_root)
             .unwrap()
             .backup_metadata(&backup)
             .unwrap();
+        std::fs::remove_file(repo_root.join("overwrite-record")).unwrap();
         let (message, valid) = try_run(&repo_root, false, &backup).unwrap();
         assert!(!valid);
         assert!(

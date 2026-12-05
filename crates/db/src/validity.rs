@@ -8,7 +8,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::overwrite::{self, OverwriteRecord, RECORD_FILE, RecordError};
-use crate::{Error, read_settings, session};
+use crate::{Error, backup_verification, read_settings, session};
 
 /// The result of [`check_backup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,29 @@ pub struct BackupCheck {
     /// Whether the backup records an open write session, so it was not taken from a cleanly ended
     /// repository (DESIGN-DURABILITY-005).
     pub session_open: bool,
+    /// Whether the data of the backup needs reading to settle an unknown answer, or was read
+    /// (DESIGN-MAINTENANCE-008).
+    pub verification: Verification,
+}
+
+/// The verification of a backup whose validity the overwrite record cannot tell
+/// (DESIGN-MAINTENANCE-008 in `docs/design/stale-backup-detection.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verification {
+    /// The record answers, so nothing needs reading.
+    NotNeeded,
+    /// The answer is unknown. A verification reads this many chunks and bytes.
+    Needed { chunks: u64, bytes: u64 },
+    /// A verification settled the answer. `reason` tells why the record could not answer. The
+    /// counts tell what was read, how many chunks did not match their hash, and how many could not
+    /// be read. Nothing was read if the live metadata holds all data of the backup.
+    Done {
+        reason: UnknownReason,
+        chunks: u64,
+        bytes: u64,
+        mismatches: u64,
+        unreadable: u64,
+    },
 }
 
 /// Whether the data that a metadata backup references is still in the store.
@@ -83,18 +106,41 @@ impl fmt::Display for UnknownReason {
 
 /// Checks the metadata backup at `backup_path` against the overwrite record of the repository at
 /// `repo_root`. Reads only, and needs no lock.
+///
+/// If the record cannot answer, the check tells how much a verification would read
+/// ([`Verification::Needed`]). If the live metadata holds all data of the backup, nothing needs
+/// reading, and the answer is [`Validity::Valid`] (DESIGN-MAINTENANCE-008).
 pub fn check_backup(repo_root: &Path, backup_path: &Path) -> Result<BackupCheck, Error> {
     let invalid_backup = || Error::InvalidBackup(backup_path.to_path_buf());
     let conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| invalid_backup())?;
     read_settings(&conn).map_err(|_| invalid_backup())?;
     let live = LiveState::open(repo_root);
-    check_against_record_of(&conn, repo_root, live.as_ref())
+    let (mut check, record) = check_against_record_of(&conn, repo_root, live.as_ref())?;
+    if let Validity::Unknown(reason) = &check.validity {
+        let candidates = backup_verification::candidates(&conn, record.as_ref(), live.as_ref())?;
+        let (chunks, bytes) = backup_verification::amount(&candidates);
+        if chunks == 0 {
+            check.verification = Verification::Done {
+                reason: reason.clone(),
+                chunks: 0,
+                bytes: 0,
+                mismatches: 0,
+                unreadable: 0,
+            };
+            check.validity = Validity::Valid;
+        } else {
+            check.verification = Verification::Needed { chunks, bytes };
+        }
+    }
+    Ok(check)
 }
 
 /// A read-only view of the live metadata of a repository. The check uses it to tell whether the
-/// overwrite record belongs to the live metadata (DESIGN-MAINTENANCE-008).
+/// overwrite record belongs to the live metadata, and a verification to skip the chunks it holds
+/// (DESIGN-MAINTENANCE-008).
 pub(crate) struct LiveState {
+    pub(crate) conn: Connection,
     /// The "write session open" flag (DESIGN-DURABILITY-005).
     pub(crate) session_open: bool,
     /// The overwrite counter of the live metadata.
@@ -118,6 +164,7 @@ impl LiveState {
             )
             .ok()?;
         Some(LiveState {
+            conn,
             session_open: open == 1,
             counter,
             record_id,
@@ -126,23 +173,27 @@ impl LiveState {
 }
 
 /// The check of [`check_backup`] on an open connection to a backup, against the overwrite record
-/// of the repository at `repo_root` and the live metadata `live`, if it is readable.
+/// of the repository at `repo_root` and the live metadata `live`, if it is readable. Also returns
+/// the record, if it is readable.
 pub(crate) fn check_against_record_of(
     conn: &Connection,
     repo_root: &Path,
     live: Option<&LiveState>,
-) -> Result<BackupCheck, Error> {
+) -> Result<(BackupCheck, Option<OverwriteRecord>), Error> {
     let record = match overwrite::load(&repo_root.join(RECORD_FILE)) {
         Ok(record) => record,
         Err(RecordError::Unreadable(reason)) => {
-            return Ok(BackupCheck {
+            let check = BackupCheck {
                 validity: Validity::Unknown(UnknownReason::UnreadableRecord(reason)),
                 session_open: session::is_open(conn)?,
-            });
+                verification: Verification::NotNeeded,
+            };
+            return Ok((check, None));
         }
         Err(RecordError::Io(err)) => return Err(err.into()),
     };
-    check_connection(conn, record.as_ref(), live)
+    let check = check_connection(conn, record.as_ref(), live)?;
+    Ok((check, record))
 }
 
 /// Lets the restore copy behind `conn` refer to the current overwrite record of the repository at
@@ -194,6 +245,7 @@ pub(crate) fn check_connection(
         Ok(BackupCheck {
             validity: Validity::Unknown(reason),
             session_open,
+            verification: Verification::NotNeeded,
         })
     };
     let Some(record) = record else {
@@ -247,11 +299,19 @@ pub(crate) fn check_connection(
             chunk_ids.insert(chunk_id);
         }
     }
+    Ok(BackupCheck {
+        validity: affected(conn, chunk_ids)?,
+        session_open,
+        verification: Verification::NotNeeded,
+    })
+}
+
+/// The answer for a backup behind `conn` whose chunks `chunk_ids` hold overwritten or mismatched
+/// data: [`Validity::Valid`] if there are none, otherwise [`Validity::Invalid`] with the contents
+/// and live files that use them.
+pub(crate) fn affected(conn: &Connection, chunk_ids: BTreeSet<i64>) -> Result<Validity, Error> {
     if chunk_ids.is_empty() {
-        return Ok(BackupCheck {
-            validity: Validity::Valid,
-            session_open,
-        });
+        return Ok(Validity::Valid);
     }
     let mut content_ids = BTreeSet::new();
     let mut contents_of_chunk =
@@ -270,26 +330,23 @@ pub(crate) fn check_connection(
         }
     }
     live_paths.sort();
-    Ok(BackupCheck {
-        validity: Validity::Invalid {
-            chunk_ids: chunk_ids.into_iter().collect(),
-            content_ids: content_ids.into_iter().collect(),
-            live_paths,
-        },
-        session_open,
+    Ok(Validity::Invalid {
+        chunk_ids: chunk_ids.into_iter().collect(),
+        content_ids: content_ids.into_iter().collect(),
+        live_paths,
     })
 }
 
+/// Repositories and backups for the tests of this module and of `backup_verification`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::*;
-    use crate::overwrite::{self, PERIOD_MILLIS, RECORD_FILE};
+    use crate::overwrite::RECORD_FILE;
     use crate::{Repository, RepositorySettings, init_repository, open_repository};
 
-    fn new_repo() -> (tempfile::TempDir, PathBuf) {
+    pub(crate) fn new_repo() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = dir.path().join("repo");
         init_repository(&repo_root, RepositorySettings::new(20, 1_700_000_000_000)).unwrap();
@@ -298,7 +355,7 @@ mod tests {
 
     /// Stores a file `/<name>` of `length` bytes as one new chunk. Returns the chunk id and the
     /// file's entry id.
-    fn add_file(repo: &Repository, name: &str, length: i64, fill: u8) -> (i64, i64) {
+    pub(crate) fn add_file(repo: &Repository, name: &str, length: i64, fill: u8) -> (i64, i64) {
         let (chunk, _) = crate::test_chunk(repo, length, &[fill; 20]).unwrap();
         let content = repo
             .find_or_create_content(length, &[fill ^ 0xFF; 20], &[chunk])
@@ -308,7 +365,7 @@ mod tests {
     }
 
     /// Runs `f` as one write session that ends regularly.
-    fn session(repo_root: &Path, f: impl FnOnce(&Repository)) {
+    pub(crate) fn session(repo_root: &Path, f: impl FnOnce(&Repository)) {
         let repo = open_repository(repo_root).unwrap();
         repo.load_free_space().unwrap();
         repo.begin_groups().unwrap();
@@ -316,7 +373,7 @@ mod tests {
         repo.end_session(|| Ok(())).unwrap();
     }
 
-    fn backup(repo_root: &Path, dir: &Path) -> PathBuf {
+    pub(crate) fn backup(repo_root: &Path, dir: &Path) -> PathBuf {
         let path = dir.join("backup.sqlite3");
         open_repository(repo_root)
             .unwrap()
@@ -326,7 +383,7 @@ mod tests {
     }
 
     /// `/a.txt` at 0..100 and `/b.txt` at 100..150, written in one session, then a backup.
-    fn two_files_and_a_backup() -> (tempfile::TempDir, PathBuf, PathBuf, i64, i64) {
+    pub(crate) fn two_files_and_a_backup() -> (tempfile::TempDir, PathBuf, PathBuf, i64, i64) {
         let (dir, repo_root) = new_repo();
         let mut ids = (0, 0);
         session(&repo_root, |repo| {
@@ -337,11 +394,37 @@ mod tests {
         (dir, repo_root, backup, ids.0, ids.1)
     }
 
-    fn purge(repo_root: &Path, entry: i64) {
+    pub(crate) fn purge(repo_root: &Path, entry: i64) {
         let repo = open_repository(repo_root).unwrap();
         repo.unlink_file(entry, 200).unwrap();
         repo.purge_deleted_entry(entry, false).unwrap();
     }
+
+    /// [`two_files_and_a_backup`], then `/a.txt` purged, the record deleted, and a session that
+    /// stores `/c.txt` in the space of `/a.txt` under a new record. The backup has the answer
+    /// `Unknown(OtherRecord)`. The live metadata is clean and trusted, holds `/b.txt` and no
+    /// longer holds `/a.txt`. Also returns the chunk id of `/a.txt` in the backup.
+    pub(crate) fn an_unknown_backup_with_a_purged_file()
+    -> (tempfile::TempDir, PathBuf, PathBuf, i64) {
+        let (dir, repo_root, backup, a_chunk, a_entry) = two_files_and_a_backup();
+        purge(&repo_root, a_entry);
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
+        session(&repo_root, |repo| {
+            add_file(repo, "c.txt", 30, 0xC0);
+        });
+        (dir, repo_root, backup, a_chunk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::test_support::*;
+    use super::*;
+    use crate::open_repository;
+    use crate::overwrite::{self, PERIOD_MILLIS, RECORD_FILE};
 
     #[test]
     fn a_backup_is_valid_while_freed_space_was_not_reused() {
@@ -395,24 +478,38 @@ mod tests {
 
     #[test]
     fn a_repository_without_a_record_answers_unknown() {
-        let (dir, repo_root) = new_repo();
-        let backup = backup(&repo_root, dir.path());
+        let (_dir, repo_root, backup, _, _) = two_files_and_a_backup();
+        fs::remove_file(repo_root.join(RECORD_FILE)).unwrap();
         let check = check_backup(&repo_root, &backup).unwrap();
         assert_eq!(check.validity, Validity::Unknown(UnknownReason::NoRecord));
+        // Without a record, the live metadata cannot be trusted, so every chunk needs reading.
+        assert_eq!(
+            check.verification,
+            Verification::Needed {
+                chunks: 2,
+                bytes: 150
+            }
+        );
     }
 
     #[test]
-    fn a_backup_without_a_record_identity_is_unknown() {
+    fn a_backup_without_a_record_identity_is_unknown_until_verified() {
         let (dir, repo_root) = new_repo();
         let backup = backup(&repo_root, dir.path());
         session(&repo_root, |repo| {
             add_file(repo, "a.txt", 10, 0xA0);
         });
         let check = check_backup(&repo_root, &backup).unwrap();
-        assert_eq!(
-            check.validity,
-            Validity::Unknown(UnknownReason::OtherRecord)
-        );
+        // The backup holds no data, so nothing needs reading.
+        assert_eq!(check.validity, Validity::Valid);
+        assert!(matches!(
+            check.verification,
+            Verification::Done {
+                reason: UnknownReason::OtherRecord,
+                chunks: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -565,7 +662,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                crate::Error::BackupValidityUnknown(UnknownReason::NoRecord)
+                crate::Error::BackupValidityUnknown {
+                    reason: UnknownReason::NoRecord,
+                    ..
+                }
             ),
             "{err:?}"
         );

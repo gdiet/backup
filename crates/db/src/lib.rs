@@ -10,6 +10,7 @@
 //! curated operations, never ad hoc SQL from elsewhere in the workspace.
 
 mod allocation;
+mod backup_verification;
 mod connection;
 mod content;
 mod damage;
@@ -35,6 +36,7 @@ use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags, params};
 
+pub use backup_verification::Verifier;
 pub use content::{ChunkLocation, RecentChunk};
 pub use damage::{DamageAction, DamageCheck, DamageEvent};
 pub use group::GroupBounds;
@@ -44,7 +46,7 @@ pub use settings::RepositorySettings;
 pub use space::SpaceReport;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
-pub use validity::{BackupCheck, UnknownReason, Validity, check_backup};
+pub use validity::{BackupCheck, UnknownReason, Validity, Verification, check_backup};
 
 // Repository on-disk layout - DESIGN-REPOSITORY-001 in
 // docs/design/repository-layout.md.
@@ -130,8 +132,13 @@ pub enum Error {
     /// read) - checked before anything about the live repository is touched.
     InvalidBackup(PathBuf),
     /// [`restore_metadata`] refused a backup whose validity is unknown
-    /// (DESIGN-MAINTENANCE-006), because [`RestoreOptions::restore_unknown`] was not set.
-    BackupValidityUnknown(UnknownReason),
+    /// (DESIGN-MAINTENANCE-006), because [`RestoreOptions::restore_unknown`] was not set. A
+    /// verification would read `chunks` chunks with `bytes` bytes (DESIGN-MAINTENANCE-008).
+    BackupValidityUnknown {
+        reason: UnknownReason,
+        chunks: u64,
+        bytes: u64,
+    },
     /// [`restore_metadata`] refused a backup in which more live files reference overwritten data
     /// than [`RestoreOptions::max_affected_files`] allows (DESIGN-MAINTENANCE-006).
     BackupInvalid {
@@ -283,7 +290,7 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
-            Error::BackupValidityUnknown(reason) => {
+            Error::BackupValidityUnknown { reason, .. } => {
                 write!(f, "the validity of the backup is unknown: {reason}")
             }
             Error::BackupInvalid { affected_files } => write!(
@@ -2022,6 +2029,9 @@ pub fn restore_metadata(
     let prepared = fs::copy(backup_path, &temp_path)
         .map_err(Error::from)
         .and_then(|_| prepare_restore_copy(&temp_path, repo_root, live.as_ref(), options));
+    // An open connection to the file that is about to be replaced can make the rename fail on
+    // Windows.
+    drop(live);
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(err) => {
@@ -2072,13 +2082,19 @@ fn prepare_restore_copy(
     let unlinked_bytes = content::delete_unlinked_chunks(&tx)?;
     tx.commit()?;
 
-    let check = validity::check_against_record_of(&conn, repo_root, live)?;
+    let (check, record) = validity::check_against_record_of(&conn, repo_root, live)?;
     let mut placeholders = Vec::new();
     match &check.validity {
         Validity::Valid => {}
         Validity::Unknown(reason) => {
             if !options.restore_unknown {
-                return Err(Error::BackupValidityUnknown(reason.clone()));
+                let candidates = backup_verification::candidates(&conn, record.as_ref(), live)?;
+                let (chunks, bytes) = backup_verification::amount(&candidates);
+                return Err(Error::BackupValidityUnknown {
+                    reason: reason.clone(),
+                    chunks,
+                    bytes,
+                });
             }
         }
         Validity::Invalid {
