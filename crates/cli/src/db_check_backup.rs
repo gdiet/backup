@@ -35,6 +35,14 @@ fn try_run(
         db::Validity::Invalid { live_paths, .. } => (affected_lines(live_paths), false),
         db::Validity::Unknown(reason) => (vec![format!("unknown: {reason}")], false),
     };
+    // The check does not read data; it names how much a verifying restore reads
+    // (DESIGN-MAINTENANCE-008 in `docs/design/stale-backup-detection.md`).
+    if let db::Verification::Needed { chunks, bytes } = check.verification {
+        lines.push(format!(
+            "dfs db-restore --verify would read {chunks} chunk(s), {}",
+            crate::stats::human_size(bytes)
+        ));
+    }
     lines.push(if check.session_open {
         "the backup records an open write session; it was not taken from a cleanly ended \
          repository"
@@ -182,6 +190,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn db_check_backup_names_the_amount_a_restore_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = new_repo(dir.path());
+        session(&repo_root, |repo| {
+            add_file(repo, "a.txt", 100, 0xA0);
+        });
+        let backup = dir.path().join("backup.sqlite3");
+        db::open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup)
+            .unwrap();
+        std::fs::remove_file(repo_root.join("overwrite-record")).unwrap();
+        let (message, valid) = try_run(&repo_root, false, &backup).unwrap();
+        assert!(!valid);
+        assert!(
+            message.contains("\ndfs db-restore --verify would read 1 chunk(s), 100 bytes\n"),
+            "{message}"
+        );
+    }
     #[test]
     fn db_check_backup_refuses_a_missing_backup_file() {
         let dir = tempfile::tempdir().unwrap();

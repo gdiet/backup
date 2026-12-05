@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::settle::{self, HASH_WIDTH};
+use crate::settle;
 use crate::time_format::TimeDisplay;
 
 /// The amount of chunk data the check reads at once: always the newest window, and the next one
@@ -91,7 +91,9 @@ pub(crate) fn run_check(
         below = Some(oldest.id);
         let damaged_before = damaged.len();
         for chunk in &window {
-            if !is_intact(store, &chunk.location)? {
+            if !crate::chunk_check::chunk_is_intact(store, &chunk.location)
+                .map_err(CheckError::Failed)?
+            {
                 damaged.push(chunk.id);
             }
             outcome.chunks_read += 1;
@@ -116,26 +118,6 @@ pub(crate) fn run_check(
     }
     repo.clear_write_session().map_err(CheckError::failed)?;
     Ok(Some(outcome))
-}
-
-/// Whether the bytes of `chunk` match its hash. Bytes missing from the store count as damage.
-fn is_intact(store: &store::ByteStore, chunk: &db::ChunkLocation) -> Result<bool, CheckError> {
-    let mut hasher = blake3::Hasher::new();
-    for &(start, stop) in &chunk.extents {
-        let mut buf = vec![0u8; (stop - start) as usize];
-        match store.read(start, &mut buf) {
-            Ok(store::ReadIntegrity::Complete) => {}
-            Ok(store::ReadIntegrity::Incomplete { .. }) => return Ok(false),
-            Err(err) => {
-                return Err(CheckError::Failed(format!(
-                    "could not read stored data: {err}"
-                )));
-            }
-        }
-        hasher.update(&buf);
-    }
-    let hash = hasher.finalize();
-    Ok(hash.as_bytes()[..HASH_WIDTH] == *chunk.original_hash())
 }
 
 /// The report of a check that ran.
@@ -247,6 +229,7 @@ pub fn run(repo_path: &Path, default_path_used: bool, now_millis: i64, force: bo
 #[cfg(test)]
 mod tests {
     use crate::interrupt::LockSlot;
+    use crate::settle::HASH_WIDTH;
     use std::path::PathBuf;
 
     use super::*;

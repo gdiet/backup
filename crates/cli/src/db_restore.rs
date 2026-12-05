@@ -2,20 +2,79 @@
 //! repository's metadata from a prior REQ-MAINTENANCE-001 backup file, wholesale-replacing the
 //! live metadata store, without mounting.
 
+use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-/// The consequence of `--restore-unknown-validity`.
-pub const RESTORE_UNKNOWN_VALIDITY_CONSEQUENCE: &str =
-    "the restored metadata may resolve files to overwritten data";
+use crate::stats::human_size;
 
-/// How the restore deals with a backup that is not known to be valid (DESIGN-MAINTENANCE-006 in
-/// `docs/design/stale-backup-detection.md`).
+/// How often a verification reports its progress.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How the restore deals with a backup that is not known to be valid (DESIGN-MAINTENANCE-006 and
+/// DESIGN-MAINTENANCE-008 in `docs/design/stale-backup-detection.md`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Choices {
     /// `--max-affected-files`.
     pub max_affected_files: usize,
-    /// `--restore-unknown-validity`.
-    pub restore_unknown_validity: bool,
+    /// `--verify`.
+    pub verify: bool,
+}
+
+/// Reads the chunks that a backup of unknown validity needs and compares them with their hashes
+/// (DESIGN-MAINTENANCE-008). Reports its progress to `out` at most once per `interval`.
+struct StoreVerifier<'a> {
+    store: store::ByteStore,
+    out: &'a mut dyn Write,
+    interval: Duration,
+    last_report: Instant,
+    chunks: u64,
+    bytes: u64,
+    chunks_done: u64,
+    bytes_done: u64,
+}
+
+impl<'a> StoreVerifier<'a> {
+    fn new(store: store::ByteStore, out: &'a mut dyn Write, interval: Duration) -> Self {
+        StoreVerifier {
+            store,
+            out,
+            interval,
+            last_report: Instant::now(),
+            chunks: 0,
+            bytes: 0,
+            chunks_done: 0,
+            bytes_done: 0,
+        }
+    }
+}
+
+impl db::Verifier for StoreVerifier<'_> {
+    fn start(&mut self, chunks: u64, bytes: u64) {
+        self.chunks = chunks;
+        self.bytes = bytes;
+        self.last_report = Instant::now();
+    }
+
+    fn verify_chunk(&mut self, chunk: &db::ChunkLocation) -> Result<bool, String> {
+        let result = crate::chunk_check::chunk_is_intact(&self.store, chunk);
+        self.chunks_done += 1;
+        self.bytes_done += chunk.length;
+        if self.last_report.elapsed() >= self.interval {
+            self.last_report = Instant::now();
+            // The progress line is informative only. Failing to write it does not change the
+            // verification.
+            let _ = writeln!(
+                self.out,
+                "verifying: {}/{} chunk(s), {}/{}",
+                self.chunks_done,
+                self.chunks,
+                human_size(self.bytes_done),
+                human_size(self.bytes)
+            );
+        }
+        result
+    }
 }
 
 fn try_run(
@@ -54,30 +113,61 @@ fn try_run(
         empty_content_hash: crate::settle::empty_content_hash().to_vec(),
         time_millis,
     };
-    let report =
-        db::restore_metadata(repo_path, backup_path, &options, None).map_err(|err| match err {
-            db::Error::BackupInvalid { affected_files, .. } => format!(
-                "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
-             files replaced by empty placeholders; dfs db-check-backup lists them."
-            ),
-            db::Error::BackupValidityUnknown { .. } => format!(
-                "error: {err}\nRestoring it may resolve files to overwritten data. Pass \
-             --restore-unknown-validity to restore it anyway."
-            ),
-            err => format!("error: {err}"),
-        })?;
+    let mut stderr = std::io::stderr();
+    let mut verifier = choices.verify.then(|| {
+        StoreVerifier::new(
+            store::ByteStore::new(db::data_dir(repo_path), true),
+            &mut stderr,
+            PROGRESS_INTERVAL,
+        )
+    });
+    let report = db::restore_metadata(
+        repo_path,
+        backup_path,
+        &options,
+        verifier.as_mut().map(|v| v as &mut dyn db::Verifier),
+    )
+    .map_err(|err| refusal(&err))?;
     let mut message = format!(
         "restored repository metadata from {}",
         backup_path.display()
     );
+    let mut unreadable_chunks = 0;
+    if let db::Verification::Done {
+        chunks,
+        bytes,
+        mismatches,
+        unreadable,
+        ..
+    } = report.verification
+        && chunks > 0
+    {
+        message.push_str(&format!(
+            "\nverified {chunks} chunk(s), {}: {mismatches} mismatch(es), {unreadable} unreadable",
+            human_size(bytes)
+        ));
+        unreadable_chunks = unreadable;
+    }
     match &report.validity {
         db::Validity::Valid => message.push_str("\nbackup validity: valid"),
-        db::Validity::Unknown(reason) => message.push_str(&format!(
-            "\nbackup validity: unknown ({reason}); restored as it is"
-        )),
+        // The restore answers Unknown with a refusal, so this line is only a fallback.
+        db::Validity::Unknown(reason) => {
+            message.push_str(&format!("\nbackup validity: unknown ({reason})"))
+        }
         db::Validity::Invalid { .. } => {
             message.push_str(&invalid_validity_line(&report.placeholders));
         }
+    }
+    if unreadable_chunks > 0 {
+        message.push_str(
+            "\nnote: a read error can be temporary; restoring again reads these chunks again",
+        );
+    }
+    if report.record_replaced_next {
+        message.push_str(
+            "\nnote: the overwrite record does not belong to the replaced metadata; the next \
+             write session replaces it, and other backups then have the answer unknown",
+        );
     }
     // A restore carries the "write session open" flag in both directions (DESIGN-DURABILITY-005
     // in `docs/design/durable-group-commit.md`).
@@ -103,6 +193,36 @@ fn try_run(
     Ok(message)
 }
 
+/// The message of a restore that failed, with the option that gets past a refusal.
+fn refusal(err: &db::Error) -> String {
+    match err {
+        db::Error::BackupInvalid {
+            affected_files,
+            verified: false,
+        } => format!(
+            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
+             files replaced by empty placeholders; dfs db-check-backup lists them."
+        ),
+        // A verification found the affected files, and db-check-backup does not verify, so it
+        // cannot list them.
+        db::Error::BackupInvalid {
+            affected_files,
+            verified: true,
+        } => format!(
+            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
+             files replaced by empty placeholders.\nThe verification is not kept; a restore with \
+             a higher --max-affected-files reads the data again. Give the acceptable maximum \
+             together with --verify."
+        ),
+        db::Error::BackupValidityUnknown { chunks, bytes, .. } => format!(
+            "error: {err}\nPass --verify to read {chunks} chunk(s), {} and compare them with \
+             their hashes.",
+            human_size(*bytes)
+        ),
+        err => format!("error: {err}"),
+    }
+}
+
 /// The line of an invalid backup, with the files that became placeholders. An invalid backup can
 /// affect only deleted entries, which stay as they are.
 fn invalid_validity_line(placeholders: &[String]) -> String {
@@ -126,12 +246,6 @@ pub fn run(
     choices: Choices,
     time_millis: i64,
 ) {
-    if choices.restore_unknown_validity {
-        crate::dangerous_option::warn(
-            "--restore-unknown-validity",
-            RESTORE_UNKNOWN_VALIDITY_CONSEQUENCE,
-        );
-    }
     let interrupt = crate::interrupt::Interrupt::immediate();
     match try_run(
         repo_path,
@@ -153,6 +267,9 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::interrupt::LockSlot;
+    use crate::settle::HASH_WIDTH;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn an_invalid_backup_without_replaced_files_gets_no_dangling_list() {
@@ -165,13 +282,6 @@ mod tests {
             "\nbackup validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
         );
     }
-
-    /// For the tests that are not about the validity check: their repositories have no overwrite
-    /// record, so their backups are of unknown validity.
-    const ANY_VALIDITY: Choices = Choices {
-        max_affected_files: 0,
-        restore_unknown_validity: true,
-    };
 
     fn session(repo_root: &Path, f: impl FnOnce(&db::Repository)) {
         let repo = db::open_repository(repo_root).unwrap();
@@ -237,7 +347,7 @@ mod tests {
         let (_dir, repo_root, backup) = an_invalid_backup();
         let choices = Choices {
             max_affected_files: 1,
-            restore_unknown_validity: false,
+            verify: false,
         };
         let message =
             try_run(&repo_root, false, &backup, choices, 0, &LockSlot::default()).unwrap();
@@ -249,35 +359,183 @@ mod tests {
         );
     }
 
-    #[test]
-    fn db_restore_names_the_option_for_a_backup_of_unknown_validity() {
+    /// Writes a file `/name` of one chunk of `length` bytes `fill` to the store, with its real
+    /// hash.
+    fn store_file(
+        repo: &db::Repository,
+        store: &store::ByteStore,
+        name: &str,
+        length: usize,
+        fill: u8,
+    ) -> i64 {
+        let bytes = vec![fill; length];
+        let ranges = repo.reserve_chunk_space(length as i64).unwrap();
+        let mut offset = 0;
+        for &(start, stop) in &ranges {
+            let len = (stop - start) as usize;
+            store.write(start, &bytes[offset..offset + len]).unwrap();
+            offset += len;
+        }
+        let full_hash = blake3::hash(&bytes);
+        let hash = &full_hash.as_bytes()[..HASH_WIDTH];
+        let chunk = repo.insert_chunk(length as i64, hash, &ranges).unwrap();
+        let content = repo
+            .find_or_create_content(length as i64, hash, &[chunk])
+            .unwrap();
+        repo.settle_file(0, name, 100, content).unwrap()
+    }
+
+    /// A backup of unknown validity whose only chunk to read is the one of `/a.txt`: the file is
+    /// purged, the overwrite record deleted, and a later session puts `/c.txt` into the space of
+    /// `/a.txt`. With `overwrite`, that session also writes the bytes of `/c.txt` to the store.
+    fn an_unknown_backup(overwrite: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let (repo, dir) = setup();
         drop(repo);
         let repo_root = dir.path().join("repo");
-        // The backup needs data: a backup without stored data has nothing to read and is valid.
+        let store = store::ByteStore::new(db::data_dir(&repo_root), false);
+        let mut first = 0;
         session(&repo_root, |repo| {
-            add_file(repo, "a.txt", 100, 0xA0);
+            first = store_file(repo, &store, "a.txt", 100, 0xA0);
+            store_file(repo, &store, "b.txt", 50, 0xB0);
         });
-        let backup_path = dir.path().join("backup.sqlite3");
-        db::open_repository(&repo_root)
-            .unwrap()
-            .backup_metadata(&backup_path)
-            .unwrap();
+        let backup = dir.path().join("backup.sqlite3");
+        {
+            let repo = db::open_repository(&repo_root).unwrap();
+            repo.backup_metadata(&backup).unwrap();
+            repo.unlink_file(first, 200).unwrap();
+            repo.purge_deleted_entry(first, false).unwrap();
+        }
         std::fs::remove_file(repo_root.join("overwrite-record")).unwrap();
+        session(&repo_root, |repo| {
+            if overwrite {
+                store_file(repo, &store, "c.txt", 30, 0xC0);
+            } else {
+                add_file(repo, "c.txt", 30, 0xC0);
+            }
+        });
+        (dir, repo_root, backup)
+    }
+
+    fn verifying(max_affected_files: usize) -> Choices {
+        Choices {
+            max_affected_files,
+            verify: true,
+        }
+    }
+
+    #[test]
+    fn db_restore_names_verify_for_a_backup_of_unknown_validity() {
+        let (_dir, repo_root, backup) = an_unknown_backup(false);
         let message = try_run(
             &repo_root,
             false,
-            &backup_path,
+            &backup,
             Choices::default(),
             0,
             &LockSlot::default(),
         )
         .unwrap_err();
+        assert!(
+            message.starts_with("error: the validity of the backup is unknown: "),
+            "got: {message}"
+        );
+        assert!(
+            message.ends_with(
+                "\nPass --verify to read 1 chunk(s), 100 bytes and compare them with their hashes."
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn db_restore_with_verify_restores_an_unknown_backup() {
+        let (_dir, repo_root, backup) = an_unknown_backup(false);
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup,
+            verifying(0),
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap();
+        assert!(
+            message.contains(
+                "\nverified 1 chunk(s), 100 bytes: 0 mismatch(es), 0 unreadable\nbackup \
+                 validity: valid"
+            ),
+            "got: {message}"
+        );
+        let repo = db::open_repository(&repo_root).unwrap();
+        assert!(repo.resolve_path("/a.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn db_restore_with_verify_finds_overwritten_data() {
+        let (_dir, repo_root, backup) = an_unknown_backup(true);
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup,
+            verifying(0),
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap_err();
+        assert!(
+            message.starts_with(
+                "error: the backup is invalid: 1 file(s) reference data that does not match its \
+                 hash or could not be read\n"
+            ),
+            "got: {message}"
+        );
+        assert!(message.contains("reads the data again"), "got: {message}");
+        let message = try_run(
+            &repo_root,
+            false,
+            &backup,
+            verifying(1),
+            0,
+            &LockSlot::default(),
+        )
+        .unwrap();
+        assert!(
+            message.contains(
+                "\nverified 1 chunk(s), 100 bytes: 1 mismatch(es), 0 unreadable\nbackup \
+                 validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn the_progress_line_names_done_and_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::ByteStore::new(dir.path(), false);
+        let chunks: Vec<db::ChunkLocation> = [(0u64, 0x11u8), (100, 0x22)]
+            .iter()
+            .map(|&(start, fill)| {
+                let bytes = [fill; 100];
+                store.write(start, &bytes).unwrap();
+                db::ChunkLocation {
+                    hash: blake3::hash(&bytes).as_bytes()[..HASH_WIDTH].to_vec(),
+                    length: 100,
+                    extents: vec![(start, start + 100)],
+                }
+            })
+            .collect();
+        let mut out = Vec::new();
+        {
+            let mut verifier = StoreVerifier::new(store, &mut out, Duration::ZERO);
+            db::Verifier::start(&mut verifier, 2, 200);
+            for chunk in &chunks {
+                assert_eq!(db::Verifier::verify_chunk(&mut verifier, chunk), Ok(true));
+            }
+        }
         assert_eq!(
-            message,
-            "error: the validity of the backup is unknown: the repository has no overwrite \
-             record\nRestoring it may resolve files to overwritten data. Pass \
-             --restore-unknown-validity to restore it anyway."
+            String::from_utf8(out).unwrap(),
+            "verifying: 1/2 chunk(s), 100 bytes/200 bytes\n\
+             verifying: 2/2 chunk(s), 200 bytes/200 bytes\n"
         );
     }
 
@@ -303,7 +561,7 @@ mod tests {
             &repo_path,
             true,
             &backup_path,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -326,7 +584,7 @@ mod tests {
             &repo_root,
             false,
             &missing_backup,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -348,7 +606,7 @@ mod tests {
             &repo_root,
             false,
             &backup_path,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -375,7 +633,7 @@ mod tests {
             &repo_root,
             false,
             &backup_path,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -407,7 +665,7 @@ mod tests {
             &repo_root,
             false,
             &backup_path,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -439,7 +697,7 @@ mod tests {
             &repo_root,
             false,
             &backup_path,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )
@@ -466,7 +724,7 @@ mod tests {
             &repo_root,
             false,
             &bogus_backup,
-            ANY_VALIDITY,
+            Choices::default(),
             0,
             &LockSlot::default(),
         )

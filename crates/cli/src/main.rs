@@ -1,4 +1,5 @@
 mod backpressure;
+mod chunk_check;
 mod content_reader;
 mod create_repo;
 mod damage_events;
@@ -417,10 +418,11 @@ enum Commands {
         /// These files become empty placeholders, and the originals stay as deleted entries.
         #[arg(long, default_value_t = 0)]
         max_affected_files: usize,
-        /// Restore a backup whose validity the repository cannot tell, as it is. Potentially
-        /// dangerous: the restored metadata may resolve files to overwritten data.
+        /// For a backup whose validity the overwrite record cannot tell: read the data it needs and
+        /// compare it with its hashes. Data that does not match counts against
+        /// --max-affected-files.
         #[arg(long)]
-        restore_unknown_validity: bool,
+        verify: bool,
     },
     // REQ-MAINTENANCE-003.
     /// Compacts a repository's metadata store, reclaiming space freed by past deletions.
@@ -789,7 +791,7 @@ fn main() {
             repository,
             backup,
             max_affected_files,
-            restore_unknown_validity,
+            verify,
         } => {
             let (repository, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
@@ -799,7 +801,7 @@ fn main() {
                 &backup,
                 db_restore::Choices {
                     max_affected_files,
-                    restore_unknown_validity,
+                    verify,
                 },
                 time_millis,
             );
@@ -864,5 +866,23 @@ mod tests {
         for command in ["create-repo", "unlock"] {
             assert!(Cli::try_parse_from(["dfs", command, "some/repo"]).is_err());
         }
+    }
+
+    #[test]
+    fn db_restore_has_no_restore_unknown_validity_option() {
+        let cli = Cli::try_parse_from(["dfs", "db-restore", "backup.sqlite3", "--verify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::DbRestore { verify: true, .. }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dfs",
+                "db-restore",
+                "backup.sqlite3",
+                "--restore-unknown-validity"
+            ])
+            .is_err()
+        );
     }
 }

@@ -295,10 +295,23 @@ impl std::fmt::Display for Error {
             Error::BackupValidityUnknown { reason, .. } => {
                 write!(f, "the validity of the backup is unknown: {reason}")
             }
-            Error::BackupInvalid { affected_files, .. } => write!(
+            Error::BackupInvalid {
+                affected_files,
+                verified: false,
+            } => write!(
                 f,
                 "the backup is invalid: {affected_files} file(s) reference data that was \
                  overwritten since the backup was taken"
+            ),
+            // A verification cannot tell overwritten data from damaged data, and it also counts
+            // chunks it could not read (DESIGN-MAINTENANCE-008).
+            Error::BackupInvalid {
+                affected_files,
+                verified: true,
+            } => write!(
+                f,
+                "the backup is invalid: {affected_files} file(s) reference data that does not \
+                 match its hash or could not be read"
             ),
             Error::PathNotUtf8(path) => {
                 write!(f, "{} is not valid UTF-8", path.display())
