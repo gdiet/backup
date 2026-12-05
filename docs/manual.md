@@ -207,13 +207,19 @@ moving it.
   prints how many files of the backup are affected, not counting deleted ones, and lists up to 20
   of their paths. The number can be 0 when only deleted files are affected.
 - `unknown`: the record cannot tell. This happens when the repository has no record, when the
-  record is unreadable, when the backup was taken before the current record was created, when the
-  backup is older than what the record still covers, or when the record was put back to an older
-  copy of itself. The record covers the last six months, unless it reached its size limit (see
-  below).
+  record is unreadable, when the record does not belong to the current metadata or is an older
+  copy of itself, when the backup was taken before the current record was created, or when the
+  backup is older than what the record still covers. The record covers the last six months, unless
+  it reached its size limit (see below). The command then names how much data
+  `dfs db-restore --verify` would read. If the current metadata still holds all data that the
+  backup needs, unchanged, nothing needs to be read, and the answer is `valid`.
 
-A second line notes whether the backup records an open write session. The command exits with 0
+A further line notes whether the backup records an open write session. The command exits with 0
 for a valid backup and with 1 otherwise.
+
+The answer concerns stored data that later write sessions overwrote. It does not detect stored
+bytes that changed silently, for example on a failing storage medium. `dfs restore --verify`
+compares restored files with their hashes.
 
 `dfs db-restore` runs the same check before it replaces anything:
 
@@ -224,14 +230,27 @@ for a valid backup and with 1 otherwise.
   affects at most N files is restored. Each affected file is replaced by an empty placeholder with
   the same name and modification time, and the original is kept as a deleted entry.
   `dfs damage-events` lists them as findings of the restore check.
-- A backup with the answer `unknown` is refused. `--restore-unknown-validity` restores it anyway
-  (see "Potentially dangerous options" below).
+- A backup with the answer `unknown` is refused. With `--verify`, the restore reads the data that
+  the backup needs and compares it with its hashes. This turns the answer into `valid` or
+  `invalid`, and an invalid backup is handled as above. Data that cannot be read counts as
+  affected. While reading, the restore prints its progress to the error output every five seconds.
+  Afterwards it prints how many chunks it read, how many did not match, and how many could not be
+  read.
 
-The restore prints the answer of the check. A write session prints a warning when it has to
-replace the record, because the file is missing, damaged, belongs to another repository state, or
-is an older copy of itself. The replaced file is kept as `overwrite-record.broken-<time>`. The validity of every earlier backup
-is then unknown. A write session also warns when the record reached its size limit and dropped
-entries younger than six months.
+The result of a verification is not kept. A restore that is refused after a verification, because
+more files are affected than `--max-affected-files` allows, reads the data again when it is run
+again. Give the acceptable maximum together with `--verify`. A read error can be temporary: a
+restore that is run again reads these chunks again.
+
+The restore prints the answer of the check. If the record does not belong to the replaced metadata
+or is an older copy of itself, the restore says so, and the next write session replaces the
+record.
+
+A write session prints a warning when it has to replace the record, because the file is missing,
+damaged, belongs to another repository state, or is an older copy of itself. The replaced file is
+kept as `overwrite-record.broken-<time>`. The validity of every earlier backup is then unknown. A
+write session also warns when the record reached its size limit and dropped entries younger than
+six months.
 
 ## Potentially dangerous options
 
@@ -285,17 +304,6 @@ ingest of the same sources. `--force-reference` skips that check. A source file 
 under the reference by name, size and modification time is then stored with that file's content,
 without being read. If the reference belongs to other sources, such a file is silently stored with
 the wrong content.
-
-### `--restore-unknown-validity` (`dfs db-restore`)
-
-A backup whose validity is unknown (see "Backup validity" above) is restored as it is. Nothing tells
-whether its files still resolve to their stored data. A file whose data was overwritten after the
-backup was taken then shows other content than it had, without any error.
-
-The check does not remember such a restore. A backup taken later from the restored state is checked
-only against the overwrites after that point. It can therefore be reported as valid, although some
-of its files already resolved to overwritten data when it was taken. The restore keeps the current
-overwrite record, so every other backup can still be checked as before.
 
 ### `dfs reclaim` without `--min-age-days`
 

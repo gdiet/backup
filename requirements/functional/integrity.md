@@ -64,6 +64,11 @@ to make written data durable, from the moment the damage may have occurred until
 check has dealt with it. It holds for chunks and for whole-file content. New content that equals
 the original data is stored again, intact.
 
+Data that a restored metadata backup references is reused only once the validity of that backup
+is known (REQ-MAINTENANCE-009 and REQ-MAINTENANCE-011 in
+[`maintenance.md`](maintenance.md)). Data that the backup references but that was overwritten or
+does not match its hash counts as damaged.
+
 The software does not know of every possible damage. On a device that confirms writes before they
 are durable, data lost right after a regular end is not known to be damaged. It stays available for
 reuse until a recovery check finds it.

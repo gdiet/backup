@@ -1,12 +1,11 @@
 # Backup Validity After Overwrites
 
-Design for REQ-MAINTENANCE-007, and for the draft requirements REQ-MAINTENANCE-009 to
-REQ-MAINTENANCE-011 that refine it, in
+Design for REQ-MAINTENANCE-009 to REQ-MAINTENANCE-011 in
 [`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md).
 Restoring a metadata backup is safe only if no stored bytes that the backup references were
-overwritten since it was taken. The decisions DESIGN-MAINTENANCE-004 to DESIGN-MAINTENANCE-006 at
-the end of this document detect exactly that. The coarser idea that comes first is kept for its
-reasoning and is superseded.
+overwritten since it was taken. The decisions DESIGN-MAINTENANCE-004 to DESIGN-MAINTENANCE-006 and
+DESIGN-MAINTENANCE-008 at the end of this document detect exactly that. The coarser idea that
+comes first is kept for its reasoning and is superseded.
 
 ## Not yet decided: how staleness is detected
 
@@ -51,7 +50,7 @@ write, whether the range it is about to use might be referenced by some outstand
 - a real, ongoing coupling between two otherwise-independent subsystems. This was taken on to
 reduce how often a warning fires, without needing to reduce anything else: a false positive here (an
 unnecessary warning) is cheap, and a false negative (an undetected stale restore, silently resolving
-to wrong bytes) is exactly what REQ-MAINTENANCE-007 exists to prevent. Arming at reclamation time
+to wrong bytes) is exactly what REQ-MAINTENANCE-009 exists to prevent. Arming at reclamation time
 gets that asymmetry right for free, with a single, simple, well-isolated hook - the fine-grained
 alternative would spend real design and implementation complexity buying back a cost (an
 occasional, harmless extra warning) this project has no particular reason to minimize.
@@ -105,7 +104,7 @@ own guarantees - but before batch D or the planned final bump, and the run is ne
 retried, the counter permanently stays at its pre-run value even though A, B, and C's byte ranges
 are already freed and durably so. A backup taken before this run then compares as `stamped ==
 current` at restore time forever after - not delayed detection, but no detection at all, exactly
-the false negative REQ-MAINTENANCE-007 exists to prevent. Deferring the bump to a later transaction
+the false negative REQ-MAINTENANCE-009 exists to prevent. Deferring the bump to a later transaction
 than the freeing work it covers reopens, one level down, the identical gap a naive "bump sometime
 after freeing" design has at the level of a single write - it just takes a differently-timed crash
 to hit it.
@@ -278,16 +277,23 @@ the counter value c of its own state.
 
 The check of a backup with counter value c:
 
-1. If the record is missing or unreadable, or the backup names another record identity, the answer
-   is **unknown**. A backup that names no identity was taken before the record existed.
-2. If c is lower than the horizon H, the answer is **unknown**. If c is greater than the record's
-   highest sequence number, the record was put back to an older copy of itself, and the answer is
-   **unknown** as well. A write session replaces such a record, because it would hand out sequence
-   numbers again that the metadata already counts as known.
-3. Otherwise, the check intersects the backup's `chunk_extents` with the record's entries whose
+1. If the record is missing or unreadable, the answer is **unknown**.
+2. If the current metadata names another record identity, or its counter is greater than the
+   record's highest sequence number, the record does not belong to the current metadata. It
+   belongs to another repository state, or it was put back to an older copy of itself. The answer
+   is **unknown** for every backup. A write session replaces such a record, because it would hand
+   out sequence numbers again that the metadata already counts as known. If the current metadata
+   cannot be read, this step is left out.
+3. If the backup names another record identity, the answer is **unknown**. A backup that names no
+   identity was taken before the record existed.
+4. If c is lower than the horizon H, or greater than the record's highest sequence number, the
+   answer is **unknown**.
+5. Otherwise, the check intersects the backup's `chunk_extents` with the record's entries whose
    sequence number is greater than c. Both are sorted by position, so this is one merge pass.
-4. No overlap: **valid**. Otherwise: **invalid**, and the overlapping extents lead to the affected
+6. No overlap: **valid**. Otherwise: **invalid**, and the overlapping extents lead to the affected
    chunks, contents and live files of the backup.
+
+An unknown answer also names how much a verification would read (DESIGN-MAINTENANCE-008).
 
 The check leaves out chunks that no content links. A restore deletes them from the backup in any
 case (DESIGN-STORE-009 in [`byte-store.md`](byte-store.md)), so an overwrite of their ranges
@@ -315,22 +321,17 @@ counter again. The high-water mark stays in the record and does not move back.
 Status: implemented
 
 The restore is `db::restore_metadata` in `crates/db/src/lib.rs`, with the options
-`--max-affected-files` and `--restore-unknown-validity` of `dfs db-restore`.
+`--max-affected-files` of `dfs db-restore`.
 
 A restore runs the validity check before it replaces anything. It accepts a maximum number of
-affected files, zero by default. A backup whose answer is "unknown" is restored only with an
-explicit option, and then as it is. "Unknown" is an answer for the whole backup, so there are no
-affected files to count or to replace.
+affected files, zero by default. A backup whose answer is "unknown" is restored only after a
+verification turned the answer into valid or invalid (DESIGN-MAINTENANCE-008).
 
-Such a restore lets the restored metadata name the current record, with its highest sequence
-number as the counter. The next group commit would write the same values. Without this, a backup
-that names an older record would make the next write session replace the current one, as if it were
-damaged. Every other backup would then lose its answer. The check does not remember such a restore.
-A later backup of the restored state is checked only against later overwrites, so it can be valid
-although some of its files already resolved to overwritten data. A lasting mark that turns every
-later backup into "unknown" was considered and rejected. It would take the check away from that
-repository for good, also for overwrites it can still detect. The restore is a deliberate step
-behind an option that warns of exactly this.
+A restore lets the restored metadata name the current record, with its highest sequence number as
+the counter. The next group commit would write the same values. Without this, a backup that names
+an older record would make the next write session replace the current one, as if it were damaged.
+Every other backup would then lose its answer. A record that does not belong to the replaced
+metadata is the exception (DESIGN-MAINTENANCE-008).
 
 The check and the marking run on the copy of the backup that is about to replace the live
 metadata. If the backup is invalid and affects no more files than the maximum, the restore, in one

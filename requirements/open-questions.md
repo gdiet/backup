@@ -38,8 +38,8 @@ surprise disk usage and lets the user control backup cadence themselves.
 
 One middle ground worth weighing explicitly rather than only the two extremes above: scoping
 "automatic" to specifically the operations that relocate or invalidate already-stored bytes (space
-reclamation, compaction - the same operations REQ-MAINTENANCE-007 in
-[`functional/maintenance.md`](functional/maintenance.md) already warns a stale backup about),
+reclamation, compaction - the operations after which REQ-MAINTENANCE-009 in
+[`functional/maintenance.md`](functional/maintenance.md) can find an older backup invalid),
 rather than every mutating session uniformly. An ordinary read-write mount session, or a plain
 ingest run, does not carry that same category of risk to an existing backup's validity - only
 reclamation/compaction do.

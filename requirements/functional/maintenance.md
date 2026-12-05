@@ -81,7 +81,7 @@ up to a bound the caller controls, avoids that without weakening the safety REQ-
 provides.
 
 ### REQ-MAINTENANCE-007: Stale-backup warning after reclamation or compaction
-Status: agreed
+Status: superseded-by REQ-MAINTENANCE-009
 Importance: must
 
 Restoring a metadata backup warns the user if any operation that may have physically relocated or
@@ -120,9 +120,9 @@ three:
 - **valid**: no stored data that the backup references has been overwritten since the backup was
   taken.
 - **invalid**: some stored data that the backup references may have been overwritten since then.
-  The answer names the affected files, by their paths in the backup.
-- **unknown**: the repository cannot tell, for example because its current metadata is damaged or
-  missing.
+  The answer names the affected files that are not deleted, by their paths in the backup.
+- **unknown**: the repository cannot tell, for example because its record of past overwrites is
+  missing or does not belong to the current metadata.
 
 A backup is never reported as valid while referenced data may have been overwritten. The answer is
 available as a check on its own, without restoring anything. A restore (REQ-MAINTENANCE-002) gives
@@ -166,7 +166,9 @@ Each affected file is replaced by a zero-byte placeholder, in the same way and w
 record as REQ-RELIABILITY-005 in
 [`../non-functional/reliability.md`](../non-functional/reliability.md) describes. If more files are
 affected, the restore is refused and reports the actual number. The maximum is zero unless the user
-gives another value. A backup whose validity is unknown is restored only on an explicit request.
+gives another value. A backup whose validity is unknown is restored only after the stored data it
+needs was read and compared with its hashes. This turns the answer into valid or invalid. Data
+that cannot be read counts as affected.
 
 Rationale: a backup is usually only partly affected by later overwrites, often only a few files out
 of many. Refusing it as a whole would throw away the rest, which is still usable. A maximum chosen

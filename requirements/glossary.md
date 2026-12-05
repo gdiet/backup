@@ -19,8 +19,8 @@ purge acts on the tree entry itself, reclaim on the storage a purge frees.
 Marking a byte range no longer referenced by any live content as free for reuse by a future write
 (REQ-STORAGE-004 in [`functional/storage.md`](functional/storage.md)). Reclaiming a range does not
 itself alter or erase the bytes still physically on disk there, only their availability for being
-overwritten later - see REQ-MAINTENANCE-007 in
-[`functional/maintenance.md`](functional/maintenance.md) for the resulting staleness risk to an
+overwritten later - see REQ-MAINTENANCE-009 in
+[`functional/maintenance.md`](functional/maintenance.md) for the resulting risk to an
 already-taken metadata backup.
 
 ### Reference (ingest)

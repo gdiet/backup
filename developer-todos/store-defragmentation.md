@@ -3,8 +3,8 @@
 **Noted**: 2026-09-29, while validating the Scala-repository migration tool against real data and
 explaining `dfs reclaim`'s actual behavior.
 **Size**: medium to large - confirm the desired design with the developer before starting (at
-minimum: how relocation is made crash-safe, and how it interacts with REQ-MAINTENANCE-007's
-metadata-backup staleness window).
+minimum: how relocation is made crash-safe, and how it interacts with the validity check of
+metadata backups, REQ-MAINTENANCE-009).
 **Context**: REQ-STORAGE-005 in `requirements/functional/storage.md` (Status: agreed, not yet
 implemented); DESIGN-STORE-003 in `docs/design/byte-store.md` (only covers REQ-STORAGE-004's
 allocate/reclaim logic, explicitly not this); `crates/cli/src/reclaim.rs` (REQ-STORAGE-004, gap
@@ -24,6 +24,6 @@ REQ-STORAGE-005 itself describes the missing piece: relocate still-live content 
 layout and shrink the backing files to match, actually returning freed space to the filesystem/OS.
 Its own rationale already flags the one real design risk to resolve deliberately, not by accident:
 relocation changes the physical position of content that is still live, which is exactly the kind of
-change REQ-MAINTENANCE-007 (in `requirements/functional/maintenance.md`) says can make an
-already-taken metadata backup stale/unusable for recovery - worth reading that requirement's own
+change REQ-MAINTENANCE-009 (in `requirements/functional/maintenance.md`) checks an
+already-taken metadata backup for - worth reading that requirement's own
 reasoning before designing this, not just DESIGN-STORE-003's allocator logic.

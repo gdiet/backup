@@ -61,9 +61,9 @@ available for reuse by future writes from that point on, so repeated delete/writ
 make storage grow without bound. A write session that is already running when a purge happens
 (for example a read-write mount) does not reuse that storage itself. Every session started
 afterward does. Reclaiming a range makes it eligible for reuse without itself
-altering any byte still on disk - this is what creates the staleness risk REQ-MAINTENANCE-007 in
-[`maintenance.md`](maintenance.md) requires a warning for, whether or not the range is ever
-actually reused afterward.
+altering any byte still on disk. Once the range is reused, a metadata backup taken before can
+resolve to overwritten bytes, which REQ-MAINTENANCE-009 in [`maintenance.md`](maintenance.md)
+detects.
 
 A caller who purges routinely or on a self-managed schedule (e.g. their own cron job calling the
 command above) can use the minimum-age setting above to still preserve a recent-deletion recovery
@@ -77,8 +77,9 @@ for this reason. A specific soft-deleted entry can still be purged on its own (R
 
 Rationale: without reclaiming the storage a purge frees, a repository under continuous use (files
 added and removed over years) would grow monotonically even though its live content stays roughly
-constant. Making purge explicit rather than automatic keeps its timing - and therefore
-REQ-MAINTENANCE-007's staleness window - something the operator always decides. The operator can
+constant. Making purge explicit rather than automatic keeps its timing - and therefore the point
+from which an older metadata backup can become invalid (REQ-MAINTENANCE-009) - something the
+operator always decides. The operator can
 correlate that timing with a command they actually ran, not a background process acting invisibly.
 REQ-MAINTENANCE-001/002's whole trust model already depends on the operator being able to reason
 about exactly when the repository's physical layout could have changed. Without a caller-chosen
@@ -101,7 +102,7 @@ Beyond reclaiming and reusing gaps internally, the store can be defragmented on 
 content relocated into a contiguous layout and the backing storage shrunk to match, actually
 returning freed space to the underlying filesystem/OS. Unlike reclamation's gradual reuse, this
 relocation itself immediately changes the physical position of content that is still live; see
-REQ-MAINTENANCE-007 in [`maintenance.md`](maintenance.md) for the resulting staleness risk to an
+REQ-MAINTENANCE-009 in [`maintenance.md`](maintenance.md) for the resulting risk to an
 already-taken metadata backup.
 
 Rationale: reclamation alone keeps growth bounded but never gives space back; an operator who

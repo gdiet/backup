@@ -128,8 +128,9 @@ reuses it.
 `dfs db-check-backup` and `dfs db-restore` use this record to tell whether a metadata backup still
 matches the stored data (see "Backup validity" in [`../docs/manual.md`](../docs/manual.md)). A
 backup taken before the first write session, for example right after the migration, gets the answer
-"unknown". `dfs db-restore` restores such a backup only with `--restore-unknown-validity`. Take a
-new backup after the first write session to have one that the check covers. Deleting
+"unknown". `dfs db-restore` restores such a backup only with `--verify`, which reads the stored
+data that the backup needs and compares it with its hashes. Take a new backup after the first write
+session to have one that the check covers without reading. Deleting
 `overwrite-record` later has the same effect on every backup taken until then.
 
 ## Interruptions

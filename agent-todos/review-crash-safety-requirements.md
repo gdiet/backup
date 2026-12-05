@@ -40,3 +40,9 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
 - Further point raised by the developer: whether REQ-MAINTENANCE-011, the restore of a partly
   invalid backup, is worth its cost, and how precise REQ-MAINTENANCE-010 needs to be. Most of the
   complexity of the overwrite record serves REQ-MAINTENANCE-010.
+- 2026-12-05: Plan 5 is implemented. `dfs db-restore --verify` reads the data of a backup of
+  unknown validity and compares it with its hashes; `--restore-unknown-validity` is removed. A
+  record that the live metadata does not name, or an older copy of it, no longer answers for any
+  backup. REQ-MAINTENANCE-007 is `superseded-by REQ-MAINTENANCE-009` (point 1). REQ-INTEGRITY-004,
+  REQ-MAINTENANCE-009 and -011 describe the verifying restore. Their statuses, and the status of
+  DESIGN-MAINTENANCE-008, are the developer's call.
