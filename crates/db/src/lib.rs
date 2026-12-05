@@ -143,8 +143,9 @@ pub enum Error {
     /// than [`RestoreOptions::max_affected_files`] allows (DESIGN-MAINTENANCE-006).
     BackupInvalid {
         affected_files: usize,
-        /// Whether the answer came from a verification, which a second restore repeats.
-        verified: bool,
+        /// [`Verification::Done`] if the answer came from a verification, which a second restore
+        /// repeats. Otherwise [`Verification::NotNeeded`].
+        verification: Verification,
     },
     /// A path this crate needs to pass through as SQL text (e.g. [`Repository::backup_metadata`]'s
     /// own `VACUUM INTO` target) is not valid UTF-8 - rusqlite's parameter binding has no other way
@@ -297,7 +298,7 @@ impl std::fmt::Display for Error {
             }
             Error::BackupInvalid {
                 affected_files,
-                verified: false,
+                verification: Verification::NotNeeded | Verification::Needed { .. },
             } => write!(
                 f,
                 "the backup is invalid: {affected_files} file(s) reference data that was \
@@ -307,7 +308,7 @@ impl std::fmt::Display for Error {
             // chunks it could not read (DESIGN-MAINTENANCE-008).
             Error::BackupInvalid {
                 affected_files,
-                verified: true,
+                verification: Verification::Done { .. },
             } => write!(
                 f,
                 "the backup is invalid: {affected_files} file(s) reference data that does not \
@@ -2153,7 +2154,7 @@ fn prepare_restore_copy(
         if live_paths.len() > options.max_affected_files {
             return Err(Error::BackupInvalid {
                 affected_files: live_paths.len(),
-                verified: record_reason.is_some(),
+                verification,
             });
         }
         let tx = conn.transaction()?;

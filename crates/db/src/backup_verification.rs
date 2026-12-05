@@ -66,7 +66,11 @@ fn skip_held_chunks(
     {
         return Ok(());
     }
-    let mut find = live.prepare("SELECT id FROM chunks WHERE length = ?1 AND hash = ?2")?;
+    // Only a linked live chunk counts: the check above covers only the extents of linked chunks.
+    let mut find = live.prepare(
+        "SELECT c.id FROM chunks c WHERE c.length = ?1 AND c.hash = ?2 \
+         AND EXISTS (SELECT 1 FROM content_chunks cc WHERE cc.chunk_id = c.id)",
+    )?;
     let mut extents_of =
         live.prepare("SELECT start, stop FROM chunk_extents WHERE chunk_id = ?1 ORDER BY seq")?;
     let mut held = |candidate: &Candidate| -> Result<bool, Error> {
@@ -261,6 +265,34 @@ mod tests {
                 unreadable: 0
             }
         );
+    }
+
+    #[test]
+    fn an_unlinked_live_chunk_does_not_hold_the_data_of_a_candidate() {
+        let (_dir, repo_root, backup, _) = an_unknown_backup_with_a_purged_file();
+        let all = candidates(&open_backup(&backup), None, None).unwrap();
+        let a = all
+            .iter()
+            .find(|candidate| candidate.location.hash == vec![0xA0; 20])
+            .unwrap();
+        // The live check covers only linked chunks, so an unlinked row with the same hash and
+        // extents says nothing about the bytes there.
+        session(&repo_root, |repo| {
+            repo.insert_chunk(100, &[0xA0; 20], &a.location.extents)
+                .unwrap();
+        });
+        let live = Connection::open(repo_root.join("meta").join("repository.sqlite3")).unwrap();
+        let unlinked: i64 = live
+            .query_row(
+                "SELECT COUNT(*) FROM chunks c WHERE c.hash = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM content_chunks cc WHERE cc.chunk_id = c.id)",
+                [vec![0xA0u8; 20]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unlinked, 1);
+        drop(live);
+        assert_eq!(candidate_hashes(&repo_root, &backup), vec![vec![0xA0; 20]]);
     }
 
     #[test]

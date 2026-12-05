@@ -613,7 +613,7 @@ mod tests {
                 err,
                 crate::Error::BackupInvalid {
                     affected_files: 1,
-                    verified: false
+                    verification: Verification::NotNeeded
                 }
             ),
             "{err:?}"
@@ -763,7 +763,13 @@ mod tests {
                 err,
                 crate::Error::BackupInvalid {
                     affected_files: 1,
-                    verified: true
+                    verification: Verification::Done {
+                        reason: UnknownReason::OtherRecord,
+                        chunks: 1,
+                        bytes: 100,
+                        mismatches: 1,
+                        unreadable: 0
+                    }
                 }
             ),
             "{err:?}"
@@ -828,7 +834,13 @@ mod tests {
                 err,
                 crate::Error::BackupInvalid {
                     affected_files: 1,
-                    verified: true
+                    verification: Verification::Done {
+                        reason: UnknownReason::OtherRecord,
+                        chunks: 1,
+                        bytes: 100,
+                        mismatches: 0,
+                        unreadable: 1
+                    }
                 }
             ),
             "{err:?}"

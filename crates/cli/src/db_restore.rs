@@ -132,7 +132,6 @@ fn try_run(
         "restored repository metadata from {}",
         backup_path.display()
     );
-    let mut unreadable_chunks = 0;
     if let db::Verification::Done {
         chunks,
         bytes,
@@ -142,11 +141,7 @@ fn try_run(
     } = report.verification
         && chunks > 0
     {
-        message.push_str(&format!(
-            "\nverified {chunks} chunk(s), {}: {mismatches} mismatch(es), {unreadable} unreadable",
-            human_size(bytes)
-        ));
-        unreadable_chunks = unreadable;
+        message.push_str(&verified_lines(chunks, bytes, mismatches, unreadable));
     }
     match &report.validity {
         db::Validity::Valid => message.push_str("\nbackup validity: valid"),
@@ -157,11 +152,6 @@ fn try_run(
         db::Validity::Invalid { .. } => {
             message.push_str(&invalid_validity_line(&report.placeholders));
         }
-    }
-    if unreadable_chunks > 0 {
-        message.push_str(
-            "\nnote: a read error can be temporary; restoring again reads these chunks again",
-        );
     }
     if report.record_replaced_next {
         message.push_str(
@@ -193,26 +183,46 @@ fn try_run(
     Ok(message)
 }
 
+/// What a verification read and found, with a note if some chunks could not be read.
+fn verified_lines(chunks: u64, bytes: u64, mismatches: u64, unreadable: u64) -> String {
+    let mut lines = format!(
+        "\nverified {chunks} chunk(s), {}: {mismatches} mismatch(es), {unreadable} unreadable",
+        human_size(bytes)
+    );
+    if unreadable > 0 {
+        lines.push_str(
+            "\nnote: a read error can be temporary; restoring again reads these chunks again",
+        );
+    }
+    lines
+}
+
 /// The message of a restore that failed, with the option that gets past a refusal.
 fn refusal(err: &db::Error) -> String {
     match err {
-        db::Error::BackupInvalid {
-            affected_files,
-            verified: false,
-        } => format!(
-            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
-             files replaced by empty placeholders; dfs db-check-backup lists them."
-        ),
         // A verification found the affected files, and db-check-backup does not verify, so it
-        // cannot list them.
+        // cannot list them. The counts come first, so that a read error is seen before the advice
+        // to accept placeholders.
         db::Error::BackupInvalid {
             affected_files,
-            verified: true,
+            verification:
+                db::Verification::Done {
+                    chunks,
+                    bytes,
+                    mismatches,
+                    unreadable,
+                    ..
+                },
         } => format!(
-            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
+            "error: {err}{}\nPass --max-affected-files {affected_files} to restore it with these \
              files replaced by empty placeholders.\nThe verification is not kept; a restore with \
              a higher --max-affected-files reads the data again. Give the acceptable maximum \
-             together with --verify."
+             together with --verify.",
+            verified_lines(*chunks, *bytes, *mismatches, *unreadable)
+        ),
+        db::Error::BackupInvalid { affected_files, .. } => format!(
+            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
+             files replaced by empty placeholders; dfs db-check-backup lists them."
         ),
         db::Error::BackupValidityUnknown { chunks, bytes, .. } => format!(
             "error: {err}\nPass --verify to read {chunks} chunk(s), {} and compare them with \
@@ -503,6 +513,29 @@ mod tests {
             message.contains(
                 "\nverified 1 chunk(s), 100 bytes: 1 mismatch(es), 0 unreadable\nbackup \
                  validity: invalid; 1 file(s) replaced by empty placeholders:\n  /a.txt"
+            ),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_a_read_error_names_it_before_the_maximum() {
+        let err = db::Error::BackupInvalid {
+            affected_files: 1,
+            verification: db::Verification::Done {
+                reason: db::UnknownReason::OtherRecord,
+                chunks: 1,
+                bytes: 100,
+                mismatches: 0,
+                unreadable: 1,
+            },
+        };
+        let message = refusal(&err);
+        assert!(
+            message.contains(
+                "\nverified 1 chunk(s), 100 bytes: 0 mismatch(es), 1 unreadable\nnote: a read \
+                 error can be temporary; restoring again reads these chunks again\nPass \
+                 --max-affected-files 1 "
             ),
             "got: {message}"
         );
