@@ -217,6 +217,54 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
   `/d/[deleted]/a.txt`. If that name was deleted again later, `dfs list /d/[deleted]/[all]` shows
   every deleted version with its deletion time.
 
+### Check the stored data
+
+`dfs check` tells whether the stored data is still what it was when it was stored, and lists the
+files that are damaged:
+
+```
+$ dfs check --repository /mnt/backup/repo
+the metadata database is intact
+checked 380.5 GiB in 402113 chunk(s)
+2 damaged file(s), 1 of them found now:
+missing data   /backups/2026/12-01/photos/a.jpg
+wrong data     /backups/2026/12-01/photos/b.jpg (known before)
+```
+
+- Without a path, it checks the whole repository: the metadata database and all stored data, also
+  that of deleted files. With a path, it checks one file, or all files below a directory that are
+  not deleted.
+- By default, it reads all this data once. For a large repository this takes hours, and the command
+  shows the remaining time. `--quick` does not read the data and takes seconds to minutes, but finds
+  only missing or cut off data.
+- `--metadata-only` checks only the metadata database. This is useful before a `dfs db-backup`. If
+  the database is damaged, restore it with `dfs db-restore`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | no damage in what was checked |
+| 1 | the check could not be done |
+| 2 | wrong command line |
+| 3 | there is damage, found now or by an earlier check |
+| 130 | Ctrl+C stopped the check |
+
+`dfs check` does not repair, change or remove files. It records the damage, so that later imports do
+not use damaged data again. A damaged file stays where it is, and its intact parts can still be
+restored with `dfs restore --best-effort`. If you still have the original file, import it again:
+dfs then stores its data anew.
+
+Damage can also end, for example after a missing data file was copied back, or after a faulty cable
+was replaced. The next `dfs check` then lists the file as no longer damaged. Only a check that
+reads the data can find this, not one with `--quick`.
+
+While the check runs, no import, no read-write mount and no `dfs reclaim` can run. The first Ctrl+C
+ends the check with a report for the part that is done. An import can run next to
+`--metadata-only`. If something was already written since that check began, a further import may
+refuse to start until the check is done.
+
+A repository on a read-only medium can be checked with `--assume-read-only-medium`. The damage is
+then reported, but not recorded.
+
 ### After an abrupt end
 
 A write session (`dfs ingest`, a read-write `dfs mount`) that ends abruptly, for example through a
@@ -362,7 +410,7 @@ remaining data is wanted, for example an image.
   kind of read error. A mount prints a summary when it ends.
 
 
-### `--assume-read-only-medium` (`dfs mount`, `dfs restore`, `dfs list`, `dfs find`, `dfs stats`, `dfs db-backup`)
+### `--assume-read-only-medium` (`dfs mount`, `dfs restore`, `dfs list`, `dfs find`, `dfs stats`, `dfs check`, `dfs damage-events`, `dfs db-backup`)
 
 A repository on a medium that cannot be written to, for example a write-protected disk or a
 read-only network share, cannot be opened the normal way. With `--assume-read-only-medium`, the

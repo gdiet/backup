@@ -532,6 +532,10 @@ fn try_run(
         findings if findings.is_empty() => Ok(()),
         findings => Err(Failure::DamagedMetadata(findings)),
     };
+    if options.path.is_none() {
+        // Only for speed. If it fails, opening the repository reports the reason.
+        let _ = db::read_ahead_metadata(repo_path);
+    }
     if options.metadata_only {
         // It only reads, so it needs no lock and can run next to a write session.
         check_metadata(&open_read_only(repo_path, options.assume_read_only_medium)?)?;
@@ -949,10 +953,11 @@ mod tests {
     #[test]
     fn a_store_that_disappears_ends_the_check_without_marks() {
         let f = Fixture::new();
-        // The second chunk is in another data file, because the store keeps the first one open.
+        // A quick check, because it keeps no data file open. Windows does not rename a directory
+        // with an open file in it.
         f.file(0, "a", 1, &[f.chunk(1, 0)]);
         f.file(0, "b", 2, &[f.chunk(2, DATA_FILE)]);
-        f.damage(0);
+        std::fs::remove_file(f.data_dir().join("00/00/0000000000")).unwrap();
         let data = f.data_dir();
         let gone = data.with_extension("gone");
         let mut progress = OnFirstLine {
@@ -962,7 +967,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let run = CheckRun {
             record_interval: Duration::from_secs(3600),
-            ..f.run(ALL, false, &stop)
+            ..f.run(ALL, true, &stop)
         };
 
         let err = check_data(&run, &mut progress).unwrap_err().to_string();

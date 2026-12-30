@@ -68,9 +68,11 @@ when a query happens to read it. `restic check`, `borg check` and `kopia snapsho
 their structures, and btrfs and ZFS keep checksums and by default more than one copy of their
 metadata.
 
-Suggested remedy: make the check part of the verification command of REQ-INTEGRITY-001, which does
-not exist yet, and measure whether it is fast enough to run before every `dfs db-backup`. A backup
-of damaged metadata is discovered at the worst possible moment.
+Partly fixed on 2026-12-30: `dfs check` and `dfs check --metadata-only` run these checks.
+
+Still open: whether `dfs db-backup` runs `PRAGMA quick_check` first. A backup of damaged metadata is
+discovered at the worst possible moment. With 2 million files (635 MB), `quick_check` took 1.1 s
+after reading the file ahead (DESIGN-INTEGRITY-005 in `docs/design/integrity-check.md`).
 
 ## G9: fixed on 2026-12-30
 

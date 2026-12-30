@@ -33,6 +33,7 @@ mod verification;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -2042,6 +2043,26 @@ pub fn open_repository_read_only_immutable(repo_root: &Path) -> Result<Repositor
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
     finish_read_only_open(repo_root, conn)
+}
+
+/// Reads the metadata database at `repo_root` once from beginning to end, so that the operating
+/// system has it in memory, and returns its size. A following [`Repository::check_metadata`] is
+/// then much faster on a slow disk.
+///
+/// Call it only while this process does not have the repository open. On Unix, closing the file
+/// here would release the locks that SQLite holds on it for this process.
+pub fn read_ahead_metadata(repo_root: &Path) -> std::io::Result<u64> {
+    // Without this, the check reads the database in single pages and in an order that jumps around.
+    // Measured with 2 million files (635 MB): 142,000 requests to the device instead of 158.
+    let mut file = fs::File::open(meta_dir(repo_root).join(META_DB_FILE))?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut size = 0;
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return Ok(size),
+            n => size += n as u64,
+        }
+    }
 }
 
 /// Opens `repo_root` for reading, honoring an operator's `--assume-read-only-medium` assertion by

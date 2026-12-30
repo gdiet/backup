@@ -23,9 +23,8 @@ They are listed under "Later" and "Not planned", and per feature in
 
 ### To build
 
-1. **An integrity check command** (REQ-INTEGRITY-001, REQ-PERFORMANCE-001). The minimum is the
-   predecessor's `check`, which verifies one file. The intended scope is larger, because most parts
-   exist already:
+1. **An integrity check command** (REQ-INTEGRITY-001, REQ-PERFORMANCE-001). The
+   predecessor's `check` verifies one file. This command does more:
    - `dfs check [PATH]` checks a file, a directory, or the whole repository.
    - By default it reads all data in scope and compares it with its hashes. `--quick` only checks
      that the data exists and has the recorded length.
@@ -37,9 +36,7 @@ They are listed under "Later" and "Not planned", and per feature in
    - It reports files whose earlier damage no longer exists.
    - `--metadata-only` checks only the metadata database.
 
-   The design is in [`design/integrity-check.md`](design/integrity-check.md).
-
-   If the larger scope turns out to be expensive, the release ships the minimum.
+   The design is in [`design/integrity-check.md`](design/integrity-check.md). This point is done.
 2. **A release build** (DESIGN-CLI-008 in [`design/distribution.md`](design/distribution.md)). One
    download with the Linux and the Windows binary, the manual with its version line, the licenses
    and the WinFSP notice.

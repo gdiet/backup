@@ -778,9 +778,9 @@ happens instead of trusting it:
   caller did not actually ask for.
 - Asserted, and the plain read-only open fails: retried via `open_repository_read_only_immutable`
   - the one case this assertion actually exists for.
-- Not asserted, and the plain read-only open fails: that failure is returned unchanged, exactly as
-  a bare `open_repository_read_only` call would (today's existing behavior for every command
-  without the flag).
+- Not asserted, and the plain read-only open fails: that failure is returned. If the cause is
+  missing write access, the message also names `--assume-read-only-medium`, because SQLite's own
+  message does not lead the user to it.
 
 This also means `immutable=1`'s own risk (see above) is only ever taken when the plain open has
 already demonstrated that it is actually needed, not merely because the operator predicted it

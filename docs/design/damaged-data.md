@@ -95,7 +95,9 @@ and what was done. A command lists the table. The table is part of the metadata,
 replaces it together with the tree it describes.
 
 The verification of REQ-INTEGRITY-001 marks damaged data in the same way, but leaves the files in
-the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table.
+the tree as they are (REQ-INTEGRITY-004). It records its findings in the same table. If it finds
+the data intact again, it removes the mark and records that as well (DESIGN-INTEGRITY-007 in
+[`integrity-check.md`](integrity-check.md)). It is handled by `crates/db/src/verification.rs`.
 
 The findings are handled by `damage::record_damage` in `crates/db/src/damage.rs`, reached through
 `Repository::record_damage`. The placeholder itself is `tree::replace_with_placeholder` in

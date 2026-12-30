@@ -445,6 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn reading_ahead_covers_the_whole_database() {
+        let (repo, dir) = repo();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        let database = crate::meta_dir(&repo_root).join("repository.sqlite3");
+        assert_eq!(
+            crate::read_ahead_metadata(&repo_root).unwrap(),
+            std::fs::metadata(database).unwrap().len()
+        );
+    }
+
+    #[test]
     fn a_damaged_page_is_a_finding() {
         let (repo, dir) = repo();
         repo.with_transaction(|conn, _cache| {
