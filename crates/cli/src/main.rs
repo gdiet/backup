@@ -412,7 +412,8 @@ enum Commands {
         include_damaged: bool,
     },
     // REQ-MAINTENANCE-001.
-    /// Backs up a repository's metadata to a fresh, timestamped, self-contained file.
+    /// Backs up a repository's metadata to a fresh, timestamped, self-contained file. Checks the
+    /// metadata first, and writes no backup if they are damaged.
     DbBackup {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.

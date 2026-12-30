@@ -1,10 +1,28 @@
 //! `dfs db-backup` - REQ-MAINTENANCE-001 in `requirements/functional/maintenance.md`. Backs up a
 //! repository's metadata to a fresh, timestamped, self-contained SQLite file in a target directory,
-//! without mounting.
+//! without mounting. A damaged database is refused (DESIGN-INTEGRITY-008 in
+//! `docs/design/integrity-check.md`).
 
 use std::path::Path;
 
 use crate::time_format::format_deletion_suffix;
+
+/// The error message for a damaged database with these findings.
+fn damaged(findings: &[String]) -> String {
+    format!(
+        "error: the metadata database is damaged:\n{}\nNo backup was written. Restore the metadata \
+         from an earlier backup with dfs db-restore.",
+        findings.join("\n")
+    )
+}
+
+fn message(err: &db::Error) -> String {
+    if err.is_database_damage() {
+        damaged(&[err.to_string()])
+    } else {
+        format!("error: {err}")
+    }
+}
 
 fn try_run(
     repo_path: &Path,
@@ -20,6 +38,14 @@ fn try_run(
         ));
     }
 
+    if db::ensure_repository_exists(repo_path).is_ok() {
+        if let Some(problem) = db::missing_metadata_database(repo_path) {
+            return Err(damaged(&[problem.to_string()]));
+        }
+        // Only for speed. If it fails, opening the repository reports the reason.
+        let _ = db::read_ahead_metadata(repo_path);
+    }
+
     // DESIGN-METADATA-013: validates an explicit --assume-read-only-medium against what actually
     // happens, rather than trusting it blindly - see the called function's own doc comment.
     let repo = match crate::dangerous_option::open_read_only(repo_path, assume_read_only_medium) {
@@ -31,9 +57,13 @@ fn try_run(
                 repo_path.display()
             ));
         }
-        Err(err) => return Err(format!("error: {err}")),
+        Err(err) => return Err(message(&err)),
     };
     crate::session_state::warn_if_session_open(&repo);
+    let findings = repo.check_metadata(false).map_err(|err| message(&err))?;
+    if !findings.is_empty() {
+        return Err(damaged(&findings));
+    }
 
     let target_path = target_dir.join(format!(
         "dedupfs-backup-{}.sqlite3",
@@ -41,7 +71,7 @@ fn try_run(
     ));
     repo.backup_metadata(&target_path)
         .map(|()| format!("backed up repository metadata to {}", target_path.display()))
-        .map_err(|err| format!("error: {err}"))
+        .map_err(|err| message(&err))
 }
 
 pub fn run(

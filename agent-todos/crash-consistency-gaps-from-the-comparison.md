@@ -61,18 +61,16 @@ The message after a failed flush advises to unmount and mount again, which means
 Suggested remedy: also advise to unmount the file system that holds the repository, or to reconnect
 the device, before the next write session. That discards the cached pages.
 
-## G8. No command checks the metadata database itself
+## G8: fixed on 2026-12-30
 
-No command runs `PRAGMA quick_check` or `PRAGMA integrity_check`. A damaged page is noticed only
-when a query happens to read it. `restic check`, `borg check` and `kopia snapshot verify` check
-their structures, and btrfs and ZFS keep checksums and by default more than one copy of their
-metadata.
+No command checked the metadata database itself. No command ran `PRAGMA quick_check` or `PRAGMA
+integrity_check`. A damaged page was noticed only when a query happened to read it. `restic check`,
+`borg check` and `kopia snapshot verify` check their structures, and btrfs and ZFS keep checksums
+and by default more than one copy of their metadata.
 
-Partly fixed on 2026-12-30: `dfs check` and `dfs check --metadata-only` run these checks.
-
-Still open: whether `dfs db-backup` runs `PRAGMA quick_check` first. A backup of damaged metadata is
-discovered at the worst possible moment. With 2 million files (635 MB), `quick_check` took 1.1 s
-after reading the file ahead (DESIGN-INTEGRITY-005 in `docs/design/integrity-check.md`).
+`dfs check` and `dfs check --metadata-only` now run these checks (DESIGN-INTEGRITY-005 in
+[`../docs/design/integrity-check.md`](../docs/design/integrity-check.md)), and so does
+`dfs db-backup` before it writes a backup (DESIGN-INTEGRITY-008 there).
 
 ## G9: fixed on 2026-12-30
 

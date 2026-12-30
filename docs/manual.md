@@ -200,7 +200,10 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 ## Repository maintenance
 
 - `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata. A file
-  whose name ends in `.dfs-backup-tmp` belongs to an interrupted backup and can be deleted.
+  whose name ends in `.dfs-backup-tmp` belongs to an interrupted backup and can be deleted. The
+  command first checks the metadata database, like `dfs check --metadata-only`. If the database is
+  damaged, it writes no backup and ends with exit code 1. Keep your earlier backups in this case,
+  and restore the newest intact one with `dfs db-restore`.
 - `dfs db-check-backup <backup-file>` tells whether such a backup still matches the stored data.
   See "Backup validity" below.
 - `dfs db-restore <backup-file>` replaces the metadata with such a backup. It first runs the same
@@ -237,8 +240,8 @@ wrong data     /backups/2026/12-01/photos/b.jpg (known before)
 - By default, it reads all this data once. For a large repository this takes hours, and the command
   shows the remaining time. `--quick` does not read the data and takes seconds to minutes, but finds
   only missing or cut off data.
-- `--metadata-only` checks only the metadata database. This is useful before a `dfs db-backup`. If
-  the database is damaged, restore it with `dfs db-restore`.
+- `--metadata-only` checks only the metadata database. This is useful after trouble with the storage
+  device. If the database is damaged, restore it with `dfs db-restore`.
 
 | Exit code | Meaning |
 |---|---|

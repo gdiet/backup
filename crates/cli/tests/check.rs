@@ -1,5 +1,6 @@
 //! End-to-end check of `dfs check` (REQ-INTEGRITY-001): its exit codes, what it records, and how it
-//! deals with a locked, a damaged and a write-protected repository.
+//! deals with a locked, a damaged and a write-protected repository. Also covers that a metadata
+//! backup refuses a damaged database.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -241,6 +242,54 @@ fn a_missing_or_empty_database_points_to_db_restore_and_stays_as_it_is() {
             );
         }
     }
+}
+
+/// SQLite copies some damage into the backup without an error, such as a changed bit in a name.
+#[test]
+fn a_backup_of_a_damaged_database_is_refused() {
+    let (dir, repo) = new_repo();
+    let target = dir.path().join("backups");
+    fs::create_dir(&target).unwrap();
+    let target = target.to_str().unwrap();
+    let intact = fs::read(database(&repo)).unwrap();
+    let refused = |case: &str| {
+        let (code, stdout, stderr) = dfs(&repo, &["db-backup", target]);
+        assert_eq!(code, 1, "{case}: {stdout}{stderr}");
+        assert!(
+            stderr.starts_with("error: the metadata database is damaged:\n")
+                && stderr.ends_with(
+                    "No backup was written. Restore the metadata from an earlier backup with dfs \
+                     db-restore.\n"
+                ),
+            "{case}: {stderr}"
+        );
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0, "{case}");
+    };
+
+    damage_database(&repo, 0, 100);
+    refused("header");
+    // The first pages hold the schema.
+    for page in 8..intact.len() / 4096 {
+        fs::write(database(&repo), &intact).unwrap();
+        damage_database(&repo, page * 4096, 4096);
+        refused(&format!("page {page}"));
+    }
+    let mut changed = intact.clone();
+    let name = b"a.txt";
+    let at = intact.windows(name.len()).position(|w| w == name).unwrap();
+    changed[at] = b'b';
+    fs::write(database(&repo), changed).unwrap();
+    refused("changed bit");
+    fs::write(database(&repo), b"").unwrap();
+    refused("empty");
+    fs::remove_file(database(&repo)).unwrap();
+    refused("missing");
+    assert!(!database(&repo).exists());
+
+    fs::write(database(&repo), &intact).unwrap();
+    let (code, _, stderr) = dfs(&repo, &["db-backup", target]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(fs::read_dir(target).unwrap().count(), 1);
 }
 
 /// Unix only: a read-only directory attribute on Windows does not stop SQLite from creating its

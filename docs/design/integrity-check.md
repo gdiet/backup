@@ -62,9 +62,9 @@ does not help as far as the database does not fit into memory.
 A database file that is missing or empty counts as damaged. The command does not create a new one.
 
 **Metadata only.** `dfs check --metadata-only` does this first step and nothing else. It is useful
-before a metadata backup, and after trouble with the storage device. It only reads, takes no lock
-and records nothing, so it also runs next to an ingest or a mount. It cannot be combined with a
-path. Its report says that the stored data was not checked.
+after trouble with the storage device. It only reads, takes no lock and records nothing, so it also
+runs next to an ingest or a mount. It cannot be combined with a path. Its report says that the
+stored data was not checked.
 
 A write session that starts during this check is refused if something was written since the check
 began. The checkpoint at the start of the session (DESIGN-DURABILITY-004 in
@@ -201,6 +201,39 @@ finds the data intact. `dfs reclaim` deletes data that no file uses, and the mar
 **Placeholders stay.** If the recovery check had replaced a file by a placeholder, the original is a
 deleted entry. The report names it as no longer damaged, and the user can restore it. The command
 does not do that by itself, because the placeholder may have been replaced by a newer version.
+
+## DESIGN-INTEGRITY-008: A metadata backup checks the database first
+Status: implemented
+
+`dfs db-backup` checks the metadata database before it writes the backup. If the database is
+damaged, the command writes nothing, points to `dfs db-restore`, and ends with exit code 1. The
+damage is then noticed while an earlier, intact backup still exists. Otherwise it would come up
+when the backup is needed, and by then a rotation could have deleted the older backups.
+
+The backup itself does not reveal the damage. SQLite's `VACUUM INTO` copied many damaged databases
+without an error. The table shows a test with 700 databases, each damaged in one place outside of
+the schema:
+
+| Damage | tested | backup without an error | of these, found by `quick_check` | of these, found by the thorough check |
+|---|---|---|---|---|
+| one changed bit | 234 | 219 | 36 | 116 |
+| 64 random bytes | 233 | 113 | 28 | 28 |
+| a page of zeros | 233 | 0 | | |
+
+**The thorough check.** The command runs the same check as `dfs check --metadata-only`, without
+`--quick`. A changed bit in a name or a hash contradicts an index, which only the thorough check
+compares. With 2 million files (645 MB) on an SSD, the thorough check took 7 s, `quick_check` 1 to
+4 s, and the backup 2 s.
+
+**What it does not find.** A changed value that no index holds and that breaks no rule of the
+schema, such as the time of a file, looks like any other value. The same applies to unused space
+in the database file, where a change does no harm.
+
+A write session that starts during the check can be refused, as with `dfs check --metadata-only`
+(DESIGN-INTEGRITY-005).
+
+Writing the backup of a damaged database all the same, with a warning, was considered and rejected.
+A script that keeps the newest backups would replace intact backups by damaged ones.
 
 ## Alternatives considered and rejected
 
