@@ -33,6 +33,7 @@ mod session_state;
 mod session_sync;
 mod settle;
 mod settle_pool;
+mod source_path;
 mod stats;
 mod target_path;
 #[cfg(test)]
@@ -152,7 +153,8 @@ enum Commands {
         #[arg(long, requires = "reference")]
         force_reference: bool,
         /// One or more directories or files to import, followed by the target repository path.
-        /// Each `/`-separated segment must already exist by default; prefix a
+        /// On Windows, the last segment of a source can contain the wildcards `*` and `?`.
+        /// Each `/`-separated segment of the target must already exist by default; prefix a
         /// segment with `+` to create it on demand, or with `!` to require it be
         /// freshly created. Marking a segment either way makes every segment below it default to
         /// `+`. A segment may also contain date/time placeholders in square brackets (`yyyy`/`MM`/`dd`/`HH`/

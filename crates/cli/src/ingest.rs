@@ -1,4 +1,4 @@
-//! `dfs ingest` - REQ-INGEST-001/002/003/004/005/006/007 in `requirements/functional/ingest.md`.
+//! `dfs ingest` - REQ-INGEST-001 to -008 in `requirements/functional/ingest.md`.
 //! Recursively imports one or more real filesystem paths into a repository target directory,
 //! deduplicating their content along the way. The target path is resolved via `crate::target_path`
 //! (REQ-INGEST-007's templated/creatable segments, DESIGN-CLI-006). DESIGN-INGEST-001 (`docs/
@@ -22,6 +22,7 @@ use crate::ignore_rules::{self, BackupIgnore, EffectiveRules};
 use crate::ram_budget::{self, DispatchPool};
 use crate::session_sync;
 use crate::settle::{self, SettleError};
+use crate::source_path::{self, Source};
 use crate::target_path;
 
 /// The consequence of `--force-reference` (REQ-OPERABILITY-009).
@@ -171,6 +172,10 @@ struct Ctx {
 struct Outcome {
     imported: u64,
     warnings: Vec<String>,
+    /// The links found inside a source or through a wildcard. They are reported, but they are no
+    /// failure to read something (REQ-INGEST-004): Windows creates junctions in user profiles on
+    /// its own.
+    links: Vec<String>,
     /// Whether the stop flag made the run skip an item it would otherwise have imported.
     interrupted: bool,
 }
@@ -178,9 +183,8 @@ struct Outcome {
 impl Outcome {
     fn warning(message: String) -> Self {
         Self {
-            imported: 0,
             warnings: vec![message],
-            interrupted: false,
+            ..Self::default()
         }
     }
 
@@ -204,6 +208,7 @@ impl Outcome {
     fn merge(&mut self, other: Outcome) {
         self.imported += other.imported;
         self.warnings.extend(other.warnings);
+        self.links.extend(other.links);
         self.interrupted |= other.interrupted;
     }
 }
@@ -406,7 +411,20 @@ fn ingest_all(
     // placeholder across the whole target path resolves against the same moment.
     let resolved_target = target_path::resolve(&repo, target, OffsetDateTime::now_utc())?;
 
-    let source_paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+    let mut outcome = Outcome::default();
+    let mut source_paths = Vec::new();
+    for source in sources {
+        // Every other shell resolves wildcards itself, and `*` and `?` are ordinary characters of
+        // a file name there (REQ-INGEST-008).
+        if cfg!(windows) {
+            match source_path::expand(Path::new(source)) {
+                Ok(found) => source_paths.extend(found),
+                Err(warning) => outcome.warnings.push(warning),
+            }
+        } else {
+            source_paths.push(Source::named(source));
+        }
+    }
 
     let reference_dir_id = match reference {
         Some(reference_path) => {
@@ -431,8 +449,11 @@ fn ingest_all(
         None => None,
     };
 
-    let mut outcome = Outcome::default();
-    for source_path in &source_paths {
+    for Source {
+        path: source_path,
+        from_wildcard,
+    } in &source_paths
+    {
         if ctx.stop.load(Ordering::SeqCst) {
             outcome.interrupted = true;
             break;
@@ -444,6 +465,10 @@ fn ingest_all(
             ));
             continue;
         };
+        if *from_wildcard && source_path.is_symlink() {
+            outcome.links.push(source_path.display().to_string());
+            continue;
+        }
         outcome.merge(
             ingest_entry(
                 &ctx,
@@ -466,6 +491,13 @@ fn ingest_all(
             "\n{} warning(s):\n{}",
             outcome.warnings.len(),
             outcome.warnings.join("\n")
+        ));
+    }
+    if !outcome.links.is_empty() {
+        message.push_str(&format!(
+            "\n{} link(s) not imported:\n{}",
+            outcome.links.len(),
+            outcome.links.join("\n")
         ));
     }
     Ok(Ingested {
@@ -665,6 +697,8 @@ fn ingest_dir(
                 child_name.to_string(),
                 reference.clone(),
             ));
+        } else if child_metadata.is_symlink() {
+            outcome.links.push(entry.path().display().to_string());
         } else {
             outcome.warnings.push(format!(
                 "{}: not a regular file or directory - skipped",
@@ -854,7 +888,7 @@ fn reference_children(
 fn validate_reference(
     repo: &db::Repository,
     reference_dir_id: i64,
-    sources: &[PathBuf],
+    sources: &[Source],
 ) -> Result<(), String> {
     let reference_top: HashMap<String, db::Entry> = repo
         .list_children(reference_dir_id)
@@ -866,7 +900,7 @@ fn validate_reference(
     let mut total_sources = 0usize;
     let mut total_shared = 0usize;
 
-    for source in sources {
+    for Source { path: source, .. } in sources {
         let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
             continue;
         };

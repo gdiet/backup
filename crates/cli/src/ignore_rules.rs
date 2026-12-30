@@ -57,7 +57,7 @@ fn parse_rule(line: &str) -> Rule {
 /// Matches `name` against `pattern`, where `*` matches any run of characters (including none) and
 /// `?` matches exactly one character; matched case-sensitively (REQ-MOUNT-010), with every other
 /// character - a literal `.` included - matched literally.
-fn matches_segment(pattern: &str, name: &str) -> bool {
+pub(crate) fn matches_segment(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     let (mut pi, mut ni) = (0usize, 0usize);

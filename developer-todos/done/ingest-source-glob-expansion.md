@@ -23,3 +23,9 @@ decide the syntax question on its own merits rather than assuming Scala's `*`/`?
 for this rewrite - REQ-INGEST-007's `+`/`!` target-path markers already established Rust's own
 symbol conventions for this command family, and reusing `?`/`*` for a *second*, source-side meaning
 should be weighed against that, not adopted by default.
+
+## Done
+
+2026-12-30, by a WSL session (Desktop app): decided with the developer and implemented as
+REQ-INGEST-008. `dfs ingest` resolves `*` and `?` in the last segment of a source path on Windows
+only, because the shells do it elsewhere.

@@ -36,9 +36,8 @@ Importing the same content again costs almost no additional space. `--reference`
 earlier ingest of the same sources. Files with the same name, size and modification time are then
 linked to the existing content without being read again.
 
-A source file that cannot be read is skipped with a warning, and the import continues. The same
-holds for an entry that is neither a file nor a directory, such as a symbolic link. The exit code
-tells a script how the import ended:
+A source file that cannot be read is skipped with a warning, and the import continues. The exit
+code tells a script how the import ended:
 
 | Exit code | Meaning |
 |---|---|
@@ -47,6 +46,16 @@ tells a script how the import ended:
 | 2 | the command line is wrong, and nothing was imported |
 | 3 | the import ended regularly, but skipped at least one entry with a warning |
 | 130 | Ctrl+C stopped the import |
+
+Symbolic links and Windows junctions are not imported. The command lists the ones it finds inside a
+source, and they do not change the exit code. If a source itself is a link, it counts as skipped. A
+hard link is imported like any other file. To exclude a link with a `.backupignore` file, write the
+rule without a trailing `/`.
+
+On Windows, the last segment of a source path can contain the wildcards `*` and `?`, for example
+`dfs ingest --repository repo C:\photos\*.jpg /photos`. They match files and directories, and
+upper and lower case do not matter. `*.*` matches only names that contain a dot. On Linux, the shell
+resolves wildcards.
 
 If data cannot be written to the repository, the import stops. If the storage device fails to
 confirm that written data is stored, the import stops as well, and the command lists the files

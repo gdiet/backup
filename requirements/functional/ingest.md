@@ -79,6 +79,9 @@ caller (script or tool) can tell the three possible outcomes of a run apart afte
 success, success with some items skipped as warnings, or abort on an error - without having to
 parse log output to do so.
 
+A symbolic link or a Windows junction is not imported. One that is found inside a source is
+reported, but it does not count as a skipped item. One that is named as a source does.
+
 The distinction is which side fails. A *source*-read failure - the file being backed up cannot be
 read - is exactly the per-item, skip-and-continue case above. A *backend* failure - writing
 already-read content into the repository fails (the store write itself, not the source read) - is
@@ -90,7 +93,10 @@ prevent backing up everything else that is readable, but a caller automating ing
 reliable way to notice that some items were silently skipped, not just a human reading the log. A
 backend failure gets the opposite treatment because it is not expected to be specific to the one
 item being processed when it was discovered - continuing to feed more items into a repository that
-just failed to accept a write risks repeating, not containing, the same failure.
+just failed to accept a write risks repeating, not containing, the same failure. Windows creates
+junctions in every user profile on its own. If they counted as skipped items, every backup of such a
+profile would report skipped items, and the caller could no longer notice a file that was really
+unreadable.
 
 ### REQ-INGEST-006: Reference validated against sources before use
 Status: agreed
@@ -139,3 +145,21 @@ opposite mistake: silently reusing an already-existing target directory when a r
 meant to land in a new one, e.g. after an unexpected re-run or a placeholder that resolved
 unexpectedly. Letting a marked segment's creatability carry down to the segments below it avoids
 having to mark every level of a multi-segment templated path individually.
+
+### REQ-INGEST-008: Wildcards in source paths on Windows
+Status: agreed
+Importance: should
+
+On Windows, the last segment of a source path can contain the wildcards `*` (any run of characters)
+and `?` (exactly one character). The path then stands for every matching file and directory, as if
+each had been named on its own. Upper and lower case do not matter, and a literal `.` is not itself
+a wildcard. A path that matches nothing, or that has a wildcard in an earlier segment, is a skipped
+item in the sense of REQ-INGEST-004. A link that was found through a wildcard counts as found inside
+a source.
+
+On other systems, a source path is taken literally.
+
+Rationale: the shells of Linux resolve wildcards before a program sees them, and `*` and `?` are
+ordinary characters of a file name there. The shells of Windows leave this to the program, and no
+file name on Windows can contain these characters. File names on Windows are not case-sensitive, so
+a user expects `*.jpg` to match `PHOTO.JPG` as well.
