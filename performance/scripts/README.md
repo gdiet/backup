@@ -121,6 +121,14 @@ no file-entry creation reachable without going through `crates/store` and the se
 `dfs-mount`/`dfs-cli` both use); run it with `cargo run --release -p db --example db_bench`. It
 prints the same run/count/elapsed/ops-per-second shape as the scripts here.
 
+## Comparing with the predecessor
+
+[`compare-predecessor/compare.py`](compare-predecessor/compare.py) runs the same five workflows with
+`dfs` and with a Windows release of the predecessor, and writes one JSON line per step. It needs
+Python 3.12 or newer and WinFSP. See its header for the call, and
+[`../notes/2026-12-30-julius-comparison-with-predecessor.md`](../notes/2026-12-30-julius-comparison-with-predecessor.md)
+for the first results.
+
 ## Running one
 
 1. If this is the start of a *new* measurement (not a repeat of an existing one), delete the
