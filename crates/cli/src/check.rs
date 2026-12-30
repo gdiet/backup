@@ -708,10 +708,16 @@ mod tests {
             db::data_dir(&self.dir.path().join("repo"))
         }
 
+        /// Writes and flushes, so that no data file stays open. The tests remove and rename them.
+        fn write(&self, start: u64, data: &[u8]) {
+            self.store.write(start, data).unwrap();
+            self.store.sync().unwrap();
+        }
+
         /// Stores 100 bytes `[fill; 100]` as a chunk at `start`.
         fn chunk(&self, fill: u8, start: u64) -> i64 {
             let data = [fill; 100];
-            self.store.write(start, &data).unwrap();
+            self.write(start, &data);
             let hash = blake3::hash(&data);
             let hash = &hash.as_bytes()[..crate::settle::HASH_WIDTH];
             self.repo
@@ -729,11 +735,11 @@ mod tests {
         }
 
         fn damage(&self, start: u64) {
-            self.store.write(start, b"damage").unwrap();
+            self.write(start, b"damage");
         }
 
         fn repair(&self, start: u64, fill: u8) {
-            self.store.write(start, &[fill; 100]).unwrap();
+            self.write(start, &[fill; 100]);
         }
 
         fn events(&self) -> usize {

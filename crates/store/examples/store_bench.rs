@@ -1,7 +1,8 @@
 //! Measures the two optimizations DESIGN-STORE-004/005 (`docs/design/byte-store.md`) claim:
 //! the read handle cache, and lazy (try-first) directory creation on write. Each compares this
 //! crate's current behavior against a baseline reproducing what it did before that optimization
-//! (a fresh `File::open` per read; an unconditional `create_dir_all` per write).
+//! (a fresh `File::open` per read; an unconditional `create_dir_all` per write). The write side
+//! opens the file in every round by hand, because the store itself keeps it open.
 //!
 //! Run against a directory on real target-like storage (an external/USB drive, a network mount)
 //! by passing it as the first argument - otherwise runs against a fresh directory under the
@@ -128,13 +129,11 @@ fn bench_lazy_directory_creation(dir: &Path, rounds: u64) {
     }
     let baseline = start.elapsed();
 
-    let lazy_dir = dir.join("lazy");
-    fs::create_dir_all(&lazy_dir).unwrap();
-    let store = ByteStore::new(&lazy_dir, false);
-    store.write(0, b"x").unwrap(); // creates dir1/dir2 once, before timing starts
     let start = Instant::now();
     for _ in 0..rounds {
-        store.write(0, b"x").unwrap();
+        let mut file = OpenOptions::new().write(true).open(&baseline_file).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"x").unwrap();
     }
     let optimized = start.elapsed();
 

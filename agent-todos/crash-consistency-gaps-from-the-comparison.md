@@ -37,17 +37,15 @@ them, so nothing is lost for good, but the message promised more. A sync per fil
 many small files on a hard disk. That cost has to be measured first. The alternative is a sentence
 in the manual.
 
-## G6. A failed background write can go unnoticed on Linux in a rare case
+## G6: fixed on 2026-12-30
 
-`ByteStore` closes a data file after every write and opens it again to flush it
-(DESIGN-STORE-008). According to the PostgreSQL wiki, Linux 4.14 and 4.16 or later report an earlier
-background write error to a file that is opened afterwards, but only once, and not if the inode has
-left the cache in between. Linux 4.13 and 4.15 report only errors that occurred after the open. In
-these cases `sync()` would succeed although data is lost, and the group would be committed.
+`ByteStore` closed a data file after every write and opened it again to flush it. On Linux, the
+flush could then miss an earlier background write error in rare cases. `sync()` would have succeeded
+although data was lost, and the group would have been committed.
 
-Not tested. Suggested remedy: keep the handle of the first write open until the file is flushed, at
-most 5 files. This touches the rejected alternative "flushing through cached write handles" in
-[`../docs/design/byte-store.md`](../docs/design/byte-store.md), which did not consider this case.
+A data file now stays open from its first write to its flush, and the flush uses the same handle
+(DESIGN-STORE-010 in [`../docs/design/byte-store.md`](../docs/design/byte-store.md)). Tests check
+which handle is flushed. The error case itself was not reproduced on a Linux system.
 
 ## G7. After a failed flush, the page cache can hide what is on the device
 

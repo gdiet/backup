@@ -123,7 +123,7 @@ Status: implemented
 
 A small per-OS-thread LRU (capacity 8) of open read file handles, keyed by absolute path -
 `read` reuses a cached handle for the same file across calls on the same thread rather than
-opening one fresh every time. `write` does not get this treatment.
+opening one fresh every time. Write handles are covered by DESIGN-STORE-010.
 
 Measured directly (a runnable benchmark example cites this decision, not the reverse - see
 "Reference Direction: One Way Only" in `docs/design/README.md`), within the cache's own capacity -
@@ -131,15 +131,10 @@ the case it exists for: roughly 2x faster than opening fresh per call, on this d
 machine's local filesystem. Measured again against a real network filesystem mount over Wi-Fi to
 another machine: consistently far larger, 130x-190x across four independent runs (roughly 150x on
 average) - the full round trip a network mount pays for every fresh open dominates far more there
-than on local disk, exactly the mount-driven small-read scenario this cache exists for. No write
-cache was built to measure against - see "Alternative
-considered and rejected" below for why, reasoning rather than a benchmark result, since there is
-no write-side prototype here to have measured. The read/write asymmetry itself is expected. A write
-call's own I/O (writing potentially a whole chunk at once) already dominates the cost of opening a
-handle. A single mount read at the FUSE/WinFSP layer, however, can be much smaller than an average
-chunk, bounded by whatever block size the kernel or client requests rather than by chunk
-boundaries. So reading one chunk back can mean many small read calls, each independently paying the
-open cost unless it is cached.
+than on local disk, exactly the mount-driven small-read scenario this cache exists for. A single
+mount read at the FUSE/WinFSP layer can be much smaller than an average chunk, bounded by whatever
+block size the kernel or client requests rather than by chunk boundaries. So reading one chunk back
+can mean many small read calls, each independently paying the open cost unless it is cached.
 
 Deliberately per-thread, not one shared cache: avoids introducing a lock/contention point on what
 is otherwise a fully lock-free read path.
@@ -201,26 +196,20 @@ reporting it missing. This is only safe because nothing is expected to call `tru
 range a concurrent read could still legitimately want - a caller/allocator responsibility
 (DESIGN-STORE-003 below), not something this cache enforces itself.
 
-### Alternative considered and rejected: also caching write handles
+### Write handles are a separate decision
 
-A combined read/write cache (shared handles, synchronized for concurrent access) was considered
-and rejected on reasoning, not a benchmark result - no write-side prototype was built to measure:
-a `write` call's own I/O (the whole chunk, in one call) already scales with the actual bytes
-transferred, unlike the fixed per-call cost of opening a handle, so the larger a chunk is, the
-less a cached handle could plausibly save relative to the write itself - while adding real
-complexity (synchronization across calls sharing a handle). Revisit if evidence of an actual
-write-side bottleneck ever emerges - this is not that evidence, only an argument against
-building the alternative speculatively.
+This cache serves reads only. It has one small list per thread, so reads need no lock. Write handles
+have to be shared between threads and closed at a flush. DESIGN-STORE-010 covers them.
 
 ## DESIGN-STORE-005: Lazy directory creation on write
 
 Status: implemented
 
-`ByteStore::write` tries to open its target file directly first, and only creates its parent
-`dir1`/`dir2` directories on a `NotFound` error from that open - not unconditionally before every
-write. Confirming a directory already exists still costs a syscall even when there is nothing to
-do, and after the first write into a given `dir1`/`dir2` pair, every later write into it would
-otherwise pay that cost for no reason.
+When `ByteStore::write` has to open its target file, it tries that directly first, and only creates
+its parent `dir1`/`dir2` directories on a `NotFound` error from that open - not unconditionally
+before every open. Confirming a directory already exists still costs a syscall even when there is
+nothing to do, and after the first write into a given `dir1`/`dir2` pair, every later write into it
+would otherwise pay that cost for no reason.
 
 Measured directly: roughly 1.3-1.5x faster once the target directory already exists (the
 steady-state case after the first write), on this development machine's local filesystem. Measured
@@ -353,9 +342,12 @@ block of the durable group commit: a group is committed only after a `sync()` ha
 The store keeps a list of at most 5 data files that received writes since they were last flushed.
 The most recently written file is at the front. When a write would add a sixth file, the store
 first flushes the file at the end of the list and removes it. `sync()` flushes every file in the
-list. A flush acts on the whole file, not only on the handle that wrote, so the store reopens the
-file by its path to flush it. Both `fsync` on Linux and `FlushFileBuffers` on Windows are
-documented to write all modified data of the file. A measurement agrees on NTFS and ext4. After
+list. The list holds the open write handle of each file, and the flush uses that handle
+(DESIGN-STORE-010).
+
+A flush acts on the whole file, not only on the handle that wrote. It therefore covers the writes of
+all threads. Both `fsync` on Linux and `FlushFileBuffers` on Windows are documented to write all
+modified data of the file. A measurement agrees on NTFS and ext4. After
 100 MB were written through one handle and that handle was closed, a flush through a new handle
 took 50 to 140 ms on the development machine's internal SSD (NTFS) and about 300 ms on ext4 under
 WSL2. A flush with nothing left to write took below 20 ms on both, so the slower flush did write
@@ -435,13 +427,6 @@ Simpler, but until the sync points exist, the set grows over the whole session. 
 touches about 20,000 data files, and the final `sync()` would flush all of them at once, which can
 keep `dfs ingest` waiting for a long time at the end.
 
-### Alternative considered and rejected: flushing through cached write handles
-
-Keeping write handles open would allow flushing through them and would save the open in every
-`write`. It is a separate change with its own questions, such as how open handles on Windows
-interact with `truncate_to`, and caching write handles was already rejected for `write` alone (see
-DESIGN-STORE-004).
-
 ### Alternative considered and rejected: one lock for the list and the flushes
 
 Holding the list lock during a flush would make the concurrency trivially correct. Every `write`
@@ -452,6 +437,81 @@ would then wait while any flush runs, which can take tens of milliseconds on a h
 Ingest and mount produce the same write pattern in the store, so a separate length for each caller
 has no basis. A mount reaches the time and idle rules of the sync points more often than the amount
 rule, and therefore touches fewer data files between two syncs, not more.
+
+## DESIGN-STORE-010: A data file stays open from its first write to its flush
+Status: implemented
+
+`ByteStore` opens a data file for its first write and keeps it open until the file is flushed. All
+threads write through the same handle. The flush uses this handle as well and then closes it. The
+handles live in the list of files with unflushed writes (DESIGN-STORE-008), so about 5 data files
+are open at most. While nothing is being written, a `sync()` leaves no data file open for writing.
+
+### Why
+
+Linux writes cached data in the background and reports a failure of that to a later `fsync`. A
+handle that was opened before the write receives this report. A handle that was opened only for the
+flush can miss it: Linux 4.13 and 4.15 report only errors since the open, and later versions report
+an earlier error only once, and only while the file is still in the cache ([PostgreSQL
+wiki](https://wiki.postgresql.org/wiki/Fsync_Errors)). `sync()` would then succeed although data is
+lost.
+
+### How
+
+- **Shared handle, explicit positions.** A write passes its position to the operating system
+  together with the data. The threads do not share a file cursor, so they need no lock for the
+  write itself.
+- **Listed before and after the write.** A handle enters the list when it is opened, so that other
+  threads find it. A `sync()` can take the list while a write is still running. The write therefore
+  lists its handle again when it has finished, and the next `sync()` covers it.
+- **More than one handle for a file.** In that same situation, another thread can have opened a new
+  handle for the file in the meantime. The list then holds both, and both are flushed. Otherwise the
+  write error of the older handle could be missed.
+- **`truncate_to` first calls `sync()`.** This closes all write handles. A later write opens its
+  file again, instead of writing into a file that was removed.
+
+### Data files that something else removes during a session
+
+If something other than DedupFS deletes a data file that is open for writing, later writes go into
+the deleted file until the next flush. They are lost together with the content the file already had.
+Nothing reports this at that moment. `dfs check` finds the missing data. The time until the next
+flush is short, because it ends with the group (DESIGN-DURABILITY-002 in
+[`durable-group-commit.md`](durable-group-commit.md)). On Windows, a directory that holds an open
+data file cannot be renamed.
+
+### Speed
+
+This decision does not make `dfs` measurably faster or slower. A test without DedupFS shows that
+opening and closing the file for every block has a cost:
+
+| Device | Blocks | Reopened for every block | Kept open |
+|---|---|---|---|
+| Internal SSD, NTFS | 3,000 of 30 KB, 1 thread | 1.1 s | 0.1 s |
+| Internal SSD, NTFS | 3,000 of 30 KB, 8 threads | 0.7 s | 0.1 s |
+| Slow USB stick, FAT | 300 of 30 KB, 1 thread | 44 s | 15 s |
+| Slow USB stick, FAT | 300 of 30 KB, 8 threads | 24 s | 16 s |
+
+The times on the SSD do not include the final flush. In `dfs ingest`, this cost does not show. On
+the SSD, 3,000 files of 30 KB take 1.7 s with both variants, and 40 files of 10 MB take 1.8 to
+1.9 s. On the USB stick, 300 files of 30 KB usually take 11.3 s with both. Single runs with either
+variant are slower by about 60%
+([`2026-12-30-julius-comparison-with-predecessor.md`](../../performance/notes/2026-12-30-julius-comparison-with-predecessor.md)).
+
+### The file length on FAT
+
+FAT stores the length of a file in its directory entry. On Windows, a flush through the open handle
+writes this entry to the device. This was measured by reading the entry from the volume while the
+file was still open. Before the flush the entry had the old length, and after it the new one. The
+flush does not need the file to be closed first.
+
+### Alternative considered and rejected: keeping the handles open after a flush
+
+This would save one open per data file and group. A group lasts up to 30 seconds, so the gain is
+negligible. The files would then stay open while a mount is idle.
+
+### Alternative considered and rejected: one handle per thread
+
+This needs no sharing between threads. It opens each file several times, and a flush has to cover
+every handle. On FAT, each close of a grown file can write its directory entry.
 
 ## DESIGN-STORE-003: Where allocation and reclaim logic lives
 Status: decided

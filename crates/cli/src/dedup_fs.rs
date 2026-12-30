@@ -1289,7 +1289,10 @@ mod tests {
         (fs, verify_repo, verify_store, dir, report)
     }
 
-    fn lose_all_stored_data(dir: &tempfile::TempDir) {
+    /// Ends the writes of the store first. Otherwise its next write could go into a removed file
+    /// that is still open.
+    fn lose_all_stored_data(fs: &DedupFs, dir: &tempfile::TempDir) {
+        fs.store.sync().unwrap();
         std::fs::remove_dir_all(db::data_dir(&dir.path().join("repo"))).unwrap();
     }
 
@@ -1300,7 +1303,7 @@ mod tests {
         fs.write(handle, 0, b"hello world").unwrap();
         fs.release(handle);
         wait_for_settled(&verify_repo, "/a.txt", 11);
-        lose_all_stored_data(&dir);
+        lose_all_stored_data(&fs, &dir);
 
         let handle = fs.open("/a.txt", false).unwrap();
         assert_eq!(fs.read(handle, 0, 11), Err(Errno::EIO));
@@ -1313,7 +1316,7 @@ mod tests {
         fs.write(handle, 0, b"hello world").unwrap();
         fs.release(handle);
         wait_for_settled(&verify_repo, "/a.txt", 11);
-        lose_all_stored_data(&dir);
+        lose_all_stored_data(&fs, &dir);
 
         let handle = fs.open("/a.txt", false).unwrap();
         assert_eq!(fs.read(handle, 0, 11).unwrap(), vec![0u8; 11]);
@@ -1328,7 +1331,7 @@ mod tests {
         fs.write(handle, 0, b"hello world").unwrap();
         fs.release(handle);
         wait_for_settled(&verify_repo, "/a.txt", 11);
-        lose_all_stored_data(&dir);
+        lose_all_stored_data(&fs, &dir);
 
         let handle = fs.open("/a.txt", true).unwrap();
         fs.write(handle, 11, b"!").unwrap();
