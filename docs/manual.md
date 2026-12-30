@@ -125,7 +125,8 @@ parts. `--include-damaged` purges them as well. To purge one of them on its own,
 
 ## Repository maintenance
 
-- `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata.
+- `dfs db-backup <target-directory>` writes a timestamped backup of the repository metadata. A file
+  whose name ends in `.dfs-backup-tmp` belongs to an interrupted backup and can be deleted.
 - `dfs db-check-backup <backup-file>` tells whether such a backup still matches the stored data.
   See "Backup validity" below.
 - `dfs db-restore <backup-file>` replaces the metadata with such a backup. It first runs the same

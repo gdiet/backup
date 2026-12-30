@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Error;
+use crate::dir_sync::sync_dir;
 
 /// The file name of the record, in the repository root.
 pub(crate) const RECORD_FILE: &str = "overwrite-record";
@@ -502,27 +503,6 @@ fn random_id() -> i64 {
     hasher.write_u128(nanos);
     hasher.write_u32(std::process::id());
     hasher.finish() as i64
-}
-
-/// Flushes the directory `dir` to the storage device, which makes a rename in it durable.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-/// Flushes the directory `dir` to the storage device, which makes a rename in it durable.
-#[cfg(windows)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // FILE_FLAG_BACKUP_SEMANTICS from the Windows API (winbase.h). Without it, opening a
-    // directory fails. Write access is required as well, because FlushFileBuffers (behind
-    // sync_all) refuses a handle opened without GENERIC_WRITE.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)?
-        .sync_all()
 }
 
 #[cfg(test)]

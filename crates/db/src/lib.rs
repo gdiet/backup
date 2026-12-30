@@ -14,6 +14,7 @@ mod backup_verification;
 mod connection;
 mod content;
 mod damage;
+mod dir_sync;
 mod group;
 mod lock;
 mod lost;
@@ -971,15 +972,40 @@ impl Repository {
     /// needs no write access to the source database - so this neither blocks nor is blocked by a
     /// concurrent mutating operation (REQ-MAINTENANCE-004), and works whether this `Repository`
     /// was itself opened read-only or read-write.
+    ///
+    /// When this returns, the backup is durable, as far as the file system of `target_path` allows
+    /// it (DESIGN-DURABILITY-008 in `docs/design/durable-group-commit.md`). The file is written under a temporary name next to `target_path` and appears under its
+    /// own name only once it is complete.
+    // SQLite removes its rollback journal at the end without a flush of the directory. After a
+    // power loss, the journal can be back. SQLite then takes the finished backup for an interrupted
+    // one and rolls it back to an empty file. A journal of the temporary name does not match the
+    // renamed backup. That holds even where the directory cannot be flushed.
     pub fn backup_metadata(&self, target_path: &Path) -> Result<(), Error> {
         self.refuse_in_group_mode()?;
-        let target = target_path
+        if target_path.exists() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", target_path.display()),
+            )));
+        }
+        let temp_path = with_name_suffix(target_path, ".dfs-backup-tmp");
+        let temp = temp_path
             .to_str()
             .ok_or_else(|| Error::PathNotUtf8(target_path.to_path_buf()))?;
-        self.with_connection(|conn, _cache| {
-            conn.execute("VACUUM INTO ?1", params![target])?;
-            Ok(())
-        })
+        // An interrupted earlier backup to the same path can have left them behind.
+        remove_database_files(&temp_path);
+        let written = self
+            .with_connection(|conn, _cache| {
+                conn.execute("VACUUM INTO ?1", params![temp])?;
+                Ok(())
+            })
+            .and_then(|()| Ok(fs::rename(&temp_path, target_path)?));
+        if let Err(err) = written {
+            remove_database_files(&temp_path);
+            return Err(err);
+        }
+        dir_sync::sync_dir_where_possible(dir_sync::parent_of(target_path))?;
+        Ok(())
     }
 
     /// REQ-MAINTENANCE-003: compacts this repository's metadata store, reclaiming space freed by
@@ -1587,7 +1613,7 @@ pub fn init_repository(repo_root: &Path, settings: RepositorySettings) -> Result
         return Err(Error::RepositoryAlreadyExists(repo_root.to_path_buf()));
     }
     match fs::create_dir(repo_root) {
-        Ok(()) => {}
+        Ok(()) => dir_sync::sync_dir_where_possible(dir_sync::parent_of(repo_root))?,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             if fs::read_dir(repo_root)?.next().is_some() {
                 return Err(Error::TargetNotEmpty(repo_root.to_path_buf()));
@@ -1635,9 +1661,7 @@ fn init_repository_contents(repo_root: &Path, settings: RepositorySettings) -> R
     )?;
     drop(conn);
 
-    fs::rename(&staging_meta, repo_root.join(META_DIR))?;
-
-    Ok(())
+    rename_staging_dir(&staging_meta, &repo_root.join(META_DIR))
 }
 
 /// Temporary - exists only to support the Scala-repository migration tool
@@ -1696,7 +1720,18 @@ fn adopt_repository_contents(
     migration::prepare(&conn)?;
     drop(conn);
 
+    rename_staging_dir(staging_meta, meta_dir)
+}
+
+/// Renames the finished `staging_meta` to `meta_dir` and makes that durable, so that a power loss
+/// cannot undo it after the repository was reported as created. Leaves no `meta_dir` behind if the
+/// flush fails.
+fn rename_staging_dir(staging_meta: &Path, meta_dir: &Path) -> Result<(), Error> {
     fs::rename(staging_meta, meta_dir)?;
+    if let Err(err) = dir_sync::sync_dir_where_possible(dir_sync::parent_of(meta_dir)) {
+        let _ = fs::remove_dir_all(meta_dir);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1985,7 +2020,7 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
     ))
 }
 
-/// REQ-MAINTENANCE-002: restores `repo_root`'s metadata from a prior [`Repository::backup_metadata`]
+/// REQ-MAINTENANCE-002, DESIGN-DURABILITY-008: restores `repo_root`'s metadata from a prior [`Repository::backup_metadata`]
 /// file at `backup_path`, wholesale-replacing the live metadata store. The caller must already
 /// hold `repo_root`'s write lock ([`acquire_write_lock`]) - this does not acquire one itself, the
 /// same convention every other mutating entry point in this crate follows, since a CLI command
@@ -2011,10 +2046,12 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 ///
 /// Replaces `repo_root`'s database file with a copy of `backup_path` via a temp-file-then-rename
 /// (REQ-TREE-006-style atomicity - a failure partway through never leaves a half-written database
-/// in place), then removes any leftover `-wal`/`-shm` sidecar files next to it: those belong to the
-/// database file that was just replaced, and replaying their frames against the newly-restored file
+/// in place), then removes any leftover sidecar files next to it: those belong to the
+/// database file that was just replaced, and replaying their content against the newly-restored file
 /// instead would corrupt it. Before the rename, the live database is checkpointed, so that sidecar
 /// files left behind by an end of the process between the rename and their removal hold no frames.
+/// That state and the new content are flushed before the rename, and the rename itself before this
+/// returns, so that a power loss leaves either the old or the restored metadata.
 /// REQ-MAINTENANCE-004's read-only-unblocked guarantee does not hold
 /// through this replace step - a concurrent read may fail or see an inconsistent result while it is
 /// in progress, an accepted, documented limitation (REQ-MAINTENANCE-002's own text).
@@ -2033,16 +2070,14 @@ pub fn restore_metadata(
         .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     drop(backup_conn);
 
-    let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
+    let meta_dir = repo_root.join(META_DIR);
+    let db_path = meta_dir.join(META_DB_FILE);
     // Best-effort: a restore must still work over a live database that cannot be read.
     let live = validity::LiveState::open(repo_root);
     let replaced_session_open = live.as_ref().map(|live| live.session_open);
-    let mut temp_name = db_path
-        .file_name()
-        .expect("db_path always ends in META_DB_FILE, which is a fixed non-empty literal")
-        .to_os_string();
-    temp_name.push(".dfs-restore-tmp");
-    let temp_path = db_path.with_file_name(temp_name);
+    let temp_path = with_name_suffix(&db_path, ".dfs-restore-tmp");
+    // SQLite would roll the journal of an interrupted earlier restore back into the new copy.
+    remove_database_files(&temp_path);
 
     let prepared = fs::copy(backup_path, &temp_path)
         .map_err(Error::from)
@@ -2060,14 +2095,17 @@ pub fn restore_metadata(
         }
     };
     checkpoint_before_replacing(&db_path);
-    fs::rename(&temp_path, &db_path)?;
-
-    let mut wal_name = db_path.clone().into_os_string();
-    wal_name.push("-wal");
-    let _ = fs::remove_file(PathBuf::from(wal_name));
-    let mut shm_name = db_path.into_os_string();
-    shm_name.push("-shm");
-    let _ = fs::remove_file(PathBuf::from(shm_name));
+    // The rename must not become durable before the emptied `-wal` file of the replaced database
+    // and the content of the new one do.
+    let replaced = flush_before_replacing(&meta_dir, &temp_path, &db_path)
+        .and_then(|()| fs::rename(&temp_path, &db_path));
+    if let Err(err) = replaced {
+        remove_database_files(&temp_path);
+        return Err(err.into());
+    }
+    remove_sidecar_files(&db_path);
+    // Without it, a power loss can bring the replaced metadata back after the restore was reported.
+    dir_sync::sync_dir_where_possible(&meta_dir)?;
 
     Ok(RestoreReport {
         replaced_session_open,
@@ -2237,13 +2275,40 @@ fn checkpoint_before_replacing(db_path: &Path) {
     }
 }
 
-/// Removes the database file at `path` and its `-wal`/`-shm` sidecar files, ignoring failures.
+/// Flushes everything that has to be durable before the database at `temp_path` replaces the one
+/// at `db_path`: its content, and the emptied or removed `-wal` file of the replaced database.
+fn flush_before_replacing(
+    meta_dir: &Path,
+    temp_path: &Path,
+    db_path: &Path,
+) -> std::io::Result<()> {
+    let open = |path: &Path| fs::OpenOptions::new().write(true).open(path);
+    open(temp_path)?.sync_all()?;
+    // Closing the last connection usually removes the file, which the flush of the directory covers.
+    if let Ok(wal) = open(&with_name_suffix(db_path, "-wal")) {
+        wal.sync_all()?;
+    }
+    dir_sync::sync_dir_where_possible(meta_dir)
+}
+
+/// `path` with `suffix` appended to its file name.
+fn with_name_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes the database file at `path` and its sidecar files, ignoring failures.
 fn remove_database_files(path: &Path) {
     let _ = fs::remove_file(path);
-    for suffix in ["-wal", "-shm"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        let _ = fs::remove_file(PathBuf::from(name));
+    remove_sidecar_files(path);
+}
+
+/// Removes the `-wal`, `-shm` and `-journal` files next to the database at `path`, ignoring
+/// failures.
+fn remove_sidecar_files(path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(with_name_suffix(path, suffix));
     }
 }
 
@@ -2315,6 +2380,13 @@ mod tests {
         }
     }
 
+    /// The entries of `dir` that its last flush covered.
+    fn flushed_after(dir: &Path) -> Vec<String> {
+        dir_sync::recorder::take(dir)
+            .pop()
+            .unwrap_or_else(|| panic!("{} was not flushed", dir.display()))
+    }
+
     /// A verifier that finds every chunk intact.
     fn all_intact(_: &ChunkLocation) -> Result<bool, String> {
         Ok(true)
@@ -2330,6 +2402,20 @@ mod tests {
         assert!(repo_root.join("meta").join("repository.sqlite3").is_file());
         assert!(repo_root.join("data").is_dir());
         assert!(!repo_root.join("meta.tmp").exists());
+    }
+
+    #[test]
+    fn init_repository_flushes_the_renamed_metadata_and_the_new_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        dir_sync::recorder::take(dir.path());
+        init_repository(&repo_root, settings()).unwrap();
+        assert_eq!(flushed_after(&repo_root), ["data", "meta"]);
+
+        // The root itself is a new entry of its parent directory.
+        let other_root = dir.path().join("other");
+        init_repository(&other_root, settings()).unwrap();
+        assert_eq!(flushed_after(dir.path()), ["other", "repo"]);
     }
 
     #[test]
@@ -2434,6 +2520,29 @@ mod tests {
             "the pre-existing data/ content must survive completely unchanged"
         );
         assert!(repo_root.join(META_DIR).join(META_DB_FILE).is_file());
+    }
+
+    #[test]
+    fn a_failed_directory_flush_fails_the_overwrite_record_and_the_new_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        dir_sync::recorder::refuse(std::io::ErrorKind::Other);
+        repo.load_free_space().unwrap_err();
+
+        let existing_root = dir.path().join("empty");
+        fs::create_dir(&existing_root).unwrap();
+        init_repository(&existing_root, settings()).unwrap_err();
+        assert!(!existing_root.join(META_DIR).exists());
+    }
+
+    #[test]
+    fn adopt_repository_flushes_the_renamed_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(DATA_DIR)).unwrap();
+        adopt_repository(dir.path(), &dir.path().join(META_DIR), settings()).unwrap();
+        assert_eq!(flushed_after(dir.path()), ["data", "meta"]);
     }
 
     #[test]
@@ -3040,7 +3149,50 @@ mod tests {
         fs::write(&backup_path, b"not a database").unwrap();
 
         let err = repo.backup_metadata(&backup_path).unwrap_err();
-        assert!(matches!(err, Error::Sqlite(_)));
+        assert!(
+            matches!(&err, Error::Io(err) if err.kind() == std::io::ErrorKind::AlreadyExists),
+            "got: {err:?}"
+        );
+        assert_eq!(fs::read(&backup_path).unwrap(), b"not a database");
+    }
+
+    #[test]
+    fn backup_metadata_is_written_under_a_temporary_name_and_flushed_under_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        // SQLite cannot write a database whose journal name is taken by a directory. So the
+        // backup only succeeds if SQLite writes it under another name.
+        let target = dir.path().join("target");
+        fs::create_dir_all(target.join("backup.sqlite3-journal")).unwrap();
+
+        repo.backup_metadata(&target.join("backup.sqlite3"))
+            .unwrap();
+        assert_eq!(
+            flushed_after(&target),
+            ["backup.sqlite3", "backup.sqlite3-journal"]
+        );
+    }
+
+    #[test]
+    fn backup_metadata_replaces_the_remains_of_an_interrupted_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("backup.sqlite3.dfs-backup-tmp"), b"partial").unwrap();
+        fs::write(
+            target.join("backup.sqlite3.dfs-backup-tmp-journal"),
+            b"partial",
+        )
+        .unwrap();
+
+        repo.backup_metadata(&target.join("backup.sqlite3"))
+            .unwrap();
+        assert_eq!(flushed_after(&target), ["backup.sqlite3"]);
     }
 
     #[test]
@@ -3320,6 +3472,88 @@ mod tests {
 
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());
+    }
+
+    #[test]
+    fn restore_metadata_flushes_the_directory_before_and_after_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let backup_path = dir.path().join("backup.sqlite3");
+        open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup_path)
+            .unwrap();
+        let meta = repo_root.join(META_DIR);
+        dir_sync::recorder::take(&meta);
+
+        restore_metadata(
+            &repo_root,
+            &backup_path,
+            &restore_options(),
+            Some(&mut all_intact),
+        )
+        .unwrap();
+        assert_eq!(
+            dir_sync::recorder::take(&meta),
+            [
+                vec!["repository.sqlite3", "repository.sqlite3.dfs-restore-tmp"],
+                vec!["repository.sqlite3"],
+            ]
+        );
+    }
+
+    /// A journal that SQLite would roll back into the database next to it. It undoes the creation
+    /// of the directory `journaled` in a copy of `backup`.
+    fn hot_journal(dir: &Path, backup: &Path) -> Vec<u8> {
+        let path = dir.join("journal-source.sqlite3");
+        fs::copy(backup, &path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        // Without syncs, SQLite writes a journal header that is valid from the start.
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch("UPDATE tree_entries SET name = name || 'x' WHERE parent_id = 0")
+            .unwrap();
+        let journal = fs::read(dir.join("journal-source.sqlite3-journal")).unwrap();
+        assert!(!journal.is_empty());
+        journal
+    }
+
+    #[test]
+    fn restore_metadata_ignores_the_journals_of_interrupted_earlier_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        repo.mkdir(0, "old", 100).unwrap();
+        let old_backup = dir.path().join("old.sqlite3");
+        repo.backup_metadata(&old_backup).unwrap();
+        let journal = hot_journal(dir.path(), &old_backup);
+        repo.mkdir(0, "new", 200).unwrap();
+        let new_backup = dir.path().join("new.sqlite3");
+        repo.backup_metadata(&new_backup).unwrap();
+        drop(repo);
+
+        let meta = repo_root.join(META_DIR);
+        for name in [
+            "repository.sqlite3.dfs-restore-tmp-journal",
+            "repository.sqlite3-journal",
+        ] {
+            // Without a live database, SQLite does not settle the journal of that database.
+            fs::remove_file(meta.join("repository.sqlite3")).unwrap();
+            fs::write(meta.join(name), &journal).unwrap();
+            restore_metadata(
+                &repo_root,
+                &new_backup,
+                &restore_options(),
+                Some(&mut all_intact),
+            )
+            .unwrap();
+            let repo = open_repository(&repo_root).unwrap();
+            assert!(repo.resolve_path("/old").unwrap().is_some(), "{name}");
+            assert!(repo.resolve_path("/new").unwrap().is_some(), "{name}");
+        }
     }
 
     #[test]

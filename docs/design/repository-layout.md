@@ -27,14 +27,17 @@ this directory's full contents in a sibling staging directory, `meta.tmp/`, firs
 schema migration and inserting the initial `repository_settings` row (see DESIGN-METADATA-009 in
 [`metadata-schema-with-contents-table.md`](metadata-schema-with-contents-table.md)) against the
 staging copy - and only renames `meta.tmp/` to `meta/` once that is fully committed and the
-connection closed. `fs::rename` is atomic on the same volume on both Windows and POSIX, so a
-process killed at any point before the rename leaves at most a `meta.tmp/` directory behind and no
-`meta/` at all; one killed after the rename leaves a complete, valid `meta/`. Either way, a repeated
-`create-repo` attempt sees an unambiguous state to act on: a leftover `meta.tmp/` is, like any other
-unexpected content, not itself resumed or cleaned up automatically - it blocks a plain retry the same
-way REQ-CLI-005's ordinary "target must be empty" rule does, and needs to be removed manually first.
-Not resuming a killed run in place is deliberate: doing so would need to first re-verify exactly how
-far that run got, rather than simply starting over.
+connection closed. The rename is followed by a sync of the root directory, so that a power loss does
+not undo a creation that was reported as successful (DESIGN-DURABILITY-008 in
+[`durable-group-commit.md`](durable-group-commit.md)). `fs::rename` is atomic on the same volume on
+both Windows and POSIX, so a process killed at any point before the rename leaves at most a
+`meta.tmp/` directory behind and no `meta/` at all; one killed after the rename leaves a complete,
+valid `meta/`. Either way, a repeated `create-repo` attempt sees an unambiguous state to act on: a
+leftover `meta.tmp/` is, like any other unexpected content, not itself resumed or cleaned up
+automatically - it blocks a plain retry the same way REQ-CLI-005's ordinary "target must be empty"
+rule does, and needs to be removed manually first. Not resuming a killed run in place is deliberate:
+doing so would need to first re-verify exactly how far that run got, rather than simply starting
+over.
 
 Whether a given root directory already holds a repository is decided by whether `meta/` exists
 there, not whether the root directory itself exists - this is what lets `create-repo` accept an

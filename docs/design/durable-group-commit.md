@@ -366,6 +366,43 @@ Three levels, from cheap and automatic to manual:
    A USB hard disk and the removal policy "better performance" are not part of it. The same
    scripts can test such a device, after the device check.
 
+## DESIGN-DURABILITY-008: Metadata files are replaced durably
+Status: implemented
+
+`dfs db-backup`, `dfs db-restore` and `dfs create-repo` report success only when a power loss can no
+longer undo their result. Creating, renaming and deleting a file changes an entry of its directory.
+A sync of the file does not cover that entry, so each of these commands ends with a sync of the
+directory.
+
+**A backup is written under a temporary name.** SQLite deletes its rollback journal at the end of
+`VACUUM INTO` and does not sync the directory afterwards. After a power loss, the journal can be
+back. SQLite then takes the finished backup for an interrupted one and rolls it back to an empty
+file. The backup is therefore written as `<name>.dfs-backup-tmp`, renamed to its final name, and the
+directory is synced. A journal that comes back has the temporary name, so SQLite does not apply it
+to the backup. This holds even if the final sync is not possible or the power fails before it.
+
+**A restore has two sync points.** Before the restored database replaces the live one, its content
+is synced, and so is the removal of the old write-ahead log. SQLite would otherwise apply frames of
+the old log to the restored database, if a power loss undid the removal but not the rename. The
+second sync follows the rename. A restore also removes a journal that an interrupted earlier
+restore left behind, because SQLite would roll it back into the new copy.
+
+**A new repository** is synced after the rename of its metadata directory (DESIGN-REPOSITORY-001 in
+[`repository-layout.md`](repository-layout.md)). If the command creates the root directory as well,
+the parent of the root is synced too.
+
+**Where a directory cannot be synced**, these commands succeed without that sync. Windows refuses it
+for a directory on a network share, and a directory can lack the necessary permission. Refusing the
+command was considered and rejected: a network drive is a sensible target for a metadata backup, and
+the result is complete. Only a power loss shortly afterwards can still undo it. A sync that is
+possible but fails is reported as an error.
+
+### Alternative considered and rejected: `synchronous = EXTRA` for the backup
+
+With this setting, SQLite syncs the directory after it has deleted the journal. That closes the gap
+only after the sync, not before it, and not where the directory cannot be synced. The temporary name
+covers these cases as well.
+
 ## Left to the implementation
 
 This point does not change the design:
