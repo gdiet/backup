@@ -44,8 +44,8 @@ not write into a damaged database. A check of a path leaves this step out, becau
 the time for a single file.
 
 Both read the database in single pages and in an order that jumps around. The command therefore
-reads the file once from beginning to end before it opens the repository. Measured with 2 million files, a
-database of 635 MB, on an SSD with an empty cache:
+reads the file once from beginning to end before it opens the repository. Measured with 2 million
+files, a database of 635 MB, on an SSD with an empty cache:
 
 | | without reading ahead | with reading ahead |
 |---|---|---|
@@ -55,6 +55,8 @@ database of 635 MB, on an SSD with an empty cache:
 
 On a hard disk, with several milliseconds per request, the difference is much larger. Reading ahead
 does not help as far as the database does not fit into memory.
+
+A database file that is missing or empty counts as damaged. The command does not create a new one.
 
 **Metadata only.** `dfs check --metadata-only` does this first step and nothing else. It is useful
 before a metadata backup, and after trouble with the storage device. It only reads, takes no lock
@@ -117,10 +119,15 @@ check replaces files with damaged recent data by placeholders (DESIGN-DURABILITY
 `dfs check` marked such data first, these files would never be replaced. The command therefore runs
 a due recovery check before its own, and prints its report too.
 
-**A store that is not there is not damage.** If the directory `data/` does not exist or cannot be
-listed, the command fails and records nothing. After a read error, it looks at `data/` again before
-it goes on. A device that was unplugged therefore ends the check, and does not turn everything that
-is left into damage.
+**A store that is not there is not damage.** If the directory `data/` does not exist, cannot be
+listed, or is empty although data was stored, the command fails and records nothing. An empty
+`data/` can be the mount point of a device that is not mounted. After missing data and after a read
+error, the command looks at `data/` again before it goes on. A device that was unplugged therefore
+ends the check, and does not turn everything that is left into damage.
+
+**Data that may not be read is not damage.** If the operating system refuses to open a data file
+for lack of permission, or because another process on Windows has locked it, the command names the
+file and fails. The data can be intact, so a mark would be wrong.
 
 ### Read-only media
 

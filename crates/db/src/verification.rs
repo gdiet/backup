@@ -146,9 +146,14 @@ pub(crate) fn intact_again(
 ) -> Result<BTreeSet<i64>, Error> {
     let known = known_damaged_contents(conn)?;
     let intact: BTreeSet<i64> = intact_chunk_ids.iter().copied().collect();
+    // Each content once, however many of its chunks are listed.
+    let users: BTreeSet<i64> = contents_using(conn, intact_chunk_ids)?
+        .into_iter()
+        .map(|(_, content_id)| content_id)
+        .collect();
     let mut contents = BTreeSet::new();
-    for (_, content_id) in contents_using(conn, intact_chunk_ids)? {
-        if known.contains(&content_id) && is_intact(conn, content_id, &intact)? {
+    for &content_id in users.intersection(&known) {
+        if is_intact(conn, content_id, &intact)? {
             contents.insert(content_id);
         }
     }
@@ -357,6 +362,33 @@ mod tests {
 
         assert_eq!(repo.clear_damage(&[c2], 700).unwrap().events.len(), 1);
         assert!(!repo.is_content_damaged(content).unwrap());
+    }
+
+    /// The effort must not grow with the square of the number of chunks: with 6000 chunks, that
+    /// took 36 million steps instead of 6000.
+    #[test]
+    fn a_large_file_is_cleared_in_one_pass() {
+        let (repo, _dir) = repo();
+        let count = 6000i64;
+        let chunks: Vec<i64> = repo
+            .with_transaction(|conn, _cache| {
+                (0..count)
+                    .map(|i| {
+                        let mut hash = [0u8; 20];
+                        hash[..8].copy_from_slice(&i.to_be_bytes());
+                        let start = i as u64 * 10;
+                        crate::content::insert_chunk_at(conn, 10, &hash, &[(start, start + 10)])
+                    })
+                    .collect()
+            })
+            .unwrap();
+        content(&repo, 2, &chunks);
+        repo.record_verified_damage(&chunks, &[], 500).unwrap();
+
+        let start = std::time::Instant::now();
+        assert_eq!(repo.clear_damage(&chunks, 600).unwrap().events.len(), 1);
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_secs() < 3, "took {elapsed:?}");
     }
 
     #[test]

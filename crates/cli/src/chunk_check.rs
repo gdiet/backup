@@ -15,8 +15,11 @@ pub(crate) enum ChunkState {
     Intact,
     /// A data file does not exist or is too short.
     MissingData,
-    /// Reading failed, with this message.
+    /// The storage device reported an error, with this message.
     Unreadable(String),
+    /// This process may not read the data file, or another one has locked it, with this message.
+    /// This says nothing about the data.
+    NoAccess(String),
     /// The recorded positions do not add up to the recorded length.
     WrongLength,
     /// The bytes do not match the hash.
@@ -37,7 +40,7 @@ pub(crate) fn chunk_state(store: &store::ByteStore, chunk: &db::ChunkLocation) -
             match store.read(position, part) {
                 Ok(store::ReadIntegrity::Complete) => {}
                 Ok(store::ReadIntegrity::Incomplete { .. }) => return ChunkState::MissingData,
-                Err(err) => return ChunkState::Unreadable(err.to_string()),
+                Err(err) => return read_failed(&err),
             }
             hasher.update(part);
             position += part.len() as u64;
@@ -60,10 +63,19 @@ pub(crate) fn quick_chunk_state(store: &store::ByteStore, chunk: &db::ChunkLocat
         match store.missing_or_short(start, stop) {
             Ok(files) if files.is_empty() => {}
             Ok(_) => return ChunkState::MissingData,
-            Err(err) => return ChunkState::Unreadable(err.to_string()),
+            Err(err) => return read_failed(&err),
         }
     }
     ChunkState::Intact
+}
+
+fn read_failed(err: &std::io::Error) -> ChunkState {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy => {
+            ChunkState::NoAccess(err.to_string())
+        }
+        _ => ChunkState::Unreadable(err.to_string()),
+    }
 }
 
 fn lengths_match(chunk: &db::ChunkLocation) -> bool {
@@ -81,7 +93,9 @@ pub(crate) fn chunk_is_intact(
 ) -> Result<bool, String> {
     match chunk_state(store, chunk) {
         ChunkState::Intact => Ok(true),
-        ChunkState::Unreadable(err) => Err(format!("could not read stored data: {err}")),
+        ChunkState::Unreadable(err) | ChunkState::NoAccess(err) => {
+            Err(format!("could not read stored data: {err}"))
+        }
         ChunkState::MissingData | ChunkState::WrongLength | ChunkState::WrongData => Ok(false),
     }
 }

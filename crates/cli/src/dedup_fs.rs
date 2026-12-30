@@ -214,6 +214,7 @@ fn to_errno(err: db::Error) -> Errno {
         | db::Error::SchemaTooNew(_)
         | db::Error::AssumedReadOnlyMediumWasUnnecessary(_)
         | db::Error::ReadOnlyMediumNotAsserted(_)
+        | db::Error::NoSettings
         | db::Error::Poisoned
         // A content id comes from the entry that names it, never from the caller.
         | db::Error::NoSuchContent(_)

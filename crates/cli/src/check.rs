@@ -45,8 +45,10 @@ pub(crate) struct CheckResult {
 pub(crate) enum CheckError {
     /// The metadata database reported this error.
     Metadata(db::Error),
-    /// The data directory is not there.
+    /// The data directory is not there, or it is empty.
     Store(std::io::Error),
+    /// This process may not read a data file, with this message.
+    NoAccess(String),
 }
 
 impl std::fmt::Display for CheckError {
@@ -57,6 +59,11 @@ impl std::fmt::Display for CheckError {
                 f,
                 "the stored data is no longer available, or the data directory is missing: {err}. \
                  The check ended without a result."
+            ),
+            Self::NoAccess(err) => write!(
+                f,
+                "the stored data cannot be checked, because a data file cannot be opened for \
+                 reading: {err}. The check ended without a result."
             ),
         }
     }
@@ -101,14 +108,14 @@ struct Findings {
 /// Checks the stored data in the scope of `run`, records what it finds, and returns the report.
 /// Writes a progress line to `progress` from time to time.
 ///
-/// Fails if the store is not available, also if it disappears during the check. What was found
+/// Fails if the store is not available, also if it disappears during the check, and if a data file
+/// cannot be opened for lack of permission. What was found
 /// since the last recording is dropped in that case, because it can be a result of the
 /// disappearing.
 pub(crate) fn check_data(
     run: &CheckRun<'_>,
     progress: &mut dyn Write,
 ) -> Result<CheckResult, CheckError> {
-    ensure_available(run.store)?;
     let known = run
         .repo
         .known_damaged_contents()
@@ -117,6 +124,9 @@ pub(crate) fn check_data(
         .repo
         .begin_check(run.scope)
         .map_err(CheckError::Metadata)?;
+    if totals.chunks > 0 {
+        ensure_available(run.store)?;
+    }
     let (findings, stopped) = find_damage(run, totals, progress)?;
 
     let intact_again = run
@@ -243,6 +253,8 @@ fn check_chunk(
             findings.first_read_error.get_or_insert(err);
             Some(Kind::Unreadable)
         }
+        // The same as for a missing store: this says nothing about the data.
+        ChunkState::NoAccess(err) => return Err(CheckError::NoAccess(err)),
         ChunkState::WrongLength => Some(Kind::WrongLength),
         ChunkState::WrongData => Some(Kind::WrongData),
     })
@@ -532,6 +544,10 @@ fn try_run(
         findings if findings.is_empty() => Ok(()),
         findings => Err(Failure::DamagedMetadata(findings)),
     };
+    // Opening the repository would create a missing database and fill an empty one.
+    if let Some(problem) = db::missing_metadata_database(repo_path) {
+        return Err(Failure::DamagedMetadata(vec![problem.to_string()]));
+    }
     if options.path.is_none() {
         // Only for speed. If it fails, opening the repository reports the reason.
         let _ = db::read_ahead_metadata(repo_path);
@@ -987,6 +1003,39 @@ mod tests {
         let stop = AtomicBool::new(false);
         let result = check_data(&f.run(ALL, false, &stop), &mut std::io::sink());
         assert!(result.is_err());
+        assert_eq!(f.events(), 0);
+    }
+
+    /// The mount point of a data device that is not mounted, for example.
+    #[test]
+    fn an_empty_store_is_an_error_and_not_damage() {
+        let f = Fixture::new();
+        f.file(0, "a", 1, &[f.chunk(1, 0)]);
+        std::fs::remove_dir_all(f.data_dir()).unwrap();
+        std::fs::create_dir(f.data_dir()).unwrap();
+        let stop = AtomicBool::new(false);
+        let result = check_data(&f.run(ALL, false, &stop), &mut std::io::sink());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("empty"), "{err}");
+        assert_eq!(f.events(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn data_without_read_permission_is_an_error_and_not_damage() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        f.file(0, "a", 1, &[f.chunk(1, 0)]);
+        let data_file = f.data_dir().join("00/00/0000000000");
+        std::fs::set_permissions(&data_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A user with all rights, such as root in a container, can read all the same.
+        if std::fs::File::open(&data_file).is_ok() {
+            return;
+        }
+        let stop = AtomicBool::new(false);
+        let result = check_data(&f.run(ALL, false, &stop), &mut std::io::sink());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("0000000000"), "{err}");
         assert_eq!(f.events(), 0);
     }
 

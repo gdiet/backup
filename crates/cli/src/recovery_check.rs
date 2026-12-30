@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::chunk_check::chunk_is_intact;
 use crate::settle;
 use crate::time_format::TimeDisplay;
 
@@ -56,8 +57,8 @@ impl std::fmt::Display for CheckError {
 
 /// Runs the check if one is due, or always with `force`, reading `window_bytes` at a time.
 /// `Ok(None)` when the flag is not set and `force` is not given. A failed read of the store stops
-/// the check before anything is marked, and the flag stays set: a device that is gone again must
-/// not turn every chunk into damage. `stop` ends the check before its next window in the same way,
+/// the check before anything is marked, and the flag stays set, as does a store that is missing or
+/// empty: a device that is gone again must not turn every chunk into damage. `stop` ends the check before its next window in the same way,
 /// with [`CheckError::Stopped`].
 pub(crate) fn run_check(
     repo: &db::Repository,
@@ -91,9 +92,11 @@ pub(crate) fn run_check(
         below = Some(oldest.id);
         let damaged_before = damaged.len();
         for chunk in &window {
-            if !crate::chunk_check::chunk_is_intact(store, &chunk.location)
-                .map_err(CheckError::Failed)?
-            {
+            if !chunk_is_intact(store, &chunk.location).map_err(CheckError::Failed)? {
+                // Missing data is damage only if the store as a whole is there.
+                store.ensure_available().map_err(|err| {
+                    CheckError::Failed(format!("the stored data is not available: {err}"))
+                })?;
                 damaged.push(chunk.id);
             }
             outcome.chunks_read += 1;

@@ -188,6 +188,61 @@ fn a_due_recovery_check_runs_first() {
     );
 }
 
+/// The recovery check must not turn files into placeholders because the stored data is not there.
+#[test]
+fn a_missing_store_stays_untouched_when_a_recovery_check_is_due() {
+    for empty in [false, true] {
+        for args in [&["check"][..], &["recovery-check"]] {
+            let (dir, repo) = new_repo();
+            rusqlite::Connection::open(database(&repo))
+                .unwrap()
+                .execute("UPDATE repository_settings SET write_session_open = 1", [])
+                .unwrap();
+            let away = dir.path().join("away");
+            fs::rename(repo.join("data"), &away).unwrap();
+            if empty {
+                fs::create_dir(repo.join("data")).unwrap();
+            }
+
+            let (code, stdout, stderr) = dfs(&repo, args);
+
+            assert_eq!(code, 1, "{args:?}: {stdout}{stderr}");
+            assert_eq!(dfs(&repo, &["damage-events"]).1, "no damage recorded\n");
+            if empty {
+                fs::remove_dir(repo.join("data")).unwrap();
+            }
+            fs::rename(&away, repo.join("data")).unwrap();
+            let (code, stdout, stderr) = dfs(&repo, &["check"]);
+            assert_eq!(code, 0, "{stdout}{stderr}");
+            assert!(stdout.contains("the last write session did not end regularly"));
+        }
+    }
+}
+
+#[test]
+fn a_missing_or_empty_database_points_to_db_restore_and_stays_as_it_is() {
+    for empty in [false, true] {
+        for args in [
+            &["check"][..],
+            &["check", "--metadata-only"],
+            &["check", "/d"],
+        ] {
+            let (_dir, repo) = new_repo();
+            fs::remove_file(database(&repo)).unwrap();
+            if empty {
+                fs::write(database(&repo), b"").unwrap();
+            }
+            let (code, stdout, stderr) = dfs(&repo, args);
+            assert_eq!(code, 3, "{args:?}: {stdout}{stderr}");
+            assert!(stdout.contains("dfs db-restore"), "{stdout}{stderr}");
+            assert_eq!(
+                fs::metadata(database(&repo)).ok().map(|m| m.len()),
+                empty.then_some(0)
+            );
+        }
+    }
+}
+
 /// Unix only: a read-only directory attribute on Windows does not stop SQLite from creating its
 /// files there.
 #[cfg(unix)]

@@ -100,6 +100,9 @@ pub enum Error {
     /// permission), unlike [`open_repository`], which always migrates automatically
     /// (DESIGN-METADATA-005).
     SchemaNeedsMigration(PathBuf),
+    /// The metadata database holds no settings. Every repository has them from the start, so the
+    /// database lost them.
+    NoSettings,
     /// The metadata of the repository or metadata backup at this path has a schema that only a
     /// later version of this code knows.
     SchemaTooNew(PathBuf),
@@ -284,6 +287,7 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
+            Error::NoSettings => write!(f, "the metadata database holds no repository settings"),
             Error::ReadOnlyMediumNotAsserted(err) => {
                 write!(
                     f,
@@ -466,12 +470,13 @@ impl Error {
         }
     }
 
-    /// Whether SQLite reported that the metadata database is damaged, or is not a database.
+    /// Whether the metadata database is damaged, is not a database, or lost its settings.
     pub fn is_database_damage(&self) -> bool {
-        matches!(
-            self.sqlite_code(),
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        )
+        matches!(self, Error::NoSettings)
+            || matches!(
+                self.sqlite_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
     }
 
     /// Whether the operation failed because this process cannot write to the repository.
@@ -2045,6 +2050,19 @@ pub fn open_repository_read_only_immutable(repo_root: &Path) -> Result<Repositor
     finish_read_only_open(repo_root, conn)
 }
 
+/// Whether the metadata database of the repository at `repo_root` is missing or empty, as a text for
+/// the user. Opening the repository for writing would create it anew in both cases. `None` if there
+/// is a file with content, or if that cannot be told.
+pub fn missing_metadata_database(repo_root: &Path) -> Option<&'static str> {
+    match fs::metadata(meta_dir(repo_root).join(META_DB_FILE)) {
+        Ok(metadata) if metadata.len() == 0 => Some("the database file is empty"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some("the database file does not exist")
+        }
+        _ => None,
+    }
+}
+
 /// Reads the metadata database at `repo_root` once from beginning to end, so that the operating
 /// system has it in memory, and returns its size. A following [`Repository::check_metadata`] is
 /// then much faster on a slow disk.
@@ -2209,11 +2227,16 @@ fn ensure_schema_not_newer(conn: &Connection, path: &Path) -> Result<(), Error> 
 /// Reads back the single `repository_settings` row - shared by [`open_repository`] and
 /// [`open_repository_read_only`], which differ only in how `conn` itself was opened.
 fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
-    let (cdc_target_size_bits, creation_time_millis): (u32, i64) = conn.query_row(
-        "SELECT cdc_target_size_bits, creation_time FROM repository_settings WHERE id = 1",
-        (),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (cdc_target_size_bits, creation_time_millis): (u32, i64) = conn
+        .query_row(
+            "SELECT cdc_target_size_bits, creation_time FROM repository_settings WHERE id = 1",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Error::NoSettings,
+            err => Error::Sqlite(err),
+        })?;
     Ok(RepositorySettings::new(
         cdc_target_size_bits,
         creation_time_millis,

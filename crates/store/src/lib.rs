@@ -341,7 +341,8 @@ impl ByteStore {
             let read = with_read_handle(&path, |file| {
                 file.seek(SeekFrom::Start(offset_in_file))?;
                 read_fully(file, target)
-            })?;
+            })
+            .map_err(|err| name_file(&relative_path, err))?;
             match read {
                 Some(read) if read < n => missing_or_short.push(relative_path),
                 Some(_) => {}
@@ -370,7 +371,7 @@ impl ByteStore {
                 Ok(metadata) if metadata.is_file() => metadata.len(),
                 Ok(_) => 0,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
-                Err(err) => return Err(err),
+                Err(err) => return Err(name_file(&relative_path, err)),
             };
             if len < offset_in_file + n {
                 missing_or_short.push(relative_path);
@@ -380,10 +381,21 @@ impl ByteStore {
         Ok(missing_or_short)
     }
 
-    /// Fails if the data directory does not exist or cannot be listed. [`ByteStore::read`] does not
-    /// tell a missing store from missing data.
+    /// Fails if the data directory does not exist, cannot be listed, or is empty, as the mount point
+    /// of a device that is not mounted. [`ByteStore::read`] does not tell a missing store from
+    /// missing data. Call this only if data was stored before.
     pub fn ensure_available(&self) -> io::Result<()> {
-        fs::read_dir(&self.data_dir)?.next().transpose().map(|_| ())
+        match fs::read_dir(&self.data_dir)?.next() {
+            Some(entry) => entry.map(|_| ()),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} is empty. If its device is not mounted, mount it first. Otherwise all \
+                     stored data is lost",
+                    self.data_dir.display()
+                ),
+            )),
+        }
     }
 
     /// Shrinks the store so no byte at or beyond `len` remains: deletes files entirely past
@@ -477,6 +489,19 @@ impl ByteStore {
         let path = self.data_dir.join(&relative_path);
         (path, relative_path, offset_in_file, room)
     }
+}
+
+/// Adds the data file to the message of `err`. A file that another process has locked on Windows
+/// gets the kind [`io::ErrorKind::ResourceBusy`], because the standard library has none for it.
+fn name_file(relative_path: &Path, err: io::Error) -> io::Error {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    let locked = cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33));
+    let kind = if locked {
+        io::ErrorKind::ResourceBusy
+    } else {
+        err.kind()
+    };
+    io::Error::new(kind, format!("{}: {err}", relative_path.display()))
 }
 
 /// Moves `path` to the front of `dirty` if it is listed, and reports whether it was.
@@ -704,7 +729,20 @@ mod tests {
         let store = ByteStore::new(&data, true);
         assert!(store.ensure_available().is_err());
         fs::create_dir(&data).unwrap();
+        let err = store.ensure_available().unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        ByteStore::new(&data, false).write(0, b"x").unwrap();
         assert!(store.ensure_available().is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_read_error_names_the_data_file() {
+        let (dir, store) = store();
+        fs::create_dir_all(dir.path().join("00/00/0000000000")).unwrap();
+        let err = store.read(0, &mut [0; 1]).unwrap_err();
+        assert!(err.to_string().contains("0000000000"), "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
     }
 
     #[test]

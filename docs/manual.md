@@ -253,6 +253,15 @@ not use damaged data again. A damaged file stays where it is, and its intact par
 restored with `dfs restore --best-effort`. If you still have the original file, import it again:
 dfs then stores its data anew.
 
+As long as a damaged file exists in the repository, every check reports it and ends with exit code
+3. This includes deleted files. If you no longer need the damaged file, delete it, and then remove
+deleted damaged files for good with `dfs reclaim --include-damaged`. Note that this also purges all
+other deleted files, unless you limit it with `--min-age-days`.
+
+If the data directory is missing or empty, or if a data file cannot be opened for lack of
+permission, the check ends with exit code 1 and records nothing. Mount the device or correct the
+permission, and start the check again.
+
 Damage can also end, for example after a missing data file was copied back, or after a faulty cable
 was replaced. The next `dfs check` then lists the file as no longer damaged. Only a check that
 reads the data can find this, not one with `--quick`.

@@ -1567,8 +1567,12 @@ mod tests {
         let repo_root = repo_dir.path().join("repo");
         repo.load_free_space().unwrap();
         repo.begin_groups().unwrap();
-        // A chunk row whose bytes never reached the store, as after a device that ignored a flush.
-        let (chunk_id, _ranges) = crate::test_support::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
+        // A chunk row whose bytes only partly reached the store, as after a device that ignored a
+        // flush.
+        let (chunk_id, ranges) = crate::test_support::test_chunk(&repo, 10, &[0xAA; 20]).unwrap();
+        store::ByteStore::new(db::data_dir(&repo_root), false)
+            .write(ranges[0].0, b"part")
+            .unwrap();
         let content_id = repo
             .find_or_create_content(10, &[0xBB; 20], &[chunk_id])
             .unwrap();

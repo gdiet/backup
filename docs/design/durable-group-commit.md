@@ -268,6 +268,10 @@ It marks what it found only after it has read its last window. A stop before tha
 Ctrl+C of the ingest that runs it, therefore ends the check between two windows without marking
 anything, and the flag stays set.
 
+A device that is gone must not turn every file into a placeholder. If data is missing, the check
+therefore looks whether the store as a whole is there. If the directory `data/` is missing or empty,
+the check fails without marking anything, the flag stays set, and the write session does not start.
+
 **Deduplication before the check.** No write session starts before the check has run, so no
 deduplication can link to data that is still unchecked. This satisfies REQ-INTEGRITY-004 for
 recently written data without any change to the deduplication lookups.
