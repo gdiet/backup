@@ -11,6 +11,7 @@
 
 mod allocation;
 mod backup_verification;
+mod check_scope;
 mod connection;
 mod content;
 mod damage;
@@ -37,10 +38,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 pub use backup_verification::Verifier;
-pub use content::{ChunkLocation, RecentChunk};
+pub use check_scope::{AffectedFile, CheckCursor, CheckScope, CheckTotals, LengthProblems};
+pub use content::{ChunkLocation, StoredChunk};
 pub use damage::{DamageAction, DamageCheck, DamageEvent};
 pub use group::GroupBounds;
 pub use lock::{UnlockOutcome, WriteLock};
@@ -436,6 +438,43 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
         Error::Io(err)
+    }
+}
+
+impl Error {
+    /// The SQLite error code behind this error, if there is one.
+    fn sqlite_code(&self) -> Option<ErrorCode> {
+        match self {
+            Error::Sqlite(err)
+            | Error::ConnectionUnreliable(err)
+            | Error::Migration(rusqlite_migration::Error::RusqliteError { err, .. }) => {
+                err.sqlite_error_code()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether SQLite reported that the metadata database is damaged, or is not a database.
+    pub fn is_database_damage(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
+    }
+
+    /// Whether the operation failed because this process cannot write to the repository.
+    pub fn is_missing_write_access(&self) -> bool {
+        match self {
+            Error::LockFileInaccessible { .. } => true,
+            Error::Io(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ),
+            _ => matches!(
+                self.sqlite_code(),
+                Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+            ),
+        }
     }
 }
 
@@ -1504,7 +1543,7 @@ impl Repository {
         &self,
         below_id: Option<i64>,
         max_bytes: u64,
-    ) -> Result<Vec<RecentChunk>, Error> {
+    ) -> Result<Vec<StoredChunk>, Error> {
         self.with_connection(|conn, _cache| content::recent_chunks(conn, below_id, max_bytes))
     }
 
@@ -1539,6 +1578,61 @@ impl Repository {
                 empty_content_id,
             )
         })
+    }
+
+    /// Checks the metadata database itself (DESIGN-INTEGRITY-005 in
+    /// `docs/design/integrity-check.md`): its structure, and without `quick` also every index
+    /// against its table. Returns what SQLite found, empty for an intact database.
+    pub fn check_metadata(&self, quick: bool) -> Result<Vec<String>, Error> {
+        self.with_connection(|conn, _cache| verification::check_metadata(conn, quick))
+    }
+
+    /// Prepares an integrity check of `scope` and returns the amount of data in it. Call it before
+    /// the other methods that take a [`CheckScope`]. Only one scope is prepared at a time.
+    pub fn begin_check(&self, scope: CheckScope) -> Result<CheckTotals, Error> {
+        self.with_connection(|conn, _cache| check_scope::begin(conn, scope))
+    }
+
+    /// The next chunks of `scope`, in the order of their position in the store, each of them once.
+    /// Moves `cursor` past them. Empty at the end.
+    pub fn next_chunks(
+        &self,
+        scope: CheckScope,
+        cursor: &mut CheckCursor,
+    ) -> Result<Vec<StoredChunk>, Error> {
+        self.with_connection(|conn, _cache| check_scope::next_chunks(conn, scope, cursor))
+    }
+
+    /// The recorded lengths in `scope` that contradict each other. [`Self::next_chunks`] does not
+    /// return the chunks listed here.
+    pub fn length_problems(&self, scope: CheckScope) -> Result<LengthProblems, Error> {
+        self.with_connection(|conn, _cache| check_scope::length_problems(conn, scope))
+    }
+
+    /// Those of `content_ids` that a file in `scope` uses, or all of them for the whole repository.
+    pub fn contents_in_scope(
+        &self,
+        scope: CheckScope,
+        content_ids: &BTreeSet<i64>,
+    ) -> Result<BTreeSet<i64>, Error> {
+        self.with_connection(|conn, _cache| {
+            check_scope::contents_in_scope(conn, scope, content_ids)
+        })
+    }
+
+    /// Every pair `(chunk, content)` of a chunk in `chunk_ids` and a content that uses it.
+    pub fn contents_using(&self, chunk_ids: &[i64]) -> Result<Vec<(i64, i64)>, Error> {
+        self.with_connection(|conn, _cache| verification::contents_using(conn, chunk_ids))
+    }
+
+    /// The files that use one of `content_ids`, inside and outside `scope`: live ones first, then
+    /// deleted ones, each ordered by path. A content that no file uses follows without a path.
+    pub fn affected_files(
+        &self,
+        scope: CheckScope,
+        content_ids: &BTreeSet<i64>,
+    ) -> Result<Vec<AffectedFile>, Error> {
+        self.with_connection(|conn, _cache| check_scope::affected_files(conn, scope, content_ids))
     }
 
     /// The contents that count as damaged (DESIGN-INTEGRITY-007 in

@@ -210,9 +210,8 @@ pub(crate) fn resolve_chunks(
     Ok(chunks)
 }
 
-/// A chunk the recovery check reads (DESIGN-DURABILITY-005 in
-/// `docs/design/durable-group-commit.md`): its id and where its bytes are.
-pub struct RecentChunk {
+/// A chunk that a check reads: its id and where its bytes are.
+pub struct StoredChunk {
     pub id: i64,
     pub location: ChunkLocation,
 }
@@ -236,14 +235,14 @@ pub(crate) fn recent_chunks(
     conn: &Connection,
     below_id: Option<i64>,
     max_bytes: u64,
-) -> Result<Vec<RecentChunk>, Error> {
+) -> Result<Vec<StoredChunk>, Error> {
     let mut stmt = conn.prepare(RECENT_CHUNKS_SQL)?;
     // No chunk gets the id `i64::MAX`: SQLite refuses to give out an `AUTOINCREMENT` id beyond it.
     let mut rows = stmt.query(params![
         below_id.unwrap_or(i64::MAX),
         crate::damage::HASH_WIDTH as i64
     ])?;
-    let mut chunks: Vec<RecentChunk> = Vec::new();
+    let mut chunks: Vec<StoredChunk> = Vec::new();
     let mut bytes = 0u64;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
@@ -253,7 +252,7 @@ pub(crate) fn recent_chunks(
             }
             let length = row.get::<_, i64>(2)? as u64;
             bytes += length;
-            chunks.push(RecentChunk {
+            chunks.push(StoredChunk {
                 id,
                 location: ChunkLocation {
                     hash: row.get(1)?,
@@ -697,7 +696,7 @@ mod tests {
         repo.with_connection(|conn, _cache| crate::damage::mark_chunks(conn, &[4]))
             .unwrap();
 
-        let ids_of = |chunks: &[crate::RecentChunk]| -> Vec<i64> {
+        let ids_of = |chunks: &[crate::StoredChunk]| -> Vec<i64> {
             chunks.iter().map(|chunk| chunk.id).collect()
         };
         assert_eq!(

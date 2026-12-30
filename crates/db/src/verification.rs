@@ -23,6 +23,38 @@ pub struct ClearedDamage {
     pub chunks_without_content: u64,
 }
 
+/// Checks the structure of the metadata database, and without `quick` also compares every index
+/// with its table. Returns what SQLite found, empty for an intact database. An error that says
+/// that the database is damaged is a finding as well.
+pub(crate) fn check_metadata(conn: &Connection, quick: bool) -> Result<Vec<String>, Error> {
+    let pragma = if quick {
+        "PRAGMA quick_check(100)"
+    } else {
+        "PRAGMA integrity_check(100)"
+    };
+    let mut findings = Vec::new();
+    let result = (|| {
+        for finding in conn.prepare(pragma)?.query_map([], |row| row.get(0))? {
+            findings.push(finding?);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {}
+        Err(err) => {
+            let err = Error::Sqlite(err);
+            if !err.is_database_damage() {
+                return Err(err);
+            }
+            findings.push(err.to_string());
+        }
+    }
+    if findings == ["ok"] {
+        findings.clear();
+    }
+    Ok(findings)
+}
+
 /// The contents that are marked damaged and whose latest event does not say that the damage no
 /// longer exists. A mark can outlive the damage: see [`clear_damage`].
 pub(crate) fn known_damaged_contents(conn: &Connection) -> Result<BTreeSet<i64>, Error> {
@@ -383,5 +415,89 @@ mod tests {
         assert_eq!(cleared.events, []);
         assert_eq!(cleared.chunks_without_content, 1);
         assert_eq!(repo.find_chunk(10, &[1; 20]).unwrap(), Some(c));
+    }
+
+    /// Overwrites `len` bytes at `offset` of the metadata database of the closed repository.
+    fn overwrite_database(dir: &tempfile::TempDir, offset: u64, len: usize) {
+        use std::io::{Seek, SeekFrom, Write};
+        let path = crate::meta_dir(&dir.path().join("repo")).join("repository.sqlite3");
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&vec![0xFF; len]).unwrap();
+    }
+
+    #[test]
+    fn an_intact_database_has_no_findings() {
+        let (repo, _dir) = repo();
+        for quick in [false, true] {
+            assert_eq!(repo.check_metadata(quick).unwrap(), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_damaged_page_is_a_finding() {
+        let (repo, dir) = repo();
+        repo.with_transaction(|conn, _cache| {
+            for i in 0..2000i64 {
+                conn.execute(
+                    "INSERT INTO damage_events (time, found_by, action, path, content_id) \
+                     VALUES (1, 0, 0, printf('/%0200d', ?1), ?1)",
+                    [i],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(repo);
+        overwrite_database(&dir, 4096 * 60, 4096 * 5);
+
+        let repo = open_repository(&dir.path().join("repo")).unwrap();
+        for quick in [false, true] {
+            assert_ne!(repo.check_metadata(quick).unwrap(), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_counts_as_database_damage() {
+        let (repo, dir) = repo();
+        drop(repo);
+        overwrite_database(&dir, 0, 100);
+        let repo_root = dir.path().join("repo");
+        for result in [
+            open_repository(&repo_root),
+            crate::open_repository_read_only(&repo_root),
+        ] {
+            let err = result.err().expect("the open must fail");
+            assert!(err.is_database_damage(), "got: {err}");
+            assert!(!err.is_missing_write_access(), "got: {err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_write_protected_repository_counts_as_missing_write_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, dir) = repo();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        let meta = crate::meta_dir(&repo_root);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
+        let results = [
+            open_repository(&repo_root),
+            crate::open_repository_read_only(&repo_root),
+        ];
+        // A user with all rights, such as root in a container, can write all the same.
+        let write_protected = std::fs::File::create(meta.join("probe")).is_err();
+        set_mode(0o755);
+        if write_protected {
+            for result in results {
+                let err = result.err().expect("the open must fail");
+                assert!(err.is_missing_write_access(), "got: {err}");
+                assert!(!err.is_database_damage(), "got: {err}");
+            }
+        }
     }
 }
