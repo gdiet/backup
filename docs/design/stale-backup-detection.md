@@ -344,7 +344,7 @@ transaction on that copy:
   check (DESIGN-INTEGRITY-002 in [`damaged-data.md`](damaged-data.md)).
 
 Only then does the copy replace the live metadata. If more files are affected, the restore changes
-nothing and reports the number.
+nothing, reports the number and lists the first affected files.
 
 The affected chunks stay referenced by the soft-deleted originals, so the allocator does not hand
 out their ranges again until a purge frees them.
@@ -419,15 +419,15 @@ mismatches is not marked again, but the live files of its contents still become 
 marked chunk that matches keeps its mark: the verification confirms only that its bytes are those
 of its hash now, not why it was marked.
 
-**More affected files than the maximum.** The restore refuses and reports the number, as for an
-invalid answer of the record. The result of the verification is then lost, and a second restore
-with a higher maximum reads the data again. The user avoids this by giving the maximum that is
-acceptable together with `--verify`, before the reading starts. Asking at a terminal whether to
-accept the affected files was considered and rejected. No other command reads input from the user.
-The restore would hold the write lock while it waits for an answer, and it would behave
-differently in a script. Keeping the result of a refused verification for a later restore was
-considered and rejected as well. The write lock is free between the two restores, so the kept
-result could miss overwrites, for the same reasons as a verification without the lock.
+**More affected files than the maximum.** The restore refuses, reports the number and lists the
+first affected files, as for an invalid answer of the record. The result of the verification is
+then lost, and a second restore with a higher maximum reads the data again. The user avoids this by
+giving the maximum that is acceptable together with `--verify`, before the reading starts. Asking
+at a terminal whether to accept the affected files was considered and rejected. No other command
+reads input from the user. The restore would hold the write lock while it waits for an answer, and
+it would behave differently in a script. Keeping the result of a refused verification for a later
+restore was considered and rejected as well. The write lock is free between the two restores, so
+the kept result could miss overwrites, for the same reasons as a verification without the lock.
 
 **A record that does not belong to the live metadata.** The record is an older copy of itself if a
 metadata state that names it knows a higher sequence number than the record holds. The record is

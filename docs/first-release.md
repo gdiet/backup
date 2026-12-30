@@ -30,18 +30,10 @@ Status: draft
 3. **Wildcards in the source paths of `dfs ingest` on Windows.** The Windows shells do not expand
    `*` and `?` for a program. `dfs ingest C:\notes\* /notes` therefore imports nothing. On Linux,
    the shell expands them. The matching itself exists in `crates/cli/src/ignore_rules.rs`.
-4. **An exit code for skipped files.** `dfs ingest` ends with exit code 0 even if it skipped source
-   files, or all of them. REQ-INGEST-004 (`must`) demands that a script can tell this apart from
-   complete success.
-5. **The affected files after a refused verification.** `dfs db-restore --verify` reads the data
-   and then reports only the number of affected files. `dfs db-check-backup` cannot list them
-   either, because its answer is still "unknown". REQ-MAINTENANCE-009 demands their names.
-6. **A clear message for a repository of a newer version.** A read-only command currently says that
-   the repository needs a migration, although it is newer than the software.
 
 ### The promise between versions
 
-7. The first release makes this promise, and every later release keeps it:
+4. The first release makes this promise, and every later release keeps it:
    - Every version of a major release opens the repositories of all earlier versions of the same
      major release.
    - The next major release opens the repositories of the previous one directly or migrates them.
@@ -59,19 +51,19 @@ Status: draft
 
 ### To finish
 
-8. **The version number.** The release is 7.0.0. The predecessor is at 6.2.0, and its repositories
-   can be migrated, so the promise of point 7 already holds for the step from 6 to 7.
-9. **The feature comparison.** Every row of
+5. **The version number.** The release is 7.0.0. The predecessor is at 6.2.0, and its repositories
+   can be migrated, so the promise of point 4 already holds for the step from 6 to 7.
+6. **The feature comparison.** Every row of
    [`../migration/feature-comparison.md`](../migration/feature-comparison.md) needs a deliberate
    state. The rows that this document moves to "Later" or "Not planned" are updated accordingly.
-10. **The README.** It drops "Alpha" and states the promise of point 7.
-11. **The merge.** The branch `goals` contains the crash-safety work and goes to `rust`.
+7. **The README.** It drops "Alpha" and states the promise of point 4.
+8. **The merge.** The branch `goals` contains the crash-safety work and goes to `rust`.
 
 ### To verify before the release
 
-12. The full test suite passes on Linux and on a real Windows machine with WinFSP.
-13. A new user can follow the manual from the downloaded files alone, on Linux and on Windows.
-14. A real repository of the predecessor is migrated, checked with `dfs check`, and used for some
+9. The full test suite passes on Linux and on a real Windows machine with WinFSP.
+10. A new user can follow the manual from the downloaded files alone, on Linux and on Windows.
+11. A real repository of the predecessor is migrated, checked with `dfs check`, and used for some
     time.
 
 ## Later

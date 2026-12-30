@@ -53,15 +53,20 @@ fn try_run(
     Ok((lines.join("\n"), valid))
 }
 
-/// The lines for an invalid backup: the count, then up to [`LISTED_PATHS`] paths.
+/// The lines for an invalid backup: the count, then the paths as in [`path_lines`].
 fn affected_lines(live_paths: &[String]) -> Vec<String> {
     let mut lines = vec![format!("invalid: {} file(s) affected", live_paths.len())];
-    lines.extend(
-        live_paths
-            .iter()
-            .take(LISTED_PATHS)
-            .map(|path| format!("  {path}")),
-    );
+    lines.extend(path_lines(live_paths));
+    lines
+}
+
+/// One line for each of the first [`LISTED_PATHS`] paths, then the number of the others, if any.
+pub(crate) fn path_lines(live_paths: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = live_paths
+        .iter()
+        .take(LISTED_PATHS)
+        .map(|path| format!("  {path}"))
+        .collect();
     if live_paths.len() > LISTED_PATHS {
         lines.push(format!("  and {} more", live_paths.len() - LISTED_PATHS));
     }

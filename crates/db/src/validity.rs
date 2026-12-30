@@ -115,6 +115,7 @@ pub fn check_backup(repo_root: &Path, backup_path: &Path) -> Result<BackupCheck,
     let conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| invalid_backup())?;
     read_settings(&conn).map_err(|_| invalid_backup())?;
+    crate::ensure_schema_not_newer(&conn, backup_path)?;
     let live = LiveState::open(repo_root);
     let (mut check, record) = check_against_record_of(&conn, repo_root, live.as_ref())?;
     if let Validity::Unknown(reason) = &check.validity {
@@ -610,11 +611,11 @@ mod tests {
         let err = crate::restore_metadata(&repo_root, &backup, &options(0), None).unwrap_err();
         assert!(
             matches!(
-                err,
+                &err,
                 crate::Error::BackupInvalid {
-                    affected_files: 1,
+                    live_paths,
                     verification: Verification::NotNeeded
-                }
+                } if *live_paths == ["/a.txt"]
             ),
             "{err:?}"
         );
@@ -760,9 +761,9 @@ mod tests {
                 .unwrap_err();
         assert!(
             matches!(
-                err,
+                &err,
                 crate::Error::BackupInvalid {
-                    affected_files: 1,
+                    live_paths,
                     verification: Verification::Done {
                         reason: UnknownReason::OtherRecord,
                         chunks: 1,
@@ -770,7 +771,7 @@ mod tests {
                         mismatches: 1,
                         unreadable: 0
                     }
-                }
+                } if *live_paths == ["/a.txt"]
             ),
             "{err:?}"
         );
@@ -831,9 +832,9 @@ mod tests {
                 .unwrap_err();
         assert!(
             matches!(
-                err,
+                &err,
                 crate::Error::BackupInvalid {
-                    affected_files: 1,
+                    live_paths,
                     verification: Verification::Done {
                         reason: UnknownReason::OtherRecord,
                         chunks: 1,
@@ -841,7 +842,7 @@ mod tests {
                         mismatches: 0,
                         unreadable: 1
                     }
-                }
+                } if *live_paths == ["/a.txt"]
             ),
             "{err:?}"
         );

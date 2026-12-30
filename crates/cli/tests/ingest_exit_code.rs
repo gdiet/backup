@@ -1,0 +1,74 @@
+//! End-to-end check of REQ-INGEST-004: a caller can tell from the exit code alone whether an
+//! ingest imported everything, skipped some source files, or failed.
+
+use std::path::Path;
+use std::process::Command;
+
+fn dfs(args: &[&str]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_dfs"))
+        .args(args)
+        .output()
+        .expect("dfs starts");
+    let text = [output.stdout, output.stderr].concat();
+    (
+        output.status.code().expect("dfs exits on its own"),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+fn new_repo(dir: &Path) -> String {
+    let repo = dir.join("repo").to_str().unwrap().to_string();
+    let (code, text) = dfs(&["create-repo", "--repository", &repo]);
+    assert_eq!(code, 0, "{text}");
+    std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+    repo
+}
+
+#[test]
+fn an_ingest_that_imports_everything_exits_with_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = new_repo(dir.path());
+    let source = dir.path().join("a.txt");
+    let (code, text) = dfs(&[
+        "ingest",
+        "--repository",
+        &repo,
+        source.to_str().unwrap(),
+        "/",
+    ]);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn an_ingest_that_skips_a_source_exits_with_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = new_repo(dir.path());
+    let source = dir.path().join("a.txt");
+    let missing = dir.path().join("missing.txt");
+    let (code, text) = dfs(&[
+        "ingest",
+        "--repository",
+        &repo,
+        missing.to_str().unwrap(),
+        source.to_str().unwrap(),
+        "/",
+    ]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("imported 1 file(s) into /"), "{text}");
+    assert!(text.contains("missing.txt"), "{text}");
+}
+
+#[test]
+fn an_ingest_that_fails_exits_with_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = new_repo(dir.path());
+    let source = dir.path().join("a.txt");
+    let (code, text) = dfs(&[
+        "ingest",
+        "--repository",
+        &repo,
+        source.to_str().unwrap(),
+        "/no-such-directory",
+    ]);
+    assert_eq!(code, 1, "{text}");
+}

@@ -94,6 +94,9 @@ pub enum Error {
     /// permission), unlike [`open_repository`], which always migrates automatically
     /// (DESIGN-METADATA-005).
     SchemaNeedsMigration(PathBuf),
+    /// The metadata of the repository or metadata backup at this path has a schema that only a
+    /// later version of this code knows.
+    SchemaTooNew(PathBuf),
     /// [`open_repository_read_only_with_medium_assertion`] was asked to assert
     /// `--assume-read-only-medium`, but the plain, unasserted read-only open succeeded anyway -
     /// the assertion was unnecessary here, and is refused rather than silently indulged
@@ -143,7 +146,8 @@ pub enum Error {
     /// [`restore_metadata`] refused a backup in which more live files reference overwritten data
     /// than [`RestoreOptions::max_affected_files`] allows (DESIGN-MAINTENANCE-006).
     BackupInvalid {
-        affected_files: usize,
+        /// The affected live files, by their paths in the backup, sorted.
+        live_paths: Vec<String>,
         /// [`Verification::Done`] if the answer came from a verification, which a second restore
         /// repeats. Otherwise [`Verification::NotNeeded`].
         verification: Verification,
@@ -255,6 +259,13 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
+            Error::SchemaTooNew(path) => {
+                write!(
+                    f,
+                    "{} was written by a newer version of dfs - use that version or a later one",
+                    path.display()
+                )
+            }
             Error::AssumedReadOnlyMediumWasUnnecessary(path) => {
                 write!(
                     f,
@@ -298,22 +309,24 @@ impl std::fmt::Display for Error {
                 write!(f, "the validity of the backup is unknown: {reason}")
             }
             Error::BackupInvalid {
-                affected_files,
+                live_paths,
                 verification: Verification::NotNeeded | Verification::Needed { .. },
             } => write!(
                 f,
-                "the backup is invalid: {affected_files} file(s) reference data that was \
-                 overwritten since the backup was taken"
+                "the backup is invalid: {} file(s) reference data that was overwritten since the \
+                 backup was taken",
+                live_paths.len()
             ),
             // A verification cannot tell overwritten data from damaged data, and it also counts
             // chunks it could not read (DESIGN-MAINTENANCE-008).
             Error::BackupInvalid {
-                affected_files,
+                live_paths,
                 verification: Verification::Done { .. },
             } => write!(
                 f,
-                "the backup is invalid: {affected_files} file(s) reference data that does not \
-                 match its hash or could not be read"
+                "the backup is invalid: {} file(s) reference data that does not match its hash or \
+                 could not be read",
+                live_paths.len()
             ),
             Error::PathNotUtf8(path) => {
                 write!(f, "{} is not valid UTF-8", path.display())
@@ -1791,6 +1804,7 @@ pub fn open_repository(repo_root: &Path) -> Result<Repository, Error> {
 
     let db_path = repo_root.join(META_DIR).join(META_DB_FILE);
     let mut conn = Connection::open(&db_path)?;
+    ensure_schema_not_newer(&conn, repo_root)?;
     connection::configure_write_connection(&conn)?;
     migrations::migrations().to_latest(&mut conn)?;
     // Its free space would include the old data that the migration has not registered yet
@@ -1910,6 +1924,7 @@ pub fn open_repository_read_only_with_medium_assertion(
 fn finish_read_only_open(repo_root: &Path, conn: Connection) -> Result<Repository, Error> {
     connection::configure_read_only_connection(&conn)?;
 
+    ensure_schema_not_newer(&conn, repo_root)?;
     if migrations::migrations().pending_migrations(&conn)? != 0 {
         return Err(Error::SchemaNeedsMigration(repo_root.to_path_buf()));
     }
@@ -2006,6 +2021,15 @@ fn database_size_bytes(conn: &Connection) -> Result<u64, Error> {
     Ok((page_count * page_size) as u64)
 }
 
+/// Refuses metadata whose schema is newer than the one this code knows. `path` names the
+/// repository or the backup in the error.
+fn ensure_schema_not_newer(conn: &Connection, path: &Path) -> Result<(), Error> {
+    if migrations::migrations().pending_migrations(conn)? < 0 {
+        return Err(Error::SchemaTooNew(path.to_path_buf()));
+    }
+    Ok(())
+}
+
 /// Reads back the single `repository_settings` row - shared by [`open_repository`] and
 /// [`open_repository_read_only`], which differ only in how `conn` itself was opened.
 fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
@@ -2066,6 +2090,7 @@ pub fn restore_metadata(
     let backup_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     read_settings(&backup_conn).map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
+    ensure_schema_not_newer(&backup_conn, backup_path)?;
     let restored_session_open = session::is_open(&backup_conn)
         .map_err(|_| Error::InvalidBackup(backup_path.to_path_buf()))?;
     drop(backup_conn);
@@ -2191,7 +2216,7 @@ fn prepare_restore_copy(
     {
         if live_paths.len() > options.max_affected_files {
             return Err(Error::BackupInvalid {
-                affected_files: live_paths.len(),
+                live_paths: live_paths.clone(),
                 verification,
             });
         }
@@ -2693,6 +2718,60 @@ mod tests {
             matches!(err, Error::SchemaNeedsMigration(_)),
             "expected SchemaNeedsMigration, got: {err:?}"
         );
+    }
+
+    /// Makes the database at `path` look as if a later version of this code had written it.
+    fn raise_schema_version(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "user_version", version + 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn opening_a_repository_of_a_newer_version_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).expect("init must succeed");
+        raise_schema_version(&repo_root.join(META_DIR).join(META_DB_FILE));
+
+        for result in [
+            open_repository(&repo_root),
+            open_repository_read_only(&repo_root),
+            open_repository_read_only_immutable(&repo_root),
+        ] {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("written by a newer version of dfs"),
+                "got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backup_of_a_newer_version_is_neither_checked_nor_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        init_repository(&repo_root, settings()).expect("init must succeed");
+        let backup = dir.path().join("backup.sqlite3");
+        open_repository(&repo_root)
+            .unwrap()
+            .backup_metadata(&backup)
+            .unwrap();
+        raise_schema_version(&backup);
+
+        let checked = check_backup(&repo_root, &backup).unwrap_err();
+        let restored = restore_metadata(&repo_root, &backup, &restore_options(), None).unwrap_err();
+        for message in [checked.to_string(), restored.to_string()] {
+            assert!(
+                message.contains("written by a newer version of dfs")
+                    && message.contains("backup.sqlite3"),
+                "got: {message}"
+            );
+        }
+        open_repository(&repo_root).expect("the live metadata must be untouched");
     }
 
     #[test]

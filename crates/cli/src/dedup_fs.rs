@@ -211,6 +211,7 @@ fn to_errno(err: db::Error) -> Errno {
         // temporary migration tool (DESIGN-MIGRATION-004), never called from the mount.
         | db::Error::NoDataDirectory(_)
         | db::Error::SchemaNeedsMigration(_)
+        | db::Error::SchemaTooNew(_)
         | db::Error::AssumedReadOnlyMediumWasUnnecessary(_)
         | db::Error::Poisoned
         // A content id comes from the entry that names it, never from the caller.

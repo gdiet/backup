@@ -222,7 +222,7 @@ fn try_run(
     ram_budget_gross_bytes: u64,
     stop: &Arc<AtomicBool>,
     write_lock: &crate::interrupt::LockSlot,
-) -> Result<String, String> {
+) -> Result<Imported, String> {
     let repo = match db::open_repository(repo_path) {
         Ok(repo) => repo,
         Err(db::Error::NoRepositoryHere(_)) if default_path_used => {
@@ -320,6 +320,7 @@ fn try_run(
     // returns, also on an error.
     let ingested = ingest_all(ctx, sources, target, reference, force_reference);
     let interrupted = matches!(&ingested, Ok(ingested) if ingested.interrupted);
+    let skipped = matches!(&ingested, Ok(ingested) if ingested.skipped);
     let result = session_sync::finish_session(
         ingested.map(|ingested| ingested.message),
         committer.finish(),
@@ -342,8 +343,20 @@ fn try_run(
         let (Ok(message) | Err(message)) = result;
         return Err(format!("{INTERRUPTED}\n{message}"));
     }
-    result
+    result.map(|message| Imported { message, skipped })
 }
+
+/// A run that did not fail.
+#[derive(Debug)]
+struct Imported {
+    message: String,
+    /// Whether the run skipped a source item with a warning (REQ-INGEST-004).
+    skipped: bool,
+}
+
+/// The exit code of a run that imported what it could and skipped at least one source item.
+// Not 2, which clap uses for a wrong command line.
+const SKIPPED_EXIT_CODE: i32 = 3;
 
 const INTERRUPTED: &str = "interrupted: files not yet imported were skipped";
 
@@ -372,6 +385,8 @@ fn not_imported_report(repo: &db::Repository) -> Option<String> {
 #[derive(Debug)]
 struct Ingested {
     message: String,
+    /// Whether at least one source item was skipped with a warning.
+    skipped: bool,
     /// Whether the stop flag made the run skip an item it would otherwise have imported.
     interrupted: bool,
 }
@@ -455,6 +470,7 @@ fn ingest_all(
     }
     Ok(Ingested {
         message,
+        skipped: !outcome.warnings.is_empty(),
         interrupted: outcome.interrupted,
     })
 }
@@ -955,7 +971,12 @@ pub fn run(
         &interrupt.stop,
         &interrupt.write_lock,
     ) {
-        Ok(message) => println!("{message}"),
+        Ok(imported) => {
+            println!("{}", imported.message);
+            if imported.skipped {
+                std::process::exit(SKIPPED_EXIT_CODE);
+            }
+        }
         Err(message) => {
             eprintln!("{message}");
             let code = if message.starts_with(INTERRUPTED) {
@@ -1124,7 +1145,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed - the target path is creatable");
+        .expect("must succeed - the target path is creatable")
+        .message;
         assert!(message.contains("imported"));
 
         let repo = db::open_repository(&repo_root).unwrap();
@@ -1262,7 +1284,8 @@ mod tests {
             &stop,
             &Mutex::new(None),
         )
-        .expect("a stop that skipped nothing is no interruption");
+        .expect("a stop that skipped nothing is no interruption")
+        .message;
 
         assert!(message.starts_with("imported 0 file(s)"), "got: {message}");
     }
@@ -1476,7 +1499,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed");
+        .expect("must succeed")
+        .message;
 
         assert!(
             message.starts_with("the last write session did not end regularly; recovery check:"),
@@ -1509,7 +1533,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed");
+        .expect("must succeed")
+        .message;
         assert!(message.contains("imported 1 file"));
 
         let repo = db::open_repository_read_only(&repo_root).unwrap();
@@ -1552,7 +1577,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed");
+        .expect("must succeed")
+        .message;
         assert!(message.contains("imported 2 file"));
 
         let repo = db::open_repository_read_only(&repo_root).unwrap();
@@ -1596,7 +1622,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed");
+        .expect("must succeed")
+        .message;
         assert!(message.contains("imported 50 file"), "got: {message}");
 
         let repo = db::open_repository_read_only(&repo_root).unwrap();
@@ -1738,7 +1765,8 @@ mod tests {
             &no_stop(),
             &Mutex::new(None),
         )
-        .expect("must succeed overall - only one item was unreadable");
+        .expect("must succeed overall - only one item was unreadable")
+        .message;
         assert!(message.contains("imported 1 file"));
         assert!(message.contains("1 warning"));
 

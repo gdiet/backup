@@ -36,10 +36,22 @@ Importing the same content again costs almost no additional space. `--reference`
 earlier ingest of the same sources. Files with the same name, size and modification time are then
 linked to the existing content without being read again.
 
-A source file that cannot be read is skipped with a warning, and the import continues. If data
-cannot be written to the repository, the import stops. If the storage device fails to confirm that
-written data is stored, the import stops as well, and the command lists the files whose import was
-not yet confirmed as not imported. Files imported before that stay in the repository.
+A source file that cannot be read is skipped with a warning, and the import continues. The same
+holds for an entry that is neither a file nor a directory, such as a symbolic link. The exit code
+tells a script how the import ended:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | everything was imported |
+| 1 | the import failed, and the error message tells why |
+| 2 | the command line is wrong, and nothing was imported |
+| 3 | the import ended regularly, but skipped at least one entry with a warning |
+| 130 | Ctrl+C stopped the import |
+
+If data cannot be written to the repository, the import stops. If the storage device fails to
+confirm that written data is stored, the import stops as well, and the command lists the files
+whose import was not yet confirmed as not imported. Files imported before that stay in the
+repository.
 
 Ctrl+C stops an import cleanly. A file whose import has not finished is not imported. Every file
 imported before stays, and the command ends with exit code 130, on Windows as well. The command
@@ -245,10 +257,11 @@ compares restored files with their hashes.
 - A valid backup is restored.
 - An invalid backup in which only deleted files are affected is restored. The overwritten data is
   marked as damaged and is never reused.
-- Any other invalid backup is refused by default. With `--max-affected-files N`, a backup that
-  affects at most N files is restored. Each affected file is replaced by an empty placeholder with
-  the same name and modification time, and the original is kept as a deleted entry.
-  `dfs damage-events` lists them as findings of the restore check.
+- Any other invalid backup is refused by default. The error message lists up to 20 of the affected
+  files. With `--max-affected-files N`, a backup that affects at most N files is restored. Each
+  affected file is replaced by an empty placeholder with the same name and modification time, and
+  the original is kept as a deleted entry. `dfs damage-events` lists them as findings of the
+  restore check.
 - A backup with the answer `unknown` is refused. With `--verify`, the restore reads the data that
   the backup needs and compares it with its hashes. This turns the answer into `valid` or
   `invalid`, and an invalid backup is handled as above. Data that cannot be read counts as

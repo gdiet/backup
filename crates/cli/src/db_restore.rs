@@ -213,14 +213,21 @@ fn verified_lines(chunks: u64, bytes: u64, mismatches: u64, unreadable: u64) -> 
     lines
 }
 
+/// The affected files of a refused backup, as a continuation of the error message.
+fn affected_list(live_paths: &[String]) -> String {
+    format!(
+        ":\n{}",
+        crate::db_check_backup::path_lines(live_paths).join("\n")
+    )
+}
+
 /// The message of a restore that failed, with the option that gets past a refusal.
 fn refusal(err: &db::Error) -> String {
     match err {
-        // A verification found the affected files, and db-check-backup does not verify, so it
-        // cannot list them. The counts come first, so that a read error is seen before the advice
-        // to accept placeholders.
+        // The counts come before the advice to accept placeholders, so that a read error is seen
+        // first.
         db::Error::BackupInvalid {
-            affected_files,
+            live_paths,
             verification:
                 db::Verification::Done {
                     chunks,
@@ -230,15 +237,19 @@ fn refusal(err: &db::Error) -> String {
                     ..
                 },
         } => format!(
-            "error: {err}{}\nPass --max-affected-files {affected_files} to restore it with these \
-             files replaced by empty placeholders.\nThe verification is not kept; a restore with \
+            "error: {err}{}{}\nPass --max-affected-files {} to restore it with these files \
+             replaced by empty placeholders.\nThe verification is not kept; a restore with \
              a higher --max-affected-files reads the data again. Give the acceptable maximum \
              together with --verify.",
-            verified_lines(*chunks, *bytes, *mismatches, *unreadable)
+            affected_list(live_paths),
+            verified_lines(*chunks, *bytes, *mismatches, *unreadable),
+            live_paths.len()
         ),
-        db::Error::BackupInvalid { affected_files, .. } => format!(
-            "error: {err}\nPass --max-affected-files {affected_files} to restore it with these \
-             files replaced by empty placeholders; dfs db-check-backup lists them."
+        db::Error::BackupInvalid { live_paths, .. } => format!(
+            "error: {err}{}\nPass --max-affected-files {} to restore it with these files replaced \
+             by empty placeholders.",
+            affected_list(live_paths),
+            live_paths.len()
         ),
         db::Error::BackupValidityUnknown { chunks, bytes, .. } => format!(
             "error: {err}\nPass --verify to read {chunks} chunk(s), {} and compare them with \
@@ -363,8 +374,8 @@ mod tests {
         assert_eq!(
             message,
             "error: the backup is invalid: 1 file(s) reference data that was overwritten since \
-             the backup was taken\nPass --max-affected-files 1 to restore it with these files \
-             replaced by empty placeholders; dfs db-check-backup lists them."
+             the backup was taken:\n  /a.txt\nPass --max-affected-files 1 to restore it with \
+             these files replaced by empty placeholders."
         );
     }
 
@@ -511,7 +522,7 @@ mod tests {
         assert!(
             message.starts_with(
                 "error: the backup is invalid: 1 file(s) reference data that does not match its \
-                 hash or could not be read\n"
+                 hash or could not be read:\n  /a.txt\nverified 1 chunk(s), "
             ),
             "got: {message}"
         );
@@ -562,7 +573,7 @@ mod tests {
     #[test]
     fn a_refusal_after_a_read_error_names_it_before_the_maximum() {
         let err = db::Error::BackupInvalid {
-            affected_files: 1,
+            live_paths: vec!["/a.txt".to_string()],
             verification: db::Verification::Done {
                 reason: db::UnknownReason::OtherRecord,
                 chunks: 1,
