@@ -33,7 +33,11 @@ They are listed under "Later" and "Not planned", and per feature in
    - It lists the affected files.
    - It records the damage it finds in the repository, so that damaged data is never reused
      (REQ-INTEGRITY-004). It therefore holds the write lock and does not run next to a read-write
-     mount.
+     mount. On a repository that cannot be written to, it runs without recording anything.
+   - It reports files whose earlier damage no longer exists.
+   - `--metadata-only` checks only the metadata database.
+
+   The design is in [`design/integrity-check.md`](design/integrity-check.md).
 
    If the larger scope turns out to be expensive, the release ships the minimum.
 2. **A release build** (DESIGN-CLI-008 in [`design/distribution.md`](design/distribution.md)). One
@@ -70,7 +74,7 @@ They are listed under "Later" and "Not planned", and per feature in
    [`../migration/feature-comparison.md`](../migration/feature-comparison.md) has a confirmed state.
    The rows of points 1, 3 and 4 become `implemented`.
 8. **The README.** It drops "Alpha" and states the promise of point 5.
-9. **The merge.** The branch `goals` contains the crash-safety work and goes to `rust`.
+9. **The merge.** The crash-safety work is on `rust`. This point is done.
 
 ### To verify before the release
 

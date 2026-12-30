@@ -6,18 +6,27 @@ Importance: must
 
 Content can be verified on demand, scoped to the whole repository or a specific path, at either of
 two depths: a quick check that stored data exists and has the recorded length, or a thorough check
-that also re-reads and re-hashes the content to confirm it still matches. Either depth reports
-missing/short data, length mismatches, and hash mismatches as distinct problem categories, with a
-result usable at the file level. Cost scaling with respect to deduplication is covered separately
+that also re-reads and re-hashes the content to confirm it still matches. Missing or short data,
+data that cannot be read, length mismatches, and hash mismatches are reported as distinct problem
+categories, as far as the depth can find them, with a result usable at the file level. A thorough
+check also reports files whose data was found damaged before and is intact again.
+
+A check of the whole repository includes the metadata store itself. The metadata store can also be
+checked alone. Verification also works on a repository that cannot be written to. Its findings are
+then reported, but not recorded.
+
+Cost scaling with respect to deduplication is covered separately
 by REQ-PERFORMANCE-001 in
 [`non-functional/performance.md`](../non-functional/performance.md).
 
 Rationale: a backup system's core promise is that stored data is still what it claims to be - that
 needs a way to actually check it, not just assume it. A thorough, hash-verifying check reads every
 byte back from disk, which can take a long time over a large repository. That cost should be chosen
-deliberately, not paid every time just to confirm data physically exists. Making thoroughness a
-depth on one capability keeps "is my data OK" a single question with an adjustable confidence
-level, rather than two separately named tools whose difference needs explaining.
+deliberately, not paid every time just to confirm data physically exists. The stored data is only
+usable through the metadata, so a check that leaves the metadata out would answer only half of the
+question. Checking the metadata alone takes a small part of the time. Making thoroughness a depth on
+one capability keeps "is my data OK" a single question with an adjustable confidence level, rather
+than two separately named tools whose difference needs explaining.
 
 ### REQ-INTEGRITY-002: Remediate files affected by missing data
 Status: agreed
@@ -74,6 +83,9 @@ reuse until a check finds it.
 
 Data that the verification of REQ-INTEGRITY-001 found damaged stays readable. The files that
 reference it stay in the tree as they are, unless the user remediates them.
+
+If a later verification reads the data and finds it intact, it no longer counts as damaged. For
+example, a missing data file was added again, or a faulty cable was replaced.
 
 Rationale: deduplication links new content to data that is already stored, without reading that
 data again. A damaged chunk that stays available for deduplication would silently damage every

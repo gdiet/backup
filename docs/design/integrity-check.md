@@ -1,0 +1,180 @@
+# Integrity Check
+
+Design of `dfs check`, the verification of REQ-INTEGRITY-001 in
+[`../../requirements/functional/integrity.md`](../../requirements/functional/integrity.md), with the
+cost bound of REQ-PERFORMANCE-001 in
+[`../../requirements/non-functional/performance.md`](../../requirements/non-functional/performance.md).
+
+The command answers one question: is the stored data still what it was when it was stored? It names
+the files for which the answer is no. It also makes sure that damaged data is not reused
+(REQ-INTEGRITY-004), and it tells when earlier damage no longer exists.
+
+It does not repair anything, and it does not change or remove files. Replacing affected files by
+placeholders in bulk is a separate feature (REQ-INTEGRITY-002).
+
+```
+$ dfs check --repository repo /backups/2026
+checking: 41.2 GiB of 380.5 GiB, about 55 min left
+checked 380.5 GiB in 402113 chunk(s)
+2 damaged file(s), 1 of them found now:
+missing data   /backups/2026/12-01/photos/a.jpg
+wrong data     /backups/2026/12-01/photos/b.jpg (known before)
+1 file(s) no longer damaged:
+/backups/2026/11-01/photos/c.jpg
+```
+
+## DESIGN-INTEGRITY-005: One command with a scope and two depths
+Status: decided
+
+**Scope.** `dfs check` checks the whole repository. `dfs check PATH` checks one file, or all files
+below a directory. A path names files that are not deleted.
+
+The whole repository means every stored chunk. That includes the data of deleted files, which can
+still be restored. It also includes chunks that no file uses, because deduplication can link new
+files to them.
+
+**Depth.** By default, the command reads all data in scope and compares it with its hashes.
+`--quick` reads no data. It only looks at the data files, and finds data that is missing or cut off.
+
+**Metadata first.** A check of the whole repository begins with the metadata database. By default it
+runs SQLite's `PRAGMA integrity_check`, which checks the structure of the database and compares
+every index with its table. With `--quick` it runs `PRAGMA quick_check`, which leaves out that
+comparison. If the check finds an error, the command stops and points to `dfs db-restore`. It does
+not write into a damaged database. A check of a path leaves this step out, because it would dominate
+the time for a single file.
+
+On a test database of 443 MB, `integrity_check` took 3.6 s and `quick_check` 0.15 s, both from
+memory. On a hard disk, comparing the indexes reads the database in random order. Before the
+release, this is measured. If it makes up a large part of the time of a whole check, `quick_check`
+becomes the only check of the metadata there, and `integrity_check` stays with `--metadata-only`.
+
+**Metadata only.** `dfs check --metadata-only` does this first step and nothing else. It is useful
+before a metadata backup, and after trouble with the storage device. It only reads, takes no lock
+and records nothing, so it also runs next to an ingest or a mount. It cannot be combined with a
+path. Its report says that the stored data was not checked.
+
+**Every chunk once.** The command collects the distinct chunks in scope and reads each of them once,
+in the order of their position in the store. The reads are then mostly sequential, which matters on
+a hard disk. The memory it needs does not grow with the size of the repository.
+
+**Kinds of damage.** A file can have more than one of them, and the report names each:
+
+| Kind | Meaning |
+|---|---|
+| missing data | a data file does not exist or is too short |
+| unreadable data | the storage device reports an error for the data |
+| wrong length | the recorded lengths contradict each other |
+| wrong data | the data does not match its hash |
+
+**Exit codes.** They let a script tell the results apart:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | no damage in what was checked |
+| 1 | the check could not be done |
+| 2 | wrong command line |
+| 3 | the check ended regularly, and there is damage in what was checked, found now or before |
+| 130 | Ctrl+C stopped the check |
+
+**Progress.** About every 10 seconds, the command prints the amount that is done, the total, and an
+estimate of the remaining time to the standard error output. The report goes to the standard output.
+
+## DESIGN-INTEGRITY-006: The check holds the write lock and records what it finds
+Status: decided
+
+The command holds the write lock from beginning to end, except with `--metadata-only`. No ingest, no
+read-write mount and no reclaim run at the same time, so data in scope cannot change or be
+overwritten during the check.
+
+**Recording.** Damaged chunks and the contents that use them are marked (DESIGN-INTEGRITY-001 in
+[`damaged-data.md`](damaged-data.md)), and each finding is added to the damage events
+(DESIGN-INTEGRITY-002). The files stay in the tree. The command records its findings every few
+seconds while it runs, so an abrupt end loses little.
+
+**Ctrl+C.** The first Ctrl+C ends the check after the current chunk. The command then records its
+findings and prints the report for the part that is done. The second one ends it at once.
+
+**A recovery check that is due runs first.** After an abrupt end of a write session, the recovery
+check replaces files with damaged recent data by placeholders (DESIGN-DURABILITY-005 in
+[`durable-group-commit.md`](durable-group-commit.md)). It skips data that is already marked. If
+`dfs check` marked such data first, these files would never be replaced. The command therefore runs
+a due recovery check before its own, and prints its report too.
+
+**A store that is not there is not damage.** If the directory `data/` does not exist or cannot be
+listed, the command fails and records nothing. After a read error, it looks at `data/` again before
+it goes on. A device that was unplugged therefore ends the check, and does not turn everything that
+is left into damage.
+
+### Read-only media
+
+If the command has no write access to the repository, it checks it all the same, but records
+nothing. It takes no lock. The report is the same, and begins with a line that says that findings
+are not recorded. A recovery check that is due does not run, and the command prints a warning
+instead.
+
+A lock that another process holds is a different case. The command then refuses to run, like every
+other command that needs the lock.
+
+SQLite usually cannot open the database on a read-only medium without the option
+`--assume-read-only-medium` (DESIGN-METADATA-013 in [`metadata-storage.md`](metadata-storage.md)).
+The option works as in the other reading commands: it is needed in the same case, the error message
+names it, and it is refused where it is unnecessary.
+
+A missing permission leads to the same mode as a read-only medium. Another process with more rights
+can then write during the check and purge a chunk that is about to be read. The report can name
+damage in this case that does not exist. Nothing wrong is recorded, and a second run settles it.
+
+### Possible extension: checking without the lock
+
+A check of 1 TB at 100 MB/s takes almost three hours, during which no backup can run. The command
+could read without the lock, and take it only for moments to record findings. Then:
+
+- It works on the chunks that exist when it begins. Chunks that are added later are not checked.
+- A chunk can be purged and its space reused while the check runs, which looks like damage. Every
+  finding therefore has to be confirmed under the lock: the chunk still exists with the same
+  extents, and its data is still damaged when read again.
+- If another process holds the lock, the findings have to wait, or are reported without being
+  recorded.
+- Reading next to a write session slows both down on a hard disk.
+
+This changes nothing in the scope, the depths, the report or the exit codes. It can be added later
+without breaking scripts. The first version uses the lock, because that is simpler and easier to
+get right.
+
+## DESIGN-INTEGRITY-007: Damage that no longer exists is reported and its mark is removed
+Status: decided
+
+A mark can become wrong. A data file was missing because a copy was incomplete, and it has been
+added since. Or a cable caused read errors. Without a way back, such data would stay marked forever.
+
+A check that reads the data therefore reads marked chunks as well, and compares them with their
+original hash, which the mark keeps. If a chunk is intact, its mark is removed. If all chunks of a
+content are intact, the mark of the content is removed too. The files that use it are reported as
+"no longer damaged", and the damage events get an entry that says so. `--quick` never removes a
+mark, because it does not see whether the data is right. It lists files that are already marked as
+damaged.
+
+A chunk outside the scope is not read. A content that uses it keeps its mark until a check covers
+all of its chunks.
+
+**The same data was stored again in the meantime.** Deduplication ignores marked data, so a later
+ingest of the same file stored an intact second copy. Only one unmarked row can exist for the same
+length and hash. The mark then stays. This does no harm, because it only keeps the data from being
+reused, and the other copy takes that role. The file counts as intact, and "no longer damaged" is
+reported and recorded once, which the damage events show.
+
+**Placeholders stay.** If the recovery check had replaced a file by a placeholder, the original is a
+deleted entry. The report names it as no longer damaged, and the user can restore it. The command
+does not do that by itself, because the placeholder may have been replaced by a newer version.
+
+## Alternatives considered and rejected
+
+- **Two commands for the two depths.** Both answer the same question, and the difference would need
+  an explanation (REQ-INTEGRITY-001).
+- **`--quick` as the default.** It does not notice changed data. A user who runs a check without
+  options and reads "no damage" relies on more than that.
+- **Marking only after a second confirming run.** The damage could spread through deduplication in
+  the meantime. A wrong mark costs some storage space at most, and DESIGN-INTEGRITY-007 removes it.
+- **Not marking unreadable data.** New files could then be linked to data that cannot be read.
+- **A separate command for the metadata.** "Is my repository in order" stays one question with one
+  command, and the option narrows it down.
