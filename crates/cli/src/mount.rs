@@ -7,7 +7,7 @@
 //! `default_path_used`.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::dedup_fs::{DedupFs, Tuning};
@@ -56,6 +56,12 @@ fn try_run(
     tuning: Tuning,
     debug_log: Option<&Path>,
 ) -> Result<(), String> {
+    // libfuse changes the working directory to `/` when the mount starts. Data files, the
+    // overwrite record, the lock file and spill files are opened by path after that, so a relative
+    // path would point to a different place by then.
+    let repo_path = &absolute_path(repo_path)?;
+    let spill_dir = spill_dir.map(absolute_path).transpose()?;
+    let spill_dir = spill_dir.as_deref();
     let zero_fill_report = tuning.zero_fill_report.clone();
     // DESIGN-METADATA-013's assertion only exists to let a read-only open succeed on storage no
     // writer could reach anyway - a read-write mount already holds the repository-wide write lock
@@ -280,6 +286,12 @@ fn try_run(
     // `docs/design/byte-store.md`). A successful mount has no message of its own.
     crate::session_sync::finish_session(mount_result.map(|()| String::new()), committer.finish())
         .map(|_| ())
+}
+
+/// `path`, resolved against the current working directory if it is relative.
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path)
+        .map_err(|err| format!("error: cannot resolve the path {}: {err}", path.display()))
 }
 
 /// The REQ-OPERABILITY-009 warnings for the potentially dangerous options this mount was given, as
