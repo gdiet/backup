@@ -47,15 +47,44 @@ code tells a script how the import ended:
 | 3 | the import ended regularly, but skipped at least one entry with a warning |
 | 130 | Ctrl+C stopped the import |
 
-Symbolic links and Windows junctions are not imported. The command lists the ones it finds inside a
-source, and they do not change the exit code. If a source itself is a link, it counts as skipped. A
-hard link is imported like any other file. To exclude a link with a `.backupignore` file, write the
-rule without a trailing `/`.
+#### Links and junctions
+
+An import follows symbolic links and Windows junctions. A linked directory or file is stored under
+the name of the link, like an ordinary one. If you moved `Documents\Photos` to another disk and left
+a junction in its place, the photos are in the backup. A restore creates an ordinary directory
+there, not a junction. Content that can be reached on several ways appears in each place, but
+deduplication stores its data only once. To leave out a link, exclude it with a `.backupignore` file
+like a file or directory of that name.
+
+If a link leads to nothing, for example because the other disk is not connected, it counts as
+skipped. The warning names the target, and the exit code is 3.
+
+Two kinds of links inside a source are not followed. The command lists them as "not followed", and
+they do not change the exit code:
+
+- **Loops**: a link to a directory that contains the link itself.
+- **On Windows, links with both the "hidden" and the "system" attribute**: Windows creates such
+  junctions for old programs, for example `My Music`, `My Pictures` and `My Videos` in `Documents`,
+  or `Application Data` and `Local Settings` in the user profile. They lead to the present location
+  of the directory, such as `Music` in the user profile, and Windows denies listing their content.
+
+If you import the whole user profile, nothing is missing because of these junctions, since the
+directories they lead to are in the profile as well. If you import only `Documents`, your music,
+pictures and videos are not included. Name their directories as further sources.
+
+`mklink` does not set these attributes, so junctions you create yourself are followed. If you set
+both attributes on one of them, for example with `attrib +s +h Photos /L`, it is no longer followed.
+Name it as a source to import it nevertheless. `dir /AL` lists the links of a directory, and
+`attrib /L` shows the attributes of a link.
+
+#### Wildcards
 
 On Windows, the last segment of a source path can contain the wildcards `*` and `?`, for example
 `dfs ingest --repository repo C:\photos\*.jpg /photos`. They match files and directories, and
 upper and lower case do not matter. `*.*` matches only names that contain a dot. On Linux, the shell
 resolves wildcards.
+
+#### When an import stops early
 
 If data cannot be written to the repository, the import stops. If the storage device fails to
 confirm that written data is stored, the import stops as well, and the command lists the files

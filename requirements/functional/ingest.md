@@ -79,8 +79,8 @@ caller (script or tool) can tell the three possible outcomes of a run apart afte
 success, success with some items skipped as warnings, or abort on an error - without having to
 parse log output to do so.
 
-A symbolic link or a Windows junction is not imported. One that is found inside a source is
-reported, but it does not count as a skipped item. One that is named as a source does.
+A link that leads to nothing is such an item as well. A link that is left out on purpose is not
+(REQ-INGEST-009).
 
 The distinction is which side fails. A *source*-read failure - the file being backed up cannot be
 read - is exactly the per-item, skip-and-continue case above. A *backend* failure - writing
@@ -93,10 +93,7 @@ prevent backing up everything else that is readable, but a caller automating ing
 reliable way to notice that some items were silently skipped, not just a human reading the log. A
 backend failure gets the opposite treatment because it is not expected to be specific to the one
 item being processed when it was discovered - continuing to feed more items into a repository that
-just failed to accept a write risks repeating, not containing, the same failure. Windows creates
-junctions in every user profile on its own. If they counted as skipped items, every backup of such a
-profile would report skipped items, and the caller could no longer notice a file that was really
-unreadable.
+just failed to accept a write risks repeating, not containing, the same failure.
 
 ### REQ-INGEST-006: Reference validated against sources before use
 Status: agreed
@@ -155,7 +152,7 @@ and `?` (exactly one character). The path then stands for every matching file an
 each had been named on its own. Upper and lower case do not matter, and a literal `.` is not itself
 a wildcard. A path that matches nothing, or that has a wildcard in an earlier segment, is a skipped
 item in the sense of REQ-INGEST-004. A link that was found through a wildcard counts as found inside
-a source.
+a source (REQ-INGEST-009).
 
 On other systems, a source path is taken literally.
 
@@ -163,3 +160,37 @@ Rationale: the shells of Linux resolve wildcards before a program sees them, and
 ordinary characters of a file name there. The shells of Windows leave this to the program, and no
 file name on Windows can contain these characters. File names on Windows are not case-sensitive, so
 a user expects `*.jpg` to match `PHOTO.JPG` as well.
+
+### REQ-INGEST-009: Links in the sources are followed
+Status: agreed
+Importance: must
+
+A symbolic link or a Windows junction is imported as the file or directory it leads to, under the
+name of the link. This applies to a link inside a source as well as to one that is named as a
+source. A restore creates an ordinary file or directory in its place. If the target does not exist
+or cannot be read, the link is a skipped item in the sense of REQ-INGEST-004, and the warning names
+the target.
+
+Two kinds of links inside a source are not followed. The run lists them with the reason, and they
+do not count as skipped items:
+
+- A link to a directory that contains the link itself, also by way of other links.
+- On Windows, a link that has both the "hidden" and the "system" attribute.
+
+An exclusion rule that matches directories only (REQ-INGEST-002) also matches a link to a directory.
+On systems other than Windows, this requires that the target exists.
+
+Content that is reachable on several ways is stored under each of them.
+
+Rationale: a user who moves a large directory to another disk and leaves a link in its place still
+sees it as a part of the original directory. A backup without it would lack data that the user
+believes to be safe. A missing target usually means that the other disk is not connected, so the
+backup is incomplete, and a script has to notice that.
+
+Following a link to a directory that contains it would never end.
+
+Windows creates hidden system junctions in user profiles, such as `Documents\My Music`, to
+redirect old programs to the present location of a directory. Windows denies listing their content.
+If they were followed, every backup of such a profile would report skipped items, and the caller could no
+longer notice a file that was really unreadable. A backup of the whole profile contains the
+directories they lead to. A link that a user creates does not have these attributes.

@@ -105,13 +105,12 @@ stored and restored alongside ordinary files and directories, distinct from both
 
 Rationale: symbolic links are a common, if not universal, part of real filesystem trees - a
 typical Linux JDK/JRE installation alone commonly contains dozens of them, some pointing outside
-the tree being backed up entirely. Supporting them keeps a backed-up tree faithful to what was
-actually on disk. The alternative would be silently skipping them, following them to whatever they
-currently point at, or otherwise altering them on the way in.
+the tree being backed up entirely. Supporting them allows a backed-up tree to be faithful to what
+was actually on disk, and a restore to recreate the links.
 
-Until implemented, encountering a symbolic link during ingest is treated the same as a per-item
-failure (REQ-INGEST-004 in [`ingest.md`](ingest.md)) - skipped with a warning, never silently
-dereferenced or duplicated into the backup, and never causing the whole run to fail.
+An ingest follows links instead of storing them (REQ-INGEST-009 in [`ingest.md`](ingest.md)). That
+keeps the data a link leads to in the backup. Storing links as links would therefore be a choice of
+the user, not a replacement of that behavior.
 
 ### REQ-TREE-008: Directory delete through the mount requires an empty directory
 Status: agreed

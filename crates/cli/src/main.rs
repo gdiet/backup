@@ -33,6 +33,7 @@ mod session_state;
 mod session_sync;
 mod settle;
 mod settle_pool;
+mod source_links;
 mod source_path;
 mod stats;
 mod target_path;
@@ -134,9 +135,9 @@ enum Commands {
         #[command(flatten)]
         chunking: ChunkingArgs,
     },
-    // REQ-INGEST-001/002/003/004/005/006.
+    // REQ-INGEST-001/002/003/004/005/006/009.
     /// Imports one or more directories or files into the repository, deduplicating their
-    /// content along the way.
+    /// content along the way. Follows symbolic links and Windows junctions.
     Ingest {
         /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
         /// executable.

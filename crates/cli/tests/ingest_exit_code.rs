@@ -73,39 +73,6 @@ fn an_ingest_that_fails_exits_with_1() {
     assert_eq!(code, 1, "{text}");
 }
 
-/// Windows creates junctions in user profiles on its own. A link inside a source must therefore
-/// not hide whether anything could not be read.
-#[cfg(unix)]
-#[test]
-fn a_link_inside_a_source_is_reported_but_exits_with_0() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = new_repo(dir.path());
-    let source = dir.path().join("src");
-    std::fs::create_dir(&source).unwrap();
-    std::os::unix::fs::symlink("../a.txt", source.join("link")).unwrap();
-    let (code, text) = dfs(&[
-        "ingest",
-        "--repository",
-        &repo,
-        source.to_str().unwrap(),
-        "/",
-    ]);
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains("1 link(s) not imported:\n"), "{text}");
-    assert!(text.contains("src/link"), "{text}");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_link_named_as_the_source_exits_with_3() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = new_repo(dir.path());
-    let link = dir.path().join("link");
-    std::os::unix::fs::symlink("a.txt", &link).unwrap();
-    let (code, text) = dfs(&["ingest", "--repository", &repo, link.to_str().unwrap(), "/"]);
-    assert_eq!(code, 3, "{text}");
-}
-
 /// The Windows shells pass a wildcard on as it is (REQ-INGEST-008).
 #[cfg(windows)]
 #[test]

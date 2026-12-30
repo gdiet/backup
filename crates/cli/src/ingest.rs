@@ -1,10 +1,11 @@
-//! `dfs ingest` - REQ-INGEST-001 to -008 in `requirements/functional/ingest.md`.
+//! `dfs ingest` - REQ-INGEST-001 to -009 in `requirements/functional/ingest.md`.
 //! Recursively imports one or more real filesystem paths into a repository target directory,
 //! deduplicating their content along the way. The target path is resolved via `crate::target_path`
 //! (REQ-INGEST-007's templated/creatable segments, DESIGN-CLI-006). DESIGN-INGEST-001 (`docs/
 //! design/ingest-bounded-pipeline.md`) is the bounded, per-file-sequential, cross-file-parallel
 //! chunk pipeline this module implements: `FileJobPool` below.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -22,6 +23,7 @@ use crate::ignore_rules::{self, BackupIgnore, EffectiveRules};
 use crate::ram_budget::{self, DispatchPool};
 use crate::session_sync;
 use crate::settle::{self, SettleError};
+use crate::source_links::{self, FollowedLinks, Link};
 use crate::source_path::{self, Source};
 use crate::target_path;
 
@@ -172,9 +174,8 @@ struct Ctx {
 struct Outcome {
     imported: u64,
     warnings: Vec<String>,
-    /// The links found inside a source or through a wildcard. They are reported, but they are no
-    /// failure to read something (REQ-INGEST-004): Windows creates junctions in user profiles on
-    /// its own.
+    /// The links that were not followed on purpose, with the reason (REQ-INGEST-009). They are
+    /// reported, but they are no skipped items.
     links: Vec<String>,
     /// Whether the stop flag made the run skip an item it would otherwise have imported.
     interrupted: bool,
@@ -184,6 +185,13 @@ impl Outcome {
     fn warning(message: String) -> Self {
         Self {
             warnings: vec![message],
+            ..Self::default()
+        }
+    }
+
+    fn link(line: String) -> Self {
+        Self {
+            links: vec![line],
             ..Self::default()
         }
     }
@@ -465,14 +473,11 @@ fn ingest_all(
             ));
             continue;
         };
-        if *from_wildcard && source_path.is_symlink() {
-            outcome.links.push(source_path.display().to_string());
-            continue;
-        }
         outcome.merge(
             ingest_entry(
                 &ctx,
                 source_path,
+                *from_wildcard,
                 resolved_target.id,
                 name,
                 &EffectiveRules::none(),
@@ -495,7 +500,7 @@ fn ingest_all(
     }
     if !outcome.links.is_empty() {
         message.push_str(&format!(
-            "\n{} link(s) not imported:\n{}",
+            "\n{} link(s) not followed:\n{}",
             outcome.links.len(),
             outcome.links.join("\n")
         ));
@@ -511,17 +516,17 @@ fn ingest_all(
 /// exclusion) into `target_parent_id/name`. Returns `Ok` with a per-item warning for a
 /// source-*read* failure (REQ-INGEST-004: that item is skipped, the run continues); returns `Err`
 /// for a *backend* failure (a `crates/store`/metadata write), which aborts the whole run.
+/// `from_wildcard` tells that the source was not named itself, which matters for a link.
 fn ingest_entry(
     ctx: &Ctx,
     source_path: &Path,
+    from_wildcard: bool,
     target_parent_id: i64,
     name: &str,
     rules: &EffectiveRules,
     reference_dir_id: Option<i64>,
 ) -> Result<Outcome, String> {
-    // Never follows a symlink - REQ-INGEST-001 covers files and directories only, and silently
-    // resolving a symlink target risks an unbounded loop through the source tree.
-    let metadata = match fs::symlink_metadata(source_path) {
+    let mut metadata = match fs::symlink_metadata(source_path) {
         Ok(m) => m,
         Err(err) => {
             return Ok(Outcome::warning(format!(
@@ -530,11 +535,27 @@ fn ingest_entry(
             )));
         }
     };
+    let mut links = FollowedLinks::default();
+    if metadata.is_symlink() {
+        let link = if from_wildcard {
+            links.found(source_path, &metadata)
+        } else {
+            source_links::named(source_path)
+        };
+        match link {
+            Link::Follow(target, followed) => (metadata, links) = (target, followed),
+            Link::List(line) => return Ok(Outcome::link(line)),
+            Link::Skip(warning) => return Ok(Outcome::warning(warning)),
+        }
+    }
     if metadata.is_dir() {
         ingest_dir(
             ctx,
-            source_path,
-            &metadata,
+            &SourceDir {
+                path: source_path,
+                metadata: &metadata,
+                links: &links,
+            },
             target_parent_id,
             name,
             rules,
@@ -559,15 +580,23 @@ fn ingest_entry(
     }
 }
 
+/// A directory of a source, or one that a link in a source leads to.
+struct SourceDir<'a> {
+    path: &'a Path,
+    metadata: &'a fs::Metadata,
+    /// The links followed on the way to it.
+    links: &'a FollowedLinks,
+}
+
 fn ingest_dir(
     ctx: &Ctx,
-    source_dir: &Path,
-    dir_metadata: &fs::Metadata,
+    source: &SourceDir,
     target_parent_id: i64,
     name: &str,
     rules: &EffectiveRules,
     reference_dir_id: Option<i64>,
 ) -> Result<Outcome, String> {
+    let source_dir = source.path;
     let mut outcome = Outcome::default();
 
     let backupignore_path = source_dir.join(".backupignore");
@@ -592,7 +621,7 @@ fn ingest_dir(
         None => rules.clone(),
     };
 
-    let dir_mtime = match mtime_millis(dir_metadata) {
+    let dir_mtime = match mtime_millis(source.metadata) {
         Ok(m) => m,
         Err(err) => {
             outcome
@@ -659,7 +688,7 @@ fn ingest_dir(
             ));
             continue;
         };
-        let child_metadata = match entry.metadata() {
+        let mut child_metadata = match entry.metadata() {
             Ok(m) => m,
             Err(err) => {
                 outcome
@@ -668,12 +697,31 @@ fn ingest_dir(
                 continue;
             }
         };
-        let is_dir = child_metadata.is_dir();
+        let is_link = child_metadata.is_symlink();
+        let is_dir = child_metadata.is_dir()
+            || is_link && source_links::leads_to_directory(&entry.path(), &child_metadata);
         if effective.excludes(child_name, is_dir) {
             continue;
         }
+        let mut child_links = Cow::Borrowed(source.links);
+        if is_link {
+            match source.links.found(&entry.path(), &child_metadata) {
+                Link::Follow(target, followed) => {
+                    child_metadata = target;
+                    child_links = Cow::Owned(followed);
+                }
+                Link::List(line) => {
+                    outcome.links.push(line);
+                    continue;
+                }
+                Link::Skip(warning) => {
+                    outcome.warnings.push(warning);
+                    continue;
+                }
+            }
+        }
 
-        if is_dir {
+        if child_metadata.is_dir() {
             let child_reference_dir_id = reference
                 .as_ref()
                 .and_then(|children| children.get(child_name))
@@ -681,8 +729,11 @@ fn ingest_dir(
                 .map(|entry| entry.id);
             let child_outcome = ingest_dir(
                 ctx,
-                &entry.path(),
-                &child_metadata,
+                &SourceDir {
+                    path: &entry.path(),
+                    metadata: &child_metadata,
+                    links: &child_links,
+                },
                 target_id,
                 child_name,
                 &effective.propagate_into(child_name),
@@ -697,8 +748,6 @@ fn ingest_dir(
                 child_name.to_string(),
                 reference.clone(),
             ));
-        } else if child_metadata.is_symlink() {
-            outcome.links.push(entry.path().display().to_string());
         } else {
             outcome.warnings.push(format!(
                 "{}: not a regular file or directory - skipped",
@@ -900,11 +949,20 @@ fn validate_reference(
     let mut total_sources = 0usize;
     let mut total_shared = 0usize;
 
-    for Source { path: source, .. } in sources {
+    for Source {
+        path: source,
+        from_wildcard,
+    } in sources
+    {
         let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(source_metadata) = fs::symlink_metadata(source) else {
+        let source_metadata = if *from_wildcard {
+            source_links::metadata_to_import(source)
+        } else {
+            fs::metadata(source).ok()
+        };
+        let Some(source_metadata) = source_metadata else {
             continue;
         };
         let source_is_dir = source_metadata.is_dir();
@@ -966,9 +1024,10 @@ fn compare_one_level_deeper(
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Ok(source_is_dir) = entry.metadata().map(|m| m.is_dir()) else {
+        let Some(source_metadata) = source_links::metadata_to_import(&entry.path()) else {
             continue;
         };
+        let source_is_dir = source_metadata.is_dir();
         source_count += 1;
         if let Some(reference_entry) = reference_children.get(&name)
             && (reference_entry.kind == db::EntryKind::Dir) == source_is_dir
