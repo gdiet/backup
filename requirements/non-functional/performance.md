@@ -57,9 +57,10 @@ Status: agreed
 Importance: should
 
 On storage where the device itself is the bottleneck (a slow USB stick, an external drive over a
-constrained link), read and write throughput for files through DedupFS is at least as good as
-reading/writing the same files directly on the underlying filesystem — without relying on any
-deduplication effect (identical, never-before-seen content) to get there.
+constrained link), read and write throughput for files through DedupFS is, in most cases, at least
+as good as reading/writing the same files directly on the underlying filesystem — without relying on
+any deduplication effect (identical, never-before-seen content) to get there. With deduplication,
+writing is often faster, because content that is already stored is not written again.
 
 Rationale: many small files are the case most likely to expose overhead from indirection (chunking,
 hashing, the metadata database) — if DedupFS is not at least as fast as the native filesystem here
