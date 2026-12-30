@@ -1,4 +1,4 @@
-//! `dfs ingest` - REQ-INGEST-001 to -009 in `requirements/functional/ingest.md`.
+//! `dfs ingest` - REQ-INGEST-001 to -010 in `requirements/functional/ingest.md`.
 //! Recursively imports one or more real filesystem paths into a repository target directory,
 //! deduplicating their content along the way. The target path is resolved via `crate::target_path`
 //! (REQ-INGEST-007's templated/creatable segments, DESIGN-CLI-006). DESIGN-INGEST-001 (`docs/
@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use crate::group_commit::GroupCommitter;
 use crate::ignore_rules::{self, BackupIgnore, EffectiveRules};
 use crate::ram_budget::{self, DispatchPool};
+use crate::reference_path::{self, Reference};
 use crate::session_sync;
 use crate::settle::{self, SettleError};
 use crate::source_links::{self, FollowedLinks, Link};
@@ -415,10 +416,6 @@ fn ingest_all(
 ) -> Result<Ingested, String> {
     let repo = Arc::clone(&ctx.repo);
 
-    // REQ-INGEST-007's own "current date/time at run start" - captured once, so every
-    // placeholder across the whole target path resolves against the same moment.
-    let resolved_target = target_path::resolve(&repo, target, OffsetDateTime::now_utc())?;
-
     let mut outcome = Outcome::default();
     let mut source_paths = Vec::new();
     for source in sources {
@@ -434,28 +431,25 @@ fn ingest_all(
         }
     }
 
-    let reference_dir_id = match reference {
-        Some(reference_path) => {
-            let entry = match repo.resolve_path(reference_path) {
-                Ok(Some(entry)) if entry.kind == db::EntryKind::Dir => entry,
-                Ok(Some(_)) => {
-                    return Err(format!(
-                        "error: reference {reference_path} is not a directory"
-                    ));
-                }
-                Ok(None) => {
-                    return Err(format!("error: no such repository path: {reference_path}"));
-                }
-                Err(err) => return Err(format!("error: {err}")),
-            };
+    // Before the target is resolved, which can create directories: a wildcard would find the new,
+    // empty target, and a refused reference would leave it behind.
+    let reference = match reference {
+        Some(reference) => {
+            let found =
+                reference_path::resolve(&repo, reference).map_err(|err| format!("error: {err}"))?;
             if !force_reference {
-                validate_reference(&repo, entry.id, &source_paths)
+                validate_reference(&repo, &found, &source_paths)
                     .map_err(|err| format!("error: {err}"))?;
             }
-            Some(entry.id)
+            Some(found)
         }
         None => None,
     };
+    let reference_dir_id = reference.as_ref().map(|found| found.id);
+
+    // REQ-INGEST-007's own "current date/time at run start" - captured once, so every
+    // placeholder across the whole target path resolves against the same moment.
+    let resolved_target = target_path::resolve(&repo, target, OffsetDateTime::now_utc())?;
 
     for Source {
         path: source_path,
@@ -491,6 +485,9 @@ fn ingest_all(
         "imported {} file(s) into {}",
         outcome.imported, resolved_target.path
     );
+    if let Some(found) = reference.filter(|found| found.from_wildcard) {
+        message.push_str(&format!("\nreference: {}", found.path));
+    }
     if !outcome.warnings.is_empty() {
         message.push_str(&format!(
             "\n{} warning(s):\n{}",
@@ -928,19 +925,19 @@ fn reference_children(
     }
 }
 
-/// REQ-INGEST-006: checks that `reference_dir_id`'s own contents roughly correspond to what
+/// REQ-INGEST-006: checks that the contents of `reference` roughly correspond to what
 /// `sources` are about to import, before [`ingest_file_job`] is trusted to use it for
-/// REQ-INGEST-003's accelerated matching. The comparison covers `reference_dir_id`'s and
+/// REQ-INGEST-003's accelerated matching. The comparison covers `reference`'s and
 /// `sources`'s own top-level entries, plus - for any name present as a directory on both sides -
 /// that directory's own immediate children one level deeper. Fails if the larger side's entry
 /// count exceeds 1.6 times the number of entries actually shared between the two sides, plus 1.
 fn validate_reference(
     repo: &db::Repository,
-    reference_dir_id: i64,
+    reference: &Reference,
     sources: &[Source],
 ) -> Result<(), String> {
     let reference_top: HashMap<String, db::Entry> = repo
-        .list_children(reference_dir_id)
+        .list_children(reference.id)
         .map_err(|err| err.to_string())?
         .into_iter()
         .collect();
@@ -992,9 +989,10 @@ fn validate_reference(
     let shared_count = total_shared as u64;
     if 5 * max_count > 8 * shared_count + 5 {
         return Err(format!(
-            "reference does not correspond closely enough to the sources being ingested ({total_shared} \
-             of {total_reference} reference / {total_sources} source entries considered match) - \
-             pass --force-reference to use it anyway"
+            "reference {} does not correspond closely enough to the sources being ingested \
+             ({total_shared} of {total_reference} reference / {total_sources} source entries \
+             considered match) - pass --force-reference to use it anyway",
+            reference.path
         ));
     }
     Ok(())

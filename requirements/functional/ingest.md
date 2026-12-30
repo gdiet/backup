@@ -194,3 +194,24 @@ redirect old programs to the present location of a directory. Windows denies lis
 If they were followed, every backup of such a profile would report skipped items, and the caller could no
 longer notice a file that was really unreadable. A backup of the whole profile contains the
 directories they lead to. A link that a user creates does not have these attributes.
+
+### REQ-INGEST-010: Wildcards in the reference path
+Status: agreed
+Importance: should
+
+Each segment of the reference path (REQ-INGEST-003) can contain the wildcards `*` (any run of
+characters) and `?` (exactly one character). They match directories, by the same rules for upper and
+lower case as any other repository path. Of all directories that match the whole path, the last one
+in alphabetical order is the reference, compared segment by segment. Directories without any content
+do not count. A segment that is the exact name of a directory stands for that directory only.
+
+The run reports which directory it used. A path that matches nothing ends the run with an error. The
+reference is determined before the run creates any part of the target path, so it is never the new
+target itself.
+
+Rationale: a repeated backup writes to a new directory each time (REQ-INGEST-007). The latest
+earlier one is the best reference, and its name changes with every run. With names that begin with
+the date, such as `2026-12-30`, the last one in alphabetical order is the latest one. Without
+wildcards, every script would have to find that name itself. A run that failed at once can leave an
+empty directory behind. If it counted, it would be the reference of the next run, and that run would
+fail as well.

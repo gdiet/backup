@@ -26,6 +26,7 @@ mod pending_files;
 mod ram_budget;
 mod reclaim;
 mod recovery_check;
+mod reference_path;
 mod repo_path;
 mod restore;
 mod scala_import;
@@ -135,7 +136,7 @@ enum Commands {
         #[command(flatten)]
         chunking: ChunkingArgs,
     },
-    // REQ-INGEST-001/002/003/004/005/006/009.
+    // REQ-INGEST-001/002/003/004/005/006/009/010.
     /// Imports one or more directories or files into the repository, deduplicating their
     /// content along the way. Follows symbolic links and Windows junctions.
     Ingest {
@@ -146,6 +147,9 @@ enum Commands {
         /// An earlier ingest's target repository path to accelerate this run against:
         /// a source file matching a same-named, same-size, same-modified-time
         /// file under it is linked to that existing content without being read again.
+        /// Each segment can contain the wildcards `*` and `?`. Of all matching directories with
+        /// content, the alphabetically last one is used, for example the latest one of
+        /// "/backups/*". Quote the path, so that the shell does not resolve the wildcards.
         #[arg(long)]
         reference: Option<String>,
         /// Skip the likeness check that --reference actually corresponds to the sources being

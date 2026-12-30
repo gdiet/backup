@@ -36,6 +36,19 @@ Importing the same content again costs almost no additional space. `--reference`
 earlier ingest of the same sources. Files with the same name, size and modification time are then
 linked to the existing content without being read again.
 
+The path after `--reference` can contain the wildcards `*` and `?` in every segment. The command
+then uses the alphabetically last matching directory that is not empty, and reports which one that
+was. If the names of your backups begin with the date, that is the latest one. After a first backup
+without `--reference`, this command can therefore run every day without a change:
+
+```
+dfs ingest --repository repo --reference '/backups/????-??-??' ~/documents '+backups/![yyyy-MM-dd]'
+```
+
+Put the path in quotes, so that the shell does not resolve the wildcards itself. In the Windows
+command prompt, use double quotes. If the latest backup is not a good reference, for example because
+it was interrupted early, the command can refuse it. Name an older one instead.
+
 A source file that cannot be read is skipped with a warning, and the import continues. The exit
 code tells a script how the import ended:
 

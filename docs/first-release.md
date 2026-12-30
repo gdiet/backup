@@ -40,8 +40,8 @@ They are listed under "Later" and "Not planned", and per feature in
    download with the Linux and the Windows binary, the manual with its version line, the licenses
    and the WinFSP notice.
 3. **Wildcards in the reference of an ingest.** The predecessor accepts a pattern such as
-   `/backup/????/*` and takes the alphabetically last match at every level. `--reference` takes one
-   literal path, so a script has to find the latest backup itself.
+   `/backup/????/*` and takes the alphabetically last match at every level. `--reference` does the
+   same (REQ-INGEST-010). This point is done.
 4. **A quick start guide in German.** It is part of the download, next to the manual.
 
 ### The promise between versions
