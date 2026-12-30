@@ -46,6 +46,15 @@ pub(crate) fn mark_chunks(conn: &Connection, chunk_ids: &[i64]) -> Result<Vec<i6
     Ok(contents.into_iter().collect())
 }
 
+/// Marks every content in `content_ids` that is not marked yet. Unknown ids are skipped. Runs
+/// inside the caller's transaction.
+pub(crate) fn mark_contents(conn: &Connection, content_ids: &[i64]) -> Result<(), Error> {
+    for &content_id in content_ids {
+        extend_hash(conn, "contents", content_id)?;
+    }
+    Ok(())
+}
+
 /// Whether `content_id` is marked damaged.
 pub(crate) fn is_content_damaged(conn: &Connection, content_id: i64) -> Result<bool, Error> {
     let width: Option<i64> = conn
@@ -129,6 +138,9 @@ pub enum DamageAction {
     AlreadyDeleted = 2,
     /// No entry uses the damaged content.
     NoEntry = 3,
+    /// The content was marked damaged, and a verification found its data intact again
+    /// (DESIGN-INTEGRITY-007 in `docs/design/integrity-check.md`).
+    NoLongerDamaged = 4,
 }
 
 /// One row of the lasting record of damage findings (REQ-RELIABILITY-005).
@@ -137,8 +149,7 @@ pub struct DamageEvent {
     pub time_millis: i64,
     pub found_by: DamageCheck,
     pub action: DamageAction,
-    /// The entry's repository path at the time of the finding. `None` for
-    /// [`DamageAction::NoEntry`].
+    /// The entry's repository path at the time of the finding. `None` if no entry uses the content.
     pub path: Option<String>,
     /// The damaged content. A record only: the content may be reclaimed later, and its id reused
     /// for an unrelated content.
@@ -172,6 +183,7 @@ impl DamageAction {
             1 => Some(Self::KeptInTree),
             2 => Some(Self::AlreadyDeleted),
             3 => Some(Self::NoEntry),
+            4 => Some(Self::NoLongerDamaged),
             _ => None,
         }
     }
@@ -200,23 +212,7 @@ pub(crate) fn record_damage(
     }
     let mut events = Vec::new();
     for content_id in mark_chunks(conn, chunk_ids)? {
-        let entries: Vec<(i64, bool)> = conn
-            .prepare(
-                "SELECT id, deleted_at IS NOT NULL FROM tree_entries \
-                 WHERE content_id = ?1 ORDER BY id",
-            )?
-            .query_map(params![content_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        if entries.is_empty() {
-            events.push(DamageEvent {
-                time_millis,
-                found_by,
-                action: DamageAction::NoEntry,
-                path: None,
-                content_id,
-            });
-        }
-        for (entry_id, soft_deleted) in entries {
+        for (entry_id, soft_deleted) in entries_of(conn, content_id)? {
             let path = tree::full_path(conn, entry_id)?;
             let action = if soft_deleted {
                 DamageAction::AlreadyDeleted
@@ -237,6 +233,18 @@ pub(crate) fn record_damage(
                 found_by,
                 action,
                 path: Some(path),
+                content_id,
+            });
+        }
+        if events
+            .last()
+            .is_none_or(|event| event.content_id != content_id)
+        {
+            events.push(DamageEvent {
+                time_millis,
+                found_by,
+                action: DamageAction::NoEntry,
+                path: None,
                 content_id,
             });
         }
@@ -284,9 +292,19 @@ pub(crate) fn replace_live_files_of(
     Ok(events)
 }
 
+/// The entries that use `content_id`, live and soft-deleted, by id: `(id, soft-deleted)`.
+pub(crate) fn entries_of(conn: &Connection, content_id: i64) -> Result<Vec<(i64, bool)>, Error> {
+    conn.prepare_cached(
+        "SELECT id, deleted_at IS NOT NULL FROM tree_entries WHERE content_id = ?1 ORDER BY id",
+    )?
+    .query_map(params![content_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect::<Result<_, _>>()
+    .map_err(Error::from)
+}
+
 /// Sorts `events` by path, events without a path last, and inserts them into the table of damage
 /// events.
-fn store_events(conn: &Connection, events: &mut [DamageEvent]) -> Result<(), Error> {
+pub(crate) fn store_events(conn: &Connection, events: &mut [DamageEvent]) -> Result<(), Error> {
     events.sort_by(|a, b| (a.path.is_none(), &a.path).cmp(&(b.path.is_none(), &b.path)));
     let mut insert = conn.prepare(
         "INSERT INTO damage_events (time, found_by, action, path, content_id) \

@@ -20,6 +20,7 @@ pub(crate) fn format_event(event: &db::DamageEvent, display: TimeDisplay) -> Str
         db::DamageAction::KeptInTree => "kept unchanged",
         db::DamageAction::AlreadyDeleted => "already deleted",
         db::DamageAction::NoEntry => "no file",
+        db::DamageAction::NoLongerDamaged => "no longer damaged",
     };
     format!(
         "{} {check:<14} {action:<25} {}",
@@ -125,6 +126,10 @@ mod tests {
             (
                 event(RestoreValidity, ReplacedByPlaceholder, Some("/r")),
                 "2023-11-14T22:13:20Z restore check  replaced by a placeholder /r",
+            ),
+            (
+                event(Verification, NoLongerDamaged, Some("/n")),
+                "2023-11-14T22:13:20Z verification   no longer damaged         /n",
             ),
         ];
         for (event, expected) in cases {

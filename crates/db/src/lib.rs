@@ -28,7 +28,9 @@ mod space;
 mod stats;
 mod tree;
 mod validity;
+mod verification;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +50,7 @@ pub use space::SpaceReport;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
 pub use validity::{BackupCheck, UnknownReason, Validity, Verification, check_backup};
+pub use verification::ClearedDamage;
 
 // Repository on-disk layout - DESIGN-REPOSITORY-001 in
 // docs/design/repository-layout.md.
@@ -1535,6 +1538,42 @@ impl Repository {
                 time_millis,
                 empty_content_id,
             )
+        })
+    }
+
+    /// The contents that count as damaged (DESIGN-INTEGRITY-007 in
+    /// `docs/design/integrity-check.md`): they are marked, and their latest event does not say that
+    /// the damage no longer exists.
+    pub fn known_damaged_contents(&self) -> Result<BTreeSet<i64>, Error> {
+        self.with_connection(|conn, _cache| verification::known_damaged_contents(conn))
+    }
+
+    /// Records what the integrity check found, in one transaction (DESIGN-INTEGRITY-006): marks
+    /// the chunks `chunk_ids`, every content that uses one of them, and the contents
+    /// `content_ids`. All files stay in the tree. Returns one event per file of each content that
+    /// was not in [`Self::known_damaged_contents`] before, ordered by path.
+    pub fn record_verified_damage(
+        &self,
+        chunk_ids: &[i64],
+        content_ids: &[i64],
+        time_millis: i64,
+    ) -> Result<Vec<DamageEvent>, Error> {
+        self.with_transaction(|conn, _cache| {
+            verification::record_verified_damage(conn, chunk_ids, content_ids, time_millis)
+        })
+    }
+
+    /// Removes the damage marks of the chunks `intact_chunk_ids`, whose data the integrity check
+    /// found intact, and of every content without other damage, in one transaction
+    /// (DESIGN-INTEGRITY-007). A mark stays if an intact copy was stored in the meantime. The
+    /// returned events name the files either way.
+    pub fn clear_damage(
+        &self,
+        intact_chunk_ids: &[i64],
+        time_millis: i64,
+    ) -> Result<ClearedDamage, Error> {
+        self.with_transaction(|conn, _cache| {
+            verification::clear_damage(conn, intact_chunk_ids, time_millis)
         })
     }
 
