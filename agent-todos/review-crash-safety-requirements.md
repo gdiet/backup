@@ -46,3 +46,11 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
   backup. REQ-MAINTENANCE-007 is `superseded-by REQ-MAINTENANCE-009` (point 1). REQ-INTEGRITY-004,
   REQ-MAINTENANCE-009 and -011 describe the verifying restore. Their statuses, and the status of
   DESIGN-MAINTENANCE-008, are the developer's call.
+- 2026-12-30: at the developer's request, the three remaining drafts were checked for wording,
+  sense for the user and contradictions, not only against the code. REQ-MAINTENANCE-009 and -011
+  are now `agreed`, with these changes. The rule that a backup of unknown validity is never restored
+  unread moved from -011 (`should`) to -009 (`must`). -009 no longer calls a valid backup "safe",
+  because the answer does not cover other damage. -011 says that deleted files do not count.
+  REQ-INTEGRITY-004 is `agreed` as well: the developer decided that the integrity check of
+  REQ-INTEGRITY-001 records the damage it finds. Only the status of DESIGN-MAINTENANCE-008 is still
+  open.

@@ -111,24 +111,34 @@ least verify that mechanically before acting, and puts the final judgment call w
 with the operator, not with unattended, automatic behavior.
 
 ### REQ-MAINTENANCE-009: A metadata backup is known to be valid or invalid before it is restored
-Status: draft
+Status: agreed
 Importance: must
 
-For every metadata backup, the user can find out whether restoring it is safe. The answer is one of
-three:
+For every metadata backup, the user can find out whether the stored data that it references was
+overwritten since the backup was taken. The answer is one of three:
 
-- **valid**: no stored data that the backup references has been overwritten since the backup was
-  taken.
-- **invalid**: some stored data that the backup references may have been overwritten since then.
-  The answer names the affected files that are not deleted, by their paths in the backup.
+- **valid**: none of this data was overwritten.
+- **invalid**: some of this data may have been overwritten. The answer names the affected files
+  that are not deleted, by their paths in the backup. A long list may be shortened to its first
+  entries and the total number.
 - **unknown**: the repository cannot tell, for example because its record of past overwrites is
   missing or does not belong to the current metadata.
 
 A backup is never reported as valid while referenced data may have been overwritten. The answer is
-available as a check on its own, without restoring anything. A restore (REQ-MAINTENANCE-002) gives
-the same answer before it replaces anything. The answer also says whether the backup was taken from
-a clean repository (REQ-RELIABILITY-003 in
+available as a check on its own, without restoring anything. It also says whether the backup was
+taken from a clean repository (REQ-RELIABILITY-003 in
 [`../non-functional/reliability.md`](../non-functional/reliability.md)).
+
+A restore (REQ-MAINTENANCE-002) determines the answer before it replaces anything:
+
+- A valid backup is restored.
+- An invalid backup is restored only within the limit of REQ-MAINTENANCE-011.
+- A backup whose validity is unknown is restored only after the stored data it needs was read and
+  compared with its hashes. This turns the answer into valid or invalid. Data that does not match
+  or cannot be read counts as affected.
+
+The answer "valid" does not rule out other damage, such as a defect of the storage medium. Finding
+such damage is the subject of REQ-INTEGRITY-001 in [`integrity.md`](integrity.md).
 
 Rationale: a metadata backup is most useful right after something went wrong, when the user wants
 to fall back to an earlier state as a precaution. In that situation, restoring a backup that
@@ -157,20 +167,22 @@ precise answer needs a record of past overwrites, and that record has to stay sm
 is used as a precaution after a problematic operation is rarely older than a few months.
 
 ### REQ-MAINTENANCE-011: A partly invalid backup can still be restored
-Status: draft
+Status: agreed
 Importance: should
 
-A restore (REQ-MAINTENANCE-002) accepts a maximum number of affected files. A backup that
-REQ-MAINTENANCE-009 reports as invalid is restored if no more files than that maximum are affected.
-Each affected file is replaced by a zero-byte placeholder, in the same way and with the same lasting
-record as REQ-RELIABILITY-005 in
-[`../non-functional/reliability.md`](../non-functional/reliability.md) describes. If more files are
-affected, the restore is refused and reports the actual number. The maximum is zero unless the user
-gives another value. A backup whose validity is unknown is restored only after the stored data it
-needs was read and compared with its hashes. This turns the answer into valid or invalid. Data
-that cannot be read counts as affected.
+The user can tell a restore (REQ-MAINTENANCE-002) how many affected files to accept at most. An
+invalid backup (REQ-MAINTENANCE-009) is restored if no more files than that are affected. The
+maximum is zero unless the user gives another value. If more files are affected, the restore is
+refused and reports the actual number.
+
+Only files that are not deleted count. Each of them is replaced by a zero-byte placeholder, in the
+same way and with the same lasting record as REQ-RELIABILITY-005 in
+[`../non-functional/reliability.md`](../non-functional/reliability.md) describes. The overwritten
+data of deleted files is treated as damaged (REQ-INTEGRITY-004 in [`integrity.md`](integrity.md)),
+but does not prevent the restore.
 
 Rationale: a backup is usually only partly affected by later overwrites, often only a few files out
-of many. Refusing it as a whole would throw away the rest, which is still usable. A maximum chosen
-by the user keeps that decision with the user, and the reported number tells the user what a higher
-maximum would cost.
+of many. Refusing it as a whole would throw away the rest, which is still usable. A single
+unreadable spot on the storage device would make a backup of unknown validity impossible to
+restore. A maximum chosen by the user keeps that decision with the user, and the reported number
+tells the user what a higher maximum would cost.

@@ -50,7 +50,7 @@ into a slow, full-repository scan every time it runs. All three are unacceptable
 trusting the system to keep their data safe.
 
 ### REQ-INTEGRITY-004: Damaged data is never reused for new content
-Status: draft
+Status: agreed
 Importance: must
 
 Stored data whose bytes may not match their metadata is never reused for new content, as far as
@@ -65,13 +65,12 @@ check has dealt with it. It holds for chunks and for whole-file content. New con
 the original data is stored again, intact.
 
 Data that a restored metadata backup references is reused only once the validity of that backup
-is known (REQ-MAINTENANCE-009 and REQ-MAINTENANCE-011 in
-[`maintenance.md`](maintenance.md)). Data that the backup references but that was overwritten or
-does not match its hash counts as damaged.
+is known (REQ-MAINTENANCE-009 in [`maintenance.md`](maintenance.md)). Data that the backup
+references but that was overwritten or does not match its hash counts as damaged.
 
 The software does not know of every possible damage. On a device that confirms writes before they
 are durable, data lost right after a regular end is not known to be damaged. It stays available for
-reuse until a recovery check finds it.
+reuse until a check finds it.
 
 Data that the verification of REQ-INTEGRITY-001 found damaged stays readable. The files that
 reference it stay in the tree as they are, unless the user remediates them.
