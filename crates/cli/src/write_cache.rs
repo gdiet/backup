@@ -373,9 +373,8 @@ impl WriteCache {
         }
     }
 
-    /// Reads `len` bytes at `position` - never more than [`Self::size`] minus `position` worth of
-    /// real data (the caller is expected to already clip against `size` itself, matching ordinary
-    /// short-read-at-EOF behavior; this does not clip on its own). A byte not covered by a
+    /// Reads up to `len` bytes at `position`. The result is short where the range reaches past
+    /// [`Self::size`], and empty from there on, as for any file. A byte not covered by a
     /// tracked entry is read from `original` (DESIGN-MOUNT-012's fallback, for a position still
     /// within the not-yet-shrunk-away part of the original content) or, past that, filled with
     /// zero.
@@ -385,9 +384,11 @@ impl WriteCache {
         len: u32,
         mut original: impl FnMut(u64, u32) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
-        let mut result = Vec::with_capacity(len as usize);
+        // A mount passes on the buffer size of the reading program. Without this limit, WinFSP
+        // hands the program zero bytes behind the end of the file as if they were content.
+        let end = position.saturating_add(u64::from(len)).min(self.size());
+        let mut result = Vec::with_capacity(end.saturating_sub(position) as usize);
         let mut pos = position;
-        let end = position + u64::from(len);
 
         let cached = self.cached_ranges();
         let mut cached = cached.into_iter().peekable();
@@ -547,6 +548,15 @@ mod tests {
         let data = cache.read(0, 11, no_original).unwrap();
         assert_eq!(data, b"hello world");
         assert_eq!(cache.size(), 11);
+    }
+
+    #[test]
+    fn a_read_across_the_end_is_short_and_one_behind_it_is_empty() {
+        let (mut cache, _dir) = cache(1000, 0);
+        cache.write(0, b"hello").unwrap();
+        assert_eq!(cache.read(3, 100, no_original).unwrap(), b"lo");
+        assert_eq!(cache.read(5, 100, no_original).unwrap(), b"");
+        assert_eq!(cache.read(50, 100, no_original).unwrap(), b"");
     }
 
     #[test]

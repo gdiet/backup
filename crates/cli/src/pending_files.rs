@@ -276,7 +276,7 @@ fn resolve_base(
 ) -> io::Result<Vec<u8>> {
     match base {
         Base::Content(Some(content_id)) => resolve_content(*content_id, position, len),
-        Base::Content(None) => Ok(vec![0u8; len as usize]),
+        Base::Content(None) => Ok(Vec::new()),
         Base::Chain(previous) => read_chain(previous, position, len, resolve_content),
     }
 }
@@ -611,6 +611,19 @@ mod tests {
         // the background job (not modeled in this test) has not run yet.
         let data = registry.read(1, 0, 2, &no_content).unwrap().unwrap();
         assert_eq!(data, b"hi");
+    }
+
+    #[test]
+    fn an_abandoned_generation_of_a_new_file_reads_as_empty() {
+        let (budget, dir) = budget_and_dir();
+        let registry = PendingFiles::new();
+        registry.open(1);
+        registry
+            .write(1, 0, b"hello", params(&budget, dir.path(), 0))
+            .unwrap();
+        registry.release(1).unwrap().mark_abandoned();
+        let data = registry.read(1, 0, 5, &no_content).unwrap().unwrap();
+        assert_eq!(data, b"");
     }
 
     #[test]
