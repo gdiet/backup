@@ -1,11 +1,12 @@
 # Deferred review findings: `dfs check`
 
-**Size**: small to medium **Context**: On 2026-12-30, a reviewer agent reviewed the branch
-`dfs-check` (3144abaf..3c5a0a95). The implementing agent fixed the critical finding and the
-important ones. It classified the findings below as deferred. No agent acts on them before the
-developer has decided: fix now, keep parked, or drop.
+**Size**: small to medium
 
-**Decision of the developer**: open
+**Context**: On 2026-12-30, a reviewer agent reviewed the branch `dfs-check` (3144abaf..3c5a0a95).
+The implementing agent fixed the critical finding and the important ones. It classified the findings
+below as deferred.
+
+**Decision of the developer**: fix now (2026-12-30)
 
 The text of the reviewer:
 
@@ -33,3 +34,17 @@ Found by the implementing agent while fixing the critical finding, not verified 
 - `dfs db-restore --verify` counts missing data as damage without looking whether the store as a
   whole is there. With `data/` missing, the restore is refused by default, because every file counts
   as affected. With a large `--max-affected-files`, files would become placeholders.
+
+## Done
+
+Fixed on 2026-12-30 by Claude Opus 5.6 on Linux (WSL2), on the branch `check-review-findings`:
+
+- **M1**: `dfs check` reports marked data that no file uses also if it does not read it.
+- **M2**: The number of such pieces that are intact again no longer depends on write access.
+- **M3**: `dfs reclaim` no longer keeps a deleted file whose damage is gone, even if its mark
+  stayed. The design describes it.
+- **M5**: Both behaviors have a test. Each test fails without the behavior.
+- **M7**: Ctrl+C ends the command at once while it checks the metadata, and cleanly after that.
+- **Recommendation**: The thorough metadata check runs `PRAGMA foreign_key_check`.
+- **`dfs db-restore --verify`**: The restore fails and changes nothing if `data/` is missing or
+  empty.

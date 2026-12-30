@@ -235,12 +235,14 @@ before it exits. Ctrl+C then leaves no lock file behind, and the next command do
 `dfs unlock`. On Linux and macOS, `SIGTERM` and `SIGHUP` take the same path.
 
 `dfs ingest` stops cleanly on the first Ctrl+C and releases the lock only on the second one
-(DESIGN-DURABILITY-005 in [`durable-group-commit.md`](durable-group-commit.md)). Every other
-command that holds the lock releases it and ends on the first Ctrl+C. These commands change the
-repository in database transactions, and `dfs db-restore` by renaming a complete copy over the
-database file. An abrupt end therefore leaves each change either done or not done, the same as the
-default action of Ctrl+C without a handler. A read-write mount needs no handler: its blocking mount
-call returns on Ctrl+C, and the lock is dropped on the regular path.
+(DESIGN-DURABILITY-005 in [`durable-group-commit.md`](durable-group-commit.md)). `dfs check` does
+the same once it has checked the metadata (DESIGN-INTEGRITY-006 in
+[`integrity-check.md`](integrity-check.md)). Every other command that holds the lock releases it and
+ends on the first Ctrl+C. These commands change the repository in database transactions, and
+`dfs db-restore` by renaming a complete copy over the database file. An abrupt end therefore leaves
+each change either done or not done, the same as the default action of Ctrl+C without a handler. A
+read-write mount needs no handler: its blocking mount call returns on Ctrl+C, and the lock is
+dropped on the regular path.
 
 The other threads of a command can still write in the moment between the release and the end of
 the process. A second process would have to take the lock and open the repository within that

@@ -20,6 +20,8 @@ pub(crate) type LockSlot = Mutex<Option<db::WriteLock>>;
 pub(crate) struct Interrupt {
     /// Set by the first Ctrl+C of a command that stops cleanly ([`Interrupt::graceful`]).
     pub(crate) stop: Arc<AtomicBool>,
+    /// Whether the first Ctrl+C only sets `stop`.
+    pub(crate) clean_stop: Arc<AtomicBool>,
     pub(crate) write_lock: Arc<LockSlot>,
 }
 
@@ -27,27 +29,51 @@ impl Interrupt {
     /// Installs the Ctrl+C handler of a command that stops cleanly. The first Ctrl+C sets
     /// [`Interrupt::stop`] and prints `stopping`. The second releases the write lock and exits.
     pub(crate) fn graceful(stopping: &'static str) -> Self {
-        Self::install(Some(stopping))
+        let interrupt = Self::graceful_later(stopping);
+        interrupt.stop_cleanly_from_now_on();
+        interrupt
+    }
+
+    /// Like [`Interrupt::immediate`] until [`Interrupt::stop_cleanly_from_now_on`] is called, and
+    /// like [`Interrupt::graceful`] after that.
+    pub(crate) fn graceful_later(stopping: &'static str) -> Self {
+        Self::install(stopping)
+    }
+
+    /// Ends the first phase of [`Interrupt::graceful_later`].
+    pub(crate) fn stop_cleanly_from_now_on(&self) {
+        self.clean_stop.store(true, Ordering::SeqCst);
     }
 
     /// Installs the Ctrl+C handler of a command that stops at once. The first Ctrl+C releases the
     /// write lock and exits. Everything such a command changes in the repository runs in
     /// database transactions, so an abrupt end leaves every change either done or not done.
     pub(crate) fn immediate() -> Self {
-        Self::install(None)
+        // Never stops cleanly, so it never prints a text.
+        Self::install("")
     }
 
-    fn install(stopping: Option<&'static str>) -> Self {
-        let interrupt = Interrupt {
+    /// The state of a command whose Ctrl+C handler is not installed.
+    pub(crate) fn new() -> Self {
+        Interrupt {
             stop: Arc::new(AtomicBool::new(false)),
+            clean_stop: Arc::new(AtomicBool::new(false)),
             write_lock: Arc::new(Mutex::new(None)),
-        };
+        }
+    }
+
+    /// What a Ctrl+C does: returns `true` if the command stops cleanly, `false` if it ends at once.
+    fn request_stop(stop: &AtomicBool, clean_stop: &AtomicBool) -> bool {
+        clean_stop.load(Ordering::SeqCst) && !stop.swap(true, Ordering::SeqCst)
+    }
+
+    fn install(stopping: &'static str) -> Self {
+        let interrupt = Self::new();
         let stop = Arc::clone(&interrupt.stop);
+        let clean_stop = Arc::clone(&interrupt.clean_stop);
         let write_lock = Arc::clone(&interrupt.write_lock);
         if let Err(err) = ctrlc::set_handler(move || {
-            if let Some(stopping) = stopping
-                && !stop.swap(true, Ordering::SeqCst)
-            {
+            if Self::request_stop(&stop, &clean_stop) {
                 eprintln!("{stopping}");
                 return;
             }
@@ -97,6 +123,17 @@ mod tests {
         let root = dir.path().join("repo");
         db::init_repository(&root, db::RepositorySettings::new(12, 1_700_000_000_000)).unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn a_ctrl_c_stops_cleanly_once_and_only_after_the_first_phase() {
+        let interrupt = Interrupt::new();
+        let ctrl_c = || Interrupt::request_stop(&interrupt.stop, &interrupt.clean_stop);
+        assert!(!ctrl_c());
+        interrupt.stop_cleanly_from_now_on();
+        assert!(ctrl_c());
+        assert!(interrupt.stop.load(Ordering::SeqCst));
+        assert!(!ctrl_c());
     }
 
     #[test]

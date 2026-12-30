@@ -75,6 +75,13 @@ impl db::Verifier for StoreVerifier<'_> {
         }
         result
     }
+
+    fn store_problem(&mut self) -> Option<String> {
+        self.store
+            .ensure_available()
+            .err()
+            .map(|err| err.to_string())
+    }
 }
 
 fn try_run(
@@ -543,6 +550,46 @@ mod tests {
             ),
             "got: {message}"
         );
+    }
+
+    /// A device that is not mounted must not turn the files into placeholders.
+    #[test]
+    fn db_restore_with_verify_refuses_if_the_stored_data_is_not_there() {
+        for empty in [false, true] {
+            let (_dir, repo_root, backup) = an_unknown_backup(false);
+            let data = db::data_dir(&repo_root);
+            let away = data.with_extension("away");
+            std::fs::rename(&data, &away).unwrap();
+            if empty {
+                std::fs::create_dir(&data).unwrap();
+            }
+            let restore = || {
+                try_run(
+                    &repo_root,
+                    false,
+                    &backup,
+                    verifying(1),
+                    0,
+                    &LockSlot::default(),
+                )
+            };
+
+            let message = restore().unwrap_err();
+
+            assert!(
+                message.starts_with("error: the stored data is not available: "),
+                "got: {message}"
+            );
+            assert!(message.contains("nothing was changed"), "got: {message}");
+            if empty {
+                std::fs::remove_dir(&data).unwrap();
+            }
+            std::fs::rename(&away, &data).unwrap();
+            let repo = db::open_repository(&repo_root).unwrap();
+            assert!(repo.resolve_path("/c.txt").unwrap().is_some());
+            drop(repo);
+            assert!(restore().unwrap().contains("backup validity: valid"));
+        }
     }
 
     fn done(reason: db::UnknownReason) -> db::Verification {

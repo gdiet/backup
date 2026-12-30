@@ -19,6 +19,13 @@ pub trait Verifier {
     /// Whether the bytes at `chunk.extents` match `chunk.original_hash()`. `Ok(false)` for wrong
     /// or missing bytes, `Err` for a chunk that could not be read. Neither ends the verification.
     fn verify_chunk(&mut self, chunk: &ChunkLocation) -> Result<bool, String>;
+
+    /// Why the store as a whole is not available, `None` if it is. Called after every chunk that
+    /// did not match or could not be read. A reason ends the verification, and the restore fails
+    /// with [`Error::StoreNotAvailable`].
+    fn store_problem(&mut self) -> Option<String> {
+        None
+    }
 }
 
 impl<F: FnMut(&ChunkLocation) -> Result<bool, String>> Verifier for F {
@@ -151,8 +158,11 @@ pub(crate) struct Outcome {
     pub(crate) unreadable: u64,
 }
 
-/// Lets `verifier` read every one of `candidates`.
-pub(crate) fn verify(candidates: &[Candidate], verifier: &mut dyn Verifier) -> Outcome {
+/// Lets `verifier` read every one of `candidates`. Fails if the store is not available.
+pub(crate) fn verify(
+    candidates: &[Candidate],
+    verifier: &mut dyn Verifier,
+) -> Result<Outcome, Error> {
     let (chunks, bytes) = amount(candidates);
     verifier.start(chunks, bytes);
     let mut outcome = Outcome {
@@ -162,18 +172,16 @@ pub(crate) fn verify(candidates: &[Candidate], verifier: &mut dyn Verifier) -> O
     };
     for candidate in candidates {
         match verifier.verify_chunk(&candidate.location) {
-            Ok(true) => {}
-            Ok(false) => {
-                outcome.mismatches += 1;
-                outcome.mismatched.insert(candidate.chunk_id);
-            }
-            Err(_) => {
-                outcome.unreadable += 1;
-                outcome.mismatched.insert(candidate.chunk_id);
-            }
+            Ok(true) => continue,
+            Ok(false) => outcome.mismatches += 1,
+            Err(_) => outcome.unreadable += 1,
         }
+        if let Some(reason) = verifier.store_problem() {
+            return Err(Error::StoreNotAvailable(reason));
+        }
+        outcome.mismatched.insert(candidate.chunk_id);
     }
-    outcome
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -446,7 +454,8 @@ mod tests {
                 started: &mut started,
                 called: &mut called,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(started, vec![(3, 60)]);
         assert_eq!(called, vec![1, 2, 3]);
         assert_eq!(outcome.mismatches, 1);
@@ -460,7 +469,7 @@ mod tests {
     #[test]
     fn a_closure_is_a_verifier() {
         let found = vec![candidate(1, 1, 10)];
-        let outcome = verify(&found, &mut |_: &ChunkLocation| Ok(false));
+        let outcome = verify(&found, &mut |_: &ChunkLocation| Ok(false)).unwrap();
         assert_eq!(outcome.mismatches, 1);
     }
 }

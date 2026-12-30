@@ -70,24 +70,28 @@ pub(crate) fn is_content_damaged(conn: &Connection, content_id: i64) -> Result<b
     }
 }
 
-/// Whether the tree entry `id` or one of its descendants has content marked damaged.
-pub(crate) fn subtree_has_damaged_content(conn: &Connection, id: i64) -> Result<bool, Error> {
-    conn.query_row(
+/// Whether the tree entry `id` or one of its descendants has one of the contents `damaged`.
+pub(crate) fn subtree_uses_one_of(
+    conn: &Connection,
+    id: i64,
+    damaged: &BTreeSet<i64>,
+) -> Result<bool, Error> {
+    let mut stmt = conn.prepare_cached(
         "WITH RECURSIVE subtree(id) AS ( \
            SELECT ?1 \
            UNION ALL \
            SELECT t.id FROM tree_entries t JOIN subtree s ON t.parent_id = s.id WHERE t.id != 0 \
          ) \
-         SELECT EXISTS ( \
-           SELECT 1 FROM subtree s \
-           JOIN tree_entries e ON e.id = s.id \
-           JOIN contents c ON c.id = e.content_id \
-           WHERE length(c.hash) = ?2 \
-         )",
-        params![id, DAMAGED_HASH_WIDTH as i64],
-        |row| row.get(0),
-    )
-    .map_err(Error::from)
+         SELECT e.content_id FROM subtree s JOIN tree_entries e ON e.id = s.id \
+         WHERE e.content_id IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if damaged.contains(&row.get(0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Extends the hash of row `id` in `table` (`chunks` or `contents`) if it is not extended yet.
@@ -730,6 +734,24 @@ mod tests {
         assert!(repo.deleted_entry_by_id(original).unwrap().is_some());
         assert_eq!(result.kept_damaged, 1);
         assert_eq!(result.purged, 0);
+    }
+
+    /// The mark stays, because the intact copy holds the length and hash.
+    #[test]
+    fn reclaim_purges_a_file_that_is_intact_again_although_its_mark_stayed() {
+        let (repo, _dir) = repo();
+        let empty = empty_content(&repo);
+        let (original, chunk, content) = file(&repo, 0, "a.txt", 0x7D);
+        repo.record_damage(&[chunk], DamageCheck::RecoveryCheck, 500, empty)
+            .unwrap();
+        file(&repo, 0, "copy.txt", 0x7D);
+        repo.clear_damage(&[chunk], 600).unwrap();
+        assert!(repo.is_content_damaged(content).unwrap());
+
+        let result = repo.reclaim(10_000, 0, false).unwrap();
+
+        assert_eq!(result.kept_damaged, 0);
+        assert!(repo.deleted_entry_by_id(original).unwrap().is_none());
     }
 
     #[test]

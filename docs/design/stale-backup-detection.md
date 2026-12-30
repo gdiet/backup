@@ -409,8 +409,13 @@ A chunk that cannot be read counts as a mismatch as well, and the answer reports
 separately. Ending the verification at a read error was considered and rejected. A permanent read
 error, such as a defective sector, would then make the backup impossible to restore, in exactly the
 situation a restore is meant for. The user sees that the cause was a read error, not overwritten
-data. After a temporary error, for example a device that was disconnected, the user restores
-again. After a permanent one, the user accepts the affected files as placeholders.
+data. After a temporary error, the user restores again. After a permanent one, the user accepts the
+affected files as placeholders.
+
+A store that is not there at all is a different case. If the directory `data/` is missing, cannot be
+listed or is empty, for example because its device is not mounted, the restore fails and changes
+nothing. Otherwise a high maximum of affected files would turn every file into a placeholder. The
+restore looks at `data/` after each chunk that mismatches or cannot be read.
 
 **What a mismatch does.** The mismatched chunks lead to their contents and live files, as for an
 invalid answer of DESIGN-MAINTENANCE-005. The answer is then "invalid", and the restore deals with

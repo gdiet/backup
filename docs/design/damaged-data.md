@@ -125,12 +125,14 @@ Status: implemented
 
 `dfs reclaim` (REQ-STORAGE-004 in
 [`../../requirements/functional/storage.md`](../../requirements/functional/storage.md)) skips every
-soft-deleted entry whose content is marked damaged. A soft-deleted directory is skipped as well if
-any of its descendants is such an entry. A directory cannot be purged while one of its descendants
-stays, so keeping the entry means keeping the directory. The mark is the extended hash of
-DESIGN-INTEGRITY-001, so no further column is needed. The option `--include-damaged` purges these
-entries too. The command prints how many entries it kept for this reason and names that option.
-It lives in `Repository::reclaim` in `crates/db/src/lib.rs`.
+soft-deleted entry whose content is known to be damaged. A soft-deleted directory is skipped as well
+if any of its descendants is such an entry. A directory cannot be purged while one of its
+descendants stays, so keeping the entry means keeping the directory. Content is known to be damaged
+if it has the mark of DESIGN-INTEGRITY-001 and its latest damage event does not say that the damage
+no longer exists. A mark can stay after the damage is gone (DESIGN-INTEGRITY-007 in
+[`integrity-check.md`](integrity-check.md)). The option `--include-damaged` purges these entries
+too. The command prints how many entries it kept for this reason and names that option. It lives in
+`Repository::reclaim` in `crates/db/src/lib.rs`.
 
 A specific entry is purged with `dfs del --purge` on its `[deleted]` path, or through
 `[purge-deleted]` in a mount. Neither looks at the mark, since the caller already chose that entry.

@@ -267,7 +267,8 @@ was replaced. The next `dfs check` then lists the file as no longer damaged. Onl
 reads the data can find this, not one with `--quick`.
 
 While the check runs, no import, no read-write mount and no `dfs reclaim` can run. The first Ctrl+C
-ends the check with a report for the part that is done. An import can run next to
+ends the check with a report for the part that is done. While the metadata database is still being
+checked, it ends the check at once and without a report. An import can run next to
 `--metadata-only`. If something was already written since that check began, a further import may
 refuse to start until the check is done.
 
@@ -371,11 +372,11 @@ compares restored files with their hashes.
   the original is kept as a deleted entry. `dfs damage-events` lists them as findings of the
   restore check.
 - A backup with the answer `unknown` is refused. With `--verify`, the restore reads the data that
-  the backup needs and compares it with its hashes. This turns the answer into `valid` or
-  `invalid`, and an invalid backup is handled as above. Data that cannot be read counts as
-  affected. While reading, the restore prints its progress to the error output every five seconds.
-  Afterwards it prints how many chunks it read, how many did not match, and how many could not be
-  read.
+  the backup needs and compares it with its hashes. This turns the answer into `valid` or `invalid`,
+  and an invalid backup is handled as above. Data that cannot be read counts as affected. If the
+  data directory is missing or empty, the restore fails and changes nothing. While reading, the
+  restore prints its progress to the error output every five seconds. Afterwards it prints how many
+  chunks it read, how many did not match, and how many could not be read.
 
 The result of a verification is not kept. A restore that is refused after a verification, because
 more files are affected than `--max-affected-files` allows, reads the data again when it is run

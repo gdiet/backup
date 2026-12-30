@@ -13,19 +13,9 @@ use crate::damage::{
 };
 use crate::{DamageAction, DamageCheck, DamageEvent, Error, tree};
 
-/// What [`crate::Repository::clear_damage`] did.
-#[derive(Debug, Default)]
-pub struct ClearedDamage {
-    /// One event per file whose data is intact again, ordered by path, or one without a path for a
-    /// content that no file uses.
-    pub events: Vec<DamageEvent>,
-    /// The number of chunks whose mark was removed and that no content uses.
-    pub chunks_without_content: u64,
-}
-
-/// Checks the structure of the metadata database, and without `quick` also compares every index
-/// with its table. Returns what SQLite found, empty for an intact database. An error that says
-/// that the database is damaged is a finding as well.
+/// Checks the structure of the metadata database. Without `quick`, also compares every index with
+/// its table, and looks for references to missing rows. Returns what SQLite found, empty for an
+/// intact database. An error that says that the database is damaged is a finding as well.
 pub(crate) fn check_metadata(conn: &Connection, quick: bool) -> Result<Vec<String>, Error> {
     let pragma = if quick {
         "PRAGMA quick_check(100)"
@@ -36,6 +26,12 @@ pub(crate) fn check_metadata(conn: &Connection, quick: bool) -> Result<Vec<Strin
     let result = (|| {
         for finding in conn.prepare(pragma)?.query_map([], |row| row.get(0))? {
             findings.push(finding?);
+        }
+        if findings == ["ok"] {
+            findings.clear();
+            if !quick {
+                findings = missing_references(conn)?;
+            }
         }
         Ok(())
     })();
@@ -49,10 +45,45 @@ pub(crate) fn check_metadata(conn: &Connection, quick: bool) -> Result<Vec<Strin
             findings.push(err.to_string());
         }
     }
-    if findings == ["ok"] {
-        findings.clear();
-    }
     Ok(findings)
+}
+
+/// One text per pair of tables with references to missing rows.
+fn missing_references(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut counts: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        *counts.entry((row.get(0)?, row.get(2)?)).or_default() += 1;
+    }
+    Ok(counts
+        .into_iter()
+        .map(|((table, parent), count)| {
+            format!("{table}: {count} row(s) refer to a missing row of {parent}")
+        })
+        .collect())
+}
+
+/// The chunks that are marked damaged and that no content uses.
+pub(crate) fn damaged_chunks_without_content(conn: &Connection) -> Result<BTreeSet<i64>, Error> {
+    conn.prepare(
+        "SELECT id FROM chunks c WHERE length(hash) = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM content_chunks WHERE chunk_id = c.id)",
+    )?
+    .query_map([DAMAGED_HASH_WIDTH as i64], |row| row.get(0))?
+    .collect::<Result<_, _>>()
+    .map_err(Error::from)
+}
+
+/// Whether an unmarked chunk holds the length and original hash of the marked chunk `chunk_id`, so
+/// that [`clear_damage`] has to keep the mark.
+pub(crate) fn has_unmarked_copy(conn: &Connection, chunk_id: i64) -> Result<bool, Error> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM chunks m JOIN chunks c \
+           ON c.length = m.length AND c.hash = substr(m.hash, 1, ?2) WHERE m.id = ?1)",
+    )?
+    .query_row(params![chunk_id, HASH_WIDTH as i64], |row| row.get(0))
+    .map_err(Error::from)
 }
 
 /// The contents that are marked damaged and whose latest event does not say that the damage no
@@ -119,23 +150,20 @@ pub(crate) fn clear_damage(
     conn: &Connection,
     intact_chunk_ids: &[i64],
     time_millis: i64,
-) -> Result<ClearedDamage, Error> {
+) -> Result<Vec<DamageEvent>, Error> {
     let contents = intact_again(conn, intact_chunk_ids)?;
-    let mut result = ClearedDamage::default();
     for &chunk_id in intact_chunk_ids {
-        let unmarked = unmark(conn, "chunks", chunk_id)?;
-        if unmarked && contents_using(conn, &[chunk_id])?.is_empty() {
-            result.chunks_without_content += 1;
-        }
+        unmark(conn, "chunks", chunk_id)?;
     }
+    let mut events = Vec::new();
     for content_id in contents {
         unmark(conn, "contents", content_id)?;
-        push_events(conn, content_id, time_millis, &mut result.events, |_| {
+        push_events(conn, content_id, time_millis, &mut events, |_| {
             DamageAction::NoLongerDamaged
         })?;
     }
-    store_events(conn, &mut result.events)?;
-    Ok(result)
+    store_events(conn, &mut events)?;
+    Ok(events)
 }
 
 /// The contents known to be damaged that have no damage left if the data of `intact_chunk_ids` is
@@ -227,18 +255,18 @@ fn push_events(
     Ok(())
 }
 
-/// Gives row `id` of `table` (`chunks` or `contents`) its original hash back. Returns `false` if
-/// it is not marked, or if another row holds the same length and hash.
-fn unmark(conn: &Connection, table: &str, id: i64) -> Result<bool, Error> {
+/// Gives row `id` of `table` (`chunks` or `contents`) its original hash back. Does nothing if it is
+/// not marked, or if another row holds the same length and hash.
+fn unmark(conn: &Connection, table: &str, id: i64) -> Result<(), Error> {
     // `OR IGNORE` skips the row if the unique constraint on length and hash would be violated.
-    let changed = conn.execute(
+    conn.execute(
         &format!(
             "UPDATE OR IGNORE {table} SET hash = substr(hash, 1, ?2) \
              WHERE id = ?1 AND length(hash) = ?3"
         ),
         params![id, HASH_WIDTH as i64, DAMAGED_HASH_WIDTH as i64],
     )?;
-    Ok(changed > 0)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -332,10 +360,9 @@ mod tests {
         let cleared = repo.clear_damage(&[c], 600).unwrap();
 
         assert_eq!(
-            short(&cleared.events),
+            short(&cleared),
             [(DamageAction::NoLongerDamaged, Some("/a.txt"))]
         );
-        assert_eq!(cleared.chunks_without_content, 0);
         assert_eq!(repo.find_chunk(10, &[1; 20]).unwrap(), Some(c));
         assert!(!repo.is_content_damaged(content).unwrap());
         assert_eq!(
@@ -344,7 +371,7 @@ mod tests {
         );
         assert_eq!(
             repo.damage_events().unwrap().last(),
-            cleared.events.last(),
+            cleared.last(),
             "the event is stored"
         );
         assert!(repo.known_damaged_contents().unwrap().is_empty());
@@ -357,10 +384,10 @@ mod tests {
         let content = content(&repo, 3, &[c1, c2]);
         repo.record_verified_damage(&[c1, c2], &[], 500).unwrap();
 
-        assert_eq!(repo.clear_damage(&[c1], 600).unwrap().events, []);
+        assert_eq!(repo.clear_damage(&[c1], 600).unwrap(), []);
         assert!(repo.is_content_damaged(content).unwrap());
 
-        assert_eq!(repo.clear_damage(&[c2], 700).unwrap().events.len(), 1);
+        assert_eq!(repo.clear_damage(&[c2], 700).unwrap().len(), 1);
         assert!(!repo.is_content_damaged(content).unwrap());
     }
 
@@ -386,7 +413,7 @@ mod tests {
         repo.record_verified_damage(&chunks, &[], 500).unwrap();
 
         let start = std::time::Instant::now();
-        assert_eq!(repo.clear_damage(&chunks, 600).unwrap().events.len(), 1);
+        assert_eq!(repo.clear_damage(&chunks, 600).unwrap().len(), 1);
         let elapsed = start.elapsed();
         assert!(elapsed.as_secs() < 3, "took {elapsed:?}");
     }
@@ -398,7 +425,7 @@ mod tests {
         let content = repo.find_or_create_content(99, &[2; 20], &[c]).unwrap();
         repo.record_verified_damage(&[c], &[content], 500).unwrap();
 
-        assert_eq!(repo.clear_damage(&[c], 600).unwrap().events, []);
+        assert_eq!(repo.clear_damage(&[c], 600).unwrap(), []);
         assert!(repo.is_content_damaged(content).unwrap());
     }
 
@@ -422,12 +449,12 @@ mod tests {
         let cleared = repo.clear_damage(&[c], 600).unwrap();
 
         assert_eq!(
-            short(&cleared.events),
+            short(&cleared),
             [(DamageAction::NoLongerDamaged, Some("/a.txt"))]
         );
         assert!(repo.is_content_damaged(damaged).unwrap());
         assert!(repo.known_damaged_contents().unwrap().is_empty());
-        assert_eq!(repo.clear_damage(&[c], 700).unwrap().events, []);
+        assert_eq!(repo.clear_damage(&[c], 700).unwrap(), []);
     }
 
     #[test]
@@ -446,16 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn clearing_a_chunk_without_a_content_counts_it() {
+    fn a_chunk_without_a_content_is_known_and_cleared() {
         let (repo, _dir) = repo();
         let c = chunk(&repo, 1);
         repo.record_verified_damage(&[c], &[], 500).unwrap();
         assert_eq!(repo.find_chunk(10, &[1; 20]).unwrap(), None);
+        assert_eq!(
+            repo.damaged_chunks_without_content().unwrap(),
+            BTreeSet::from([c])
+        );
+        assert!(!repo.has_unmarked_copy(c).unwrap());
 
         let cleared = repo.clear_damage(&[c], 600).unwrap();
 
-        assert_eq!(cleared.events, []);
-        assert_eq!(cleared.chunks_without_content, 1);
+        assert_eq!(cleared, []);
+        assert_eq!(
+            repo.damaged_chunks_without_content().unwrap(),
+            BTreeSet::new()
+        );
         assert_eq!(repo.find_chunk(10, &[1; 20]).unwrap(), Some(c));
     }
 
@@ -474,6 +509,31 @@ mod tests {
         for quick in [false, true] {
             assert_eq!(repo.check_metadata(quick).unwrap(), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_reference_to_a_missing_row_is_a_finding() {
+        let (repo, _dir) = repo();
+        let c = chunk(&repo, 1);
+        let content = content(&repo, 2, &[c]);
+        repo.settle_file(0, "a.txt", 100, content).unwrap();
+        repo.settle_file(0, "b.txt", 100, content).unwrap();
+        repo.with_connection(|conn, _cache| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM contents; PRAGMA foreign_keys = ON;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            repo.check_metadata(false).unwrap(),
+            [
+                "content_chunks: 1 row(s) refer to a missing row of contents",
+                "tree_entries: 2 row(s) refer to a missing row of contents",
+            ]
+        );
+        assert_eq!(repo.check_metadata(true).unwrap(), Vec::<String>::new());
     }
 
     #[test]

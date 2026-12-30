@@ -53,7 +53,6 @@ pub use space::SpaceReport;
 pub use stats::{RepositoryStats, Stats};
 pub use tree::{DeletedEntry, Entry, EntryKind, PurgeResult, SettleOutcome};
 pub use validity::{BackupCheck, UnknownReason, Validity, Verification, check_backup};
-pub use verification::ClearedDamage;
 
 // Repository on-disk layout - DESIGN-REPOSITORY-001 in
 // docs/design/repository-layout.md.
@@ -100,6 +99,9 @@ pub enum Error {
     /// permission), unlike [`open_repository`], which always migrates automatically
     /// (DESIGN-METADATA-005).
     SchemaNeedsMigration(PathBuf),
+    /// The stored data as a whole is not available, for the reason given, so a backup cannot be
+    /// verified.
+    StoreNotAvailable(String),
     /// The metadata database holds no settings. Every repository has them from the start, so the
     /// database lost them.
     NoSettings,
@@ -287,6 +289,11 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
+            Error::StoreNotAvailable(reason) => write!(
+                f,
+                "the stored data is not available: {reason}. The backup cannot be verified, and \
+                 nothing was changed"
+            ),
             Error::NoSettings => write!(f, "the metadata database holds no repository settings"),
             Error::ReadOnlyMediumNotAsserted(err) => {
                 write!(
@@ -1190,7 +1197,7 @@ impl Repository {
     /// sweep, as another qualifying entry's descendant) is skipped rather than treated as an error.
     ///
     /// Unless `include_damaged` is `true`, a qualifying entry is kept if it or one of its
-    /// descendants has content marked damaged (DESIGN-INTEGRITY-004 in
+    /// descendants has content that is in [`Self::known_damaged_contents`] (DESIGN-INTEGRITY-004 in
     /// `docs/design/damaged-data.md`), and counted in [`ReclaimResult::kept_damaged`].
     ///
     /// Afterwards, it deletes every chunk that no content links (DESIGN-STORE-009 in
@@ -1218,13 +1225,19 @@ impl Repository {
             .map_err(Error::from)
         })?;
 
+        let damaged = if include_damaged {
+            BTreeSet::new()
+        } else {
+            self.known_damaged_contents()?
+        };
+
         let mut result = ReclaimResult::default();
         for id in ids {
-            let damaged = !include_damaged
+            let keep = !damaged.is_empty()
                 && self
-                    .with_connection(|conn, _cache| damage::subtree_has_damaged_content(conn, id))
+                    .with_connection(|conn, _cache| damage::subtree_uses_one_of(conn, id, &damaged))
                     .map_err(|err| result.stopped(err))?;
-            if damaged {
+            if keep {
                 result.kept_damaged += 1;
                 continue;
             }
@@ -1599,7 +1612,8 @@ impl Repository {
 
     /// Checks the metadata database itself (DESIGN-INTEGRITY-005 in
     /// `docs/design/integrity-check.md`): its structure, and without `quick` also every index
-    /// against its table. Returns what SQLite found, empty for an intact database.
+    /// against its table and every reference between tables. Returns what SQLite found, empty for
+    /// an intact database.
     pub fn check_metadata(&self, quick: bool) -> Result<Vec<String>, Error> {
         self.with_connection(|conn, _cache| verification::check_metadata(conn, quick))
     }
@@ -1659,6 +1673,17 @@ impl Repository {
         self.with_connection(|conn, _cache| verification::known_damaged_contents(conn))
     }
 
+    /// The chunks that are marked damaged and that no content uses.
+    pub fn damaged_chunks_without_content(&self) -> Result<BTreeSet<i64>, Error> {
+        self.with_connection(|conn, _cache| verification::damaged_chunks_without_content(conn))
+    }
+
+    /// Whether an intact copy of the marked chunk `chunk_id` was stored after it was marked. In
+    /// this case, [`Self::clear_damage`] keeps its mark.
+    pub fn has_unmarked_copy(&self, chunk_id: i64) -> Result<bool, Error> {
+        self.with_connection(|conn, _cache| verification::has_unmarked_copy(conn, chunk_id))
+    }
+
     /// Records what the integrity check found, in one transaction (DESIGN-INTEGRITY-006): marks
     /// the chunks `chunk_ids`, every content that uses one of them, and the contents
     /// `content_ids`. All files stay in the tree. Returns one event per file of each content that
@@ -1683,13 +1708,14 @@ impl Repository {
 
     /// Removes the damage marks of the chunks `intact_chunk_ids`, whose data the integrity check
     /// found intact, and of every content without other damage, in one transaction
-    /// (DESIGN-INTEGRITY-007). A mark stays if an intact copy was stored in the meantime. The
-    /// returned events name the files either way.
+    /// (DESIGN-INTEGRITY-007). A mark stays if an intact copy was stored in the meantime. Returns
+    /// one event per file whose data is intact again, either way, ordered by path, or one without a
+    /// path for a content that no file uses.
     pub fn clear_damage(
         &self,
         intact_chunk_ids: &[i64],
         time_millis: i64,
-    ) -> Result<ClearedDamage, Error> {
+    ) -> Result<Vec<DamageEvent>, Error> {
         self.with_transaction(|conn, _cache| {
             verification::clear_damage(conn, intact_chunk_ids, time_millis)
         })
@@ -2261,7 +2287,8 @@ fn read_settings(conn: &Connection) -> Result<RepositorySettings, Error> {
 /// Then the copy is checked against the overwrite record (DESIGN-MAINTENANCE-006). If the record
 /// cannot answer, `verifier` reads the chunks of the backup that the live metadata does not hold
 /// (DESIGN-MAINTENANCE-008). Without a verifier, such a backup is refused with
-/// [`Error::BackupValidityUnknown`], unless nothing needs reading. Chunks that mismatch or cannot
+/// [`Error::BackupValidityUnknown`], unless nothing needs reading. If the verifier reports that the
+/// store is not available, the restore fails with [`Error::StoreNotAvailable`]. Chunks that mismatch or cannot
 /// be read make the backup invalid. An invalid backup is refused with [`Error::BackupInvalid`] if
 /// more live files are affected than [`RestoreOptions::max_affected_files`]. Otherwise its affected
 /// chunks are marked damaged in the copy, and every affected live file becomes an empty placeholder
@@ -2380,7 +2407,7 @@ fn prepare_restore_copy(
         let (chunks, bytes) = backup_verification::amount(&candidates);
         let outcome = match verifier {
             _ if chunks == 0 => None,
-            Some(verifier) => Some(backup_verification::verify(&candidates, verifier)),
+            Some(verifier) => Some(backup_verification::verify(&candidates, verifier)?),
             None => {
                 return Err(Error::BackupValidityUnknown {
                     reason: reason.clone(),

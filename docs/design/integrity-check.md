@@ -38,10 +38,11 @@ files to them.
 
 **Metadata first.** A check of the whole repository begins with the metadata database. By default it
 runs SQLite's `PRAGMA integrity_check`, which checks the structure of the database and compares
-every index with its table. With `--quick` it runs `PRAGMA quick_check`, which leaves out that
-comparison. If the check finds an error, the command stops and points to `dfs db-restore`. It does
-not write into a damaged database. A check of a path leaves this step out, because it would dominate
-the time for a single file.
+every index with its table. It then runs `PRAGMA foreign_key_check`, which finds references to
+missing rows, such as a file entry whose content is gone. With `--quick` it only runs
+`PRAGMA quick_check`, which leaves out the comparison and the references. If the check finds an
+error, the command stops and points to `dfs db-restore`. It does not write into a damaged database.
+A check of a path leaves this step out, because it would dominate the time for a single file.
 
 Both read the database in single pages and in an order that jumps around. The command therefore
 reads the file once from beginning to end before it opens the repository. Measured with 2 million
@@ -52,6 +53,8 @@ files, a database of 635 MB, on an SSD with an empty cache:
 | requests to the device | 142,000 | 158 |
 | `quick_check` | 19.5 s | 1.1 to 1.7 s |
 | `integrity_check` | 33 s | 9 to 14 s |
+
+With the database in memory, `foreign_key_check` adds 0.3 s to this.
 
 On a hard disk, with several milliseconds per request, the difference is much larger. Reading ahead
 does not help as far as the database does not fit into memory.
@@ -111,7 +114,9 @@ seconds while it runs, so an abrupt end loses little. Files outside the given pa
 damaged data. They are marked as well, and the report says how many there are.
 
 **Ctrl+C.** The first Ctrl+C ends the check after the current chunk. The command then records its
-findings and prints the report for the part that is done. The second one ends it at once.
+findings and prints the report for the part that is done. The second one ends it at once. While the
+command still checks the metadata, the first Ctrl+C already ends it at once. SQLite does this check
+in one step that can take a while, and there is nothing yet to report or to record.
 
 **A recovery check that is due runs first.** After an abrupt end of a write session, the recovery
 check replaces files with damaged recent data by placeholders (DESIGN-DURABILITY-005 in
@@ -183,9 +188,15 @@ all of its chunks.
 
 **The same data was stored again in the meantime.** Deduplication ignores marked data, so a later
 ingest of the same file stored an intact second copy. Only one unmarked row can exist for the same
-length and hash. The mark then stays. This does no harm, because it only keeps the data from being
-reused, and the other copy takes that role. The file counts as intact, and "no longer damaged" is
-reported and recorded once, which the damage events show.
+length and hash. The mark then stays. It only keeps the data from being reused, and the other copy
+takes that role. The file counts as intact, also for `dfs reclaim` (DESIGN-INTEGRITY-004 in
+[`damaged-data.md`](damaged-data.md)). "No longer damaged" is reported and recorded once, which the
+damage events show.
+
+**Damaged data that no file uses.** It has no damage events, so only its mark tells that it is
+damaged. A check that does not read it, because of `--quick` or a Ctrl+C, reports it as damaged. If
+an intact copy keeps such a mark in place, `--quick` goes on to report it, although a full check
+finds the data intact. `dfs reclaim` deletes data that no file uses, and the mark with it.
 
 **Placeholders stay.** If the recovery check had replaced a file by a placeholder, the original is a
 deleted entry. The report names it as no longer damaged, and the user can restore it. The command

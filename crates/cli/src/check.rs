@@ -109,9 +109,8 @@ struct Findings {
 /// Writes a progress line to `progress` from time to time.
 ///
 /// Fails if the store is not available, also if it disappears during the check, and if a data file
-/// cannot be opened for lack of permission. What was found
-/// since the last recording is dropped in that case, because it can be a result of the
-/// disappearing.
+/// cannot be opened for lack of permission. What was found since the last recording is dropped in
+/// that case, because it can be a result of the disappearing.
 pub(crate) fn check_data(
     run: &CheckRun<'_>,
     progress: &mut dyn Write,
@@ -120,6 +119,14 @@ pub(crate) fn check_data(
         .repo
         .known_damaged_contents()
         .map_err(CheckError::Metadata)?;
+    // Data that no file uses belongs to no path.
+    let known_pieces = match run.scope {
+        db::CheckScope::Repository => run
+            .repo
+            .damaged_chunks_without_content()
+            .map_err(CheckError::Metadata)?,
+        db::CheckScope::Entry(_) => BTreeSet::new(),
+    };
     let totals = run
         .repo
         .begin_check(run.scope)
@@ -133,17 +140,27 @@ pub(crate) fn check_data(
         .repo
         .intact_again(&findings.intact_again)
         .map_err(CheckError::Metadata)?;
-    let mut chunks_without_content = 0;
+    let mut unread_pieces = known_pieces.clone();
+    let mut pieces_intact_again = 0;
+    for chunk_id in &findings.intact_again {
+        // A kept mark is not reported, because it would come up again in every check.
+        if unread_pieces.remove(chunk_id)
+            && !run
+                .repo
+                .has_unmarked_copy(*chunk_id)
+                .map_err(CheckError::Metadata)?
+        {
+            pieces_intact_again += 1;
+        }
+    }
     if run.record {
-        chunks_without_content = run
-            .repo
+        run.repo
             .clear_damage(&findings.intact_again, run.now_millis)
-            .map_err(CheckError::Metadata)?
-            .chunks_without_content;
+            .map_err(CheckError::Metadata)?;
     }
     let mut report = Report::new(run, &findings, totals, stopped);
-    report.add_damage(run, &findings, &known, &intact_again)?;
-    report.add_intact_again(run, &intact_again, chunks_without_content)?;
+    report.add_damage(run, &findings, &known, &intact_again, unread_pieces)?;
+    report.add_intact_again(run, &intact_again, pieces_intact_again)?;
     Ok(CheckResult {
         report: report.lines.join("\n"),
         damaged: report.damaged,
@@ -313,16 +330,19 @@ impl Report {
         }
     }
 
-    /// Adds the damaged files. `known` are the contents that counted as damaged before the check.
+    /// Adds the damaged files. `known` are the contents that counted as damaged before the check,
+    /// and `known_pieces` the damaged chunks without a file that it did not find intact.
     fn add_damage(
         &mut self,
         run: &CheckRun<'_>,
         findings: &Findings,
         known: &BTreeSet<i64>,
         intact_again: &BTreeSet<i64>,
+        known_pieces: BTreeSet<i64>,
     ) -> Result<(), CheckError> {
         let mut kinds: BTreeMap<i64, BTreeSet<Kind>> = BTreeMap::new();
-        let mut without_file: BTreeSet<i64> = findings.chunks.keys().copied().collect();
+        let mut without_file = known_pieces;
+        without_file.extend(findings.chunks.keys());
         let chunk_ids: Vec<i64> = findings.chunks.keys().copied().collect();
         for (chunk_id, content_id) in run
             .repo
@@ -437,10 +457,10 @@ impl Report {
         &mut self,
         run: &CheckRun<'_>,
         contents: &BTreeSet<i64>,
-        chunks_without_content: u64,
+        pieces_intact_again: u64,
     ) -> Result<(), CheckError> {
         let mut paths = Vec::new();
-        let mut pieces = chunks_without_content;
+        let mut pieces = pieces_intact_again;
         for file in run
             .repo
             .affected_files(run.scope, contents)
@@ -570,6 +590,8 @@ fn try_run(
         check_metadata(&repo)?;
         println!("the metadata database is intact");
     }
+    // Before this, there is no report to give and nothing to record.
+    interrupt.stop_cleanly_from_now_on();
     if write_lock.is_some() {
         match recovery_check::run_before_write_session(&repo, &store, now_millis, &interrupt.stop) {
             Ok(None) => {}
@@ -623,7 +645,9 @@ pub fn run(repo_path: &Path, default_path_used: bool, options: &Options, now_mil
     let interrupt = if options.metadata_only {
         Interrupt::immediate()
     } else {
-        Interrupt::graceful("stopping after the current step; press Ctrl+C again to stop at once")
+        Interrupt::graceful_later(
+            "stopping after the current step; press Ctrl+C again to stop at once",
+        )
     };
     let result = match db::ensure_repository_exists(repo_path) {
         Err(db::Error::NoRepositoryHere(_)) if default_path_used => Err(Failure::Error(format!(
@@ -938,6 +962,39 @@ mod tests {
     }
 
     #[test]
+    fn known_damage_without_a_file_is_reported_without_reading_it() {
+        let f = Fixture::new();
+        f.chunk(1, 0);
+        f.damage(0);
+        f.check(ALL, false);
+
+        let result = f.check(ALL, true);
+        assert!(result.damaged);
+        let line = "\n1 damaged piece(s) of data that no file uses";
+        assert!(result.report.ends_with(line), "{}", result.report);
+
+        let stop = AtomicBool::new(true);
+        let result = check_data(&f.run(ALL, false, &stop), &mut std::io::sink()).unwrap();
+        assert!(result.stopped && result.damaged);
+        assert!(result.report.ends_with(line), "{}", result.report);
+    }
+
+    /// The mark stays, because the copy holds the length and hash.
+    #[test]
+    fn data_without_a_file_that_has_an_intact_copy_is_not_reported_in_every_check() {
+        let f = Fixture::new();
+        f.chunk(1, 0);
+        f.damage(0);
+        f.check(ALL, false);
+        f.file(0, "a", 1, &[f.chunk(1, 200)]);
+        f.repair(0, 1);
+        assert_eq!(
+            f.check(ALL, false).report,
+            "checked 200 bytes in 2 chunk(s)\nno damage found"
+        );
+    }
+
+    #[test]
     fn a_wrong_recorded_length_is_damage() {
         let f = Fixture::new();
         let c = f.chunk(1, 0);
@@ -993,6 +1050,41 @@ mod tests {
             "{err}"
         );
         assert_eq!(f.events(), 0);
+    }
+
+    /// Here, reading fails with an error, instead of finding no data.
+    #[test]
+    #[cfg(unix)]
+    fn a_store_that_disappears_with_a_read_error_ends_the_check_without_marks() {
+        let f = Fixture::new();
+        f.file(0, "a", 1, &[f.chunk(1, 0)]);
+        f.file(0, "b", 2, &[f.chunk(2, DATA_FILE)]);
+        let data = f.data_dir();
+        let mut progress = OnFirstLine {
+            f: || {
+                std::fs::rename(&data, data.with_extension("gone")).unwrap();
+                std::fs::write(&data, b"not a directory").unwrap();
+            },
+            text: RefCell::default(),
+        };
+        let stop = AtomicBool::new(false);
+        let err = check_data(&f.run(ALL, false, &stop), &mut progress).unwrap_err();
+        assert!(matches!(err, CheckError::Store(_)), "{err}");
+        assert_eq!(f.events(), 0);
+    }
+
+    #[test]
+    fn findings_are_recorded_while_the_check_runs() {
+        let f = damaged();
+        let mut recorded = 0;
+        let mut progress = OnFirstLine {
+            f: || recorded = f.events(),
+            text: RefCell::default(),
+        };
+        let stop = AtomicBool::new(false);
+        check_data(&f.run(ALL, false, &stop), &mut progress).unwrap();
+        assert_eq!(recorded, 3);
+        assert_eq!(f.events(), 4);
     }
 
     #[test]
@@ -1064,6 +1156,9 @@ mod tests {
     #[test]
     fn without_recording_the_report_is_the_same_and_nothing_is_written() {
         let f = damaged();
+        // No file uses this data.
+        f.chunk(3, 200);
+        f.store.write(200, b"damage").unwrap();
         let stop = AtomicBool::new(false);
         let read_only = db::open_repository_read_only(&f.dir.path().join("repo")).unwrap();
         let check = || {
@@ -1081,7 +1176,12 @@ mod tests {
         assert_eq!(report, format!("{note}{}", f.check(ALL, false).report));
 
         f.repair(0, 2);
+        f.repair(200, 3);
         let report = check();
+        assert!(
+            report.ends_with("no file uses no longer damaged"),
+            "{report}"
+        );
         assert_eq!(f.events(), 4);
         assert_eq!(report, format!("{note}{}", f.check(ALL, false).report));
     }
@@ -1114,6 +1214,28 @@ mod tests {
             "checking: 100 bytes of 200 bytes, less than a minute left\n\
              checking: 200 bytes of 200 bytes, less than a minute left\n"
         );
+    }
+
+    /// Ctrl+C ends the command at once while it checks the metadata, and cleanly after that.
+    #[test]
+    fn ctrl_c_stops_cleanly_only_after_the_check_of_the_metadata() {
+        let clean_stop_after = |repo_root: &Path| {
+            let options = Options {
+                path: None,
+                quick: false,
+                metadata_only: false,
+                assume_read_only_medium: false,
+            };
+            let interrupt = Interrupt::new();
+            let ok = try_run(repo_root, &options, NOW, &interrupt).is_ok();
+            (ok, interrupt.clean_stop.load(Ordering::SeqCst))
+        };
+        let Fixture { repo, dir, .. } = Fixture::new();
+        drop(repo);
+        let repo_root = dir.path().join("repo");
+        assert_eq!(clean_stop_after(&repo_root), (true, true));
+        std::fs::write(repo_root.join("meta/repository.sqlite3"), b"").unwrap();
+        assert_eq!(clean_stop_after(&repo_root), (false, false));
     }
 
     #[test]
