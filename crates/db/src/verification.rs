@@ -467,7 +467,7 @@ mod tests {
             open_repository(&repo_root),
             crate::open_repository_read_only(&repo_root),
         ] {
-            let err = result.err().expect("the open must fail");
+            let err = result.expect_err("the open must fail");
             assert!(err.is_database_damage(), "got: {err}");
             assert!(!err.is_missing_write_access(), "got: {err}");
         }
@@ -494,7 +494,7 @@ mod tests {
         set_mode(0o755);
         if write_protected {
             for result in results {
-                let err = result.err().expect("the open must fail");
+                let err = result.expect_err("the open must fail");
                 assert!(err.is_missing_write_access(), "got: {err}");
                 assert!(!err.is_database_damage(), "got: {err}");
             }

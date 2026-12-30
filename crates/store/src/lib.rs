@@ -357,6 +357,35 @@ impl ByteStore {
         })
     }
 
+    /// The backing files of the range from `start` to `stop` that are missing, or too short to hold
+    /// their part of it, relative to the store's own data directory. Compares only file lengths and
+    /// reads no data.
+    pub fn missing_or_short(&self, start: u64, stop: u64) -> io::Result<Vec<PathBuf>> {
+        let mut position = start;
+        let mut missing_or_short = Vec::new();
+        while position < stop {
+            let (path, relative_path, offset_in_file, room) = self.locate(position);
+            let n = (stop - position).min(room);
+            let len = match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata.len(),
+                Ok(_) => 0,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+                Err(err) => return Err(err),
+            };
+            if len < offset_in_file + n {
+                missing_or_short.push(relative_path);
+            }
+            position += n;
+        }
+        Ok(missing_or_short)
+    }
+
+    /// Fails if the data directory does not exist or cannot be listed. [`ByteStore::read`] does not
+    /// tell a missing store from missing data.
+    pub fn ensure_available(&self) -> io::Result<()> {
+        fs::read_dir(&self.data_dir)?.next().transpose().map(|_| ())
+    }
+
     /// Shrinks the store so no byte at or beyond `len` remains: deletes files entirely past
     /// `len`, truncates the one file straddling it, and removes any directory this empties.
     ///
@@ -640,6 +669,42 @@ mod tests {
                 ]
             }
         );
+    }
+
+    #[test]
+    fn an_extent_across_two_data_files_names_the_missing_one() {
+        let (_dir, store) = store();
+        store.write(FILE_SIZE - 5, &[1; 5]).unwrap();
+        let second = PathBuf::from("00").join("00").join("0100000000");
+        assert_eq!(
+            store.missing_or_short(FILE_SIZE - 5, FILE_SIZE).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            store
+                .missing_or_short(FILE_SIZE - 5, FILE_SIZE + 5)
+                .unwrap(),
+            vec![second]
+        );
+    }
+
+    #[test]
+    fn a_cut_off_file_is_short() {
+        let (_dir, store) = store();
+        store.write(0, &[1; 10]).unwrap();
+        let first = PathBuf::from("00").join("00").join("0000000000");
+        assert!(store.missing_or_short(5, 10).unwrap().is_empty());
+        assert_eq!(store.missing_or_short(5, 11).unwrap(), vec![first]);
+    }
+
+    #[test]
+    fn a_missing_data_directory_is_not_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = ByteStore::new(&data, true);
+        assert!(store.ensure_available().is_err());
+        fs::create_dir(&data).unwrap();
+        assert!(store.ensure_available().is_ok());
     }
 
     #[test]
