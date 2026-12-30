@@ -29,7 +29,9 @@ cargo_registry_vol="dfs-windows-cross-cargo-registry"
 
 mkdir -p "$out_dir"
 
-docker build -t "$image_tag" -f "$repo_root/docker/windows-cross/Dockerfile" "$repo_root"
+rust_version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo_root/rust-toolchain.toml")"
+docker build -t "$image_tag" --build-arg "RUST_VERSION=$rust_version" \
+    -f "$repo_root/docker/windows-cross/Dockerfile" "$repo_root"
 
 docker volume create "$cache_vol" >/dev/null
 docker volume create "$cargo_registry_vol" >/dev/null

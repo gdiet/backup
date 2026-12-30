@@ -11,7 +11,10 @@
 # Build/run via scripts/build-windows-docker.sh (from the repo root), which
 # sets up the cache volumes this image expects.
 
-FROM rust:1.97-slim-bookworm
+# The version of ../../rust-toolchain.toml, passed by the build script. With another one, rustup
+# installs the pinned toolchain without the Windows target added below, and the build fails.
+ARG RUST_VERSION
+FROM rust:${RUST_VERSION}-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         clang \
