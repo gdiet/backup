@@ -1,4 +1,5 @@
 mod backpressure;
+mod check;
 mod chunk_check;
 mod content_reader;
 mod create_repo;
@@ -346,6 +347,28 @@ enum Commands {
         /// executable.
         #[arg(long)]
         repository: Option<PathBuf>,
+    },
+    // REQ-INTEGRITY-001, designed in docs/design/integrity-check.md.
+    /// Checks whether the stored data is still what it was when it was stored, and lists the
+    /// damaged files. Exit code 0 means no damage, 3 means damage, 1 means that the check could not
+    /// be done.
+    Check {
+        /// Repository path. Defaults to a `dedupfs-repository` directory next to the dfs
+        /// executable.
+        #[arg(long)]
+        repository: Option<PathBuf>,
+        /// The file or directory in the repository to check. Without it, the whole repository is
+        /// checked: the metadata database and all stored data, also that of deleted files.
+        path: Option<String>,
+        /// Reads no stored data. This is fast, but finds only missing or cut off data. The
+        /// metadata database is checked less thoroughly as well.
+        #[arg(long)]
+        quick: bool,
+        /// Checks only the metadata database, not the stored data.
+        #[arg(long, conflicts_with = "path")]
+        metadata_only: bool,
+        #[command(flatten)]
+        read_only_medium: ReadOnlyMediumArgs,
     },
     // DESIGN-DURABILITY-005 in docs/design/durable-group-commit.md.
     /// Runs the recovery check that is due after a write session did not end regularly.
@@ -753,6 +776,27 @@ fn main() {
             let (path, default_path_used) = resolve_repo_path(repository);
             usage_log::log_invocation(&db::meta_dir(&path), &top, &matches, time_millis);
             unlock::run(&path, default_path_used);
+        }
+        Commands::Check {
+            repository,
+            path,
+            quick,
+            metadata_only,
+            read_only_medium,
+        } => {
+            let (repository, default_path_used) = resolve_repo_path(repository);
+            usage_log::log_invocation(&db::meta_dir(&repository), &top, &matches, time_millis);
+            check::run(
+                &repository,
+                default_path_used,
+                &check::Options {
+                    path,
+                    quick,
+                    metadata_only,
+                    assume_read_only_medium: read_only_medium.assume_read_only_medium,
+                },
+                time_millis,
+            );
         }
         Commands::RecoveryCheck { repository, force } => {
             let (path, default_path_used) = resolve_repo_path(repository);

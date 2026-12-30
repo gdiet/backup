@@ -107,6 +107,10 @@ pub enum Error {
     /// the assertion was unnecessary here, and is refused rather than silently indulged
     /// (DESIGN-METADATA-013 in `docs/design/metadata-storage.md`).
     AssumedReadOnlyMediumWasUnnecessary(PathBuf),
+    /// [`open_repository_read_only_with_medium_assertion`] could not open the repository, because
+    /// this process cannot write to it, and `--assume-read-only-medium` was not given
+    /// (DESIGN-METADATA-013 in `docs/design/metadata-storage.md`). Carries the error of the open.
+    ReadOnlyMediumNotAsserted(Box<Error>),
     /// A [`Repository`] opened via [`open_repository_read_only`] was asked to perform a
     /// repository-mutating operation - refused before ever touching the read-only connection,
     /// rather than surfacing SQLite's own `SQLITE_READONLY` as a bare [`Error::Sqlite`].
@@ -277,6 +281,13 @@ impl std::fmt::Display for Error {
                     "the repository at {} opened successfully without --assume-read-only-medium - \
                      drop the flag and retry",
                     path.display()
+                )
+            }
+            Error::ReadOnlyMediumNotAsserted(err) => {
+                write!(
+                    f,
+                    "{err}. If the repository is on a read-only medium, use \
+                     --assume-read-only-medium."
                 )
             }
             Error::ReadOnlyRepository => {
@@ -1657,6 +1668,13 @@ impl Repository {
         })
     }
 
+    /// The contents in [`Self::known_damaged_contents`] that have no damage left if the data of the
+    /// chunks `intact_chunk_ids` is intact. [`Self::clear_damage`] reports the files of the same
+    /// contents.
+    pub fn intact_again(&self, intact_chunk_ids: &[i64]) -> Result<BTreeSet<i64>, Error> {
+        self.with_connection(|conn, _cache| verification::intact_again(conn, intact_chunk_ids))
+    }
+
     /// Removes the damage marks of the chunks `intact_chunk_ids`, whose data the integrity check
     /// found intact, and of every content without other damage, in one transaction
     /// (DESIGN-INTEGRITY-007). A mark stays if an intact copy was stored in the meantime. The
@@ -2036,8 +2054,9 @@ pub fn open_repository_read_only_immutable(repo_root: &Path) -> Result<Repositor
 ///   only add risk for no benefit. Refused as [`Error::AssumedReadOnlyMediumWasUnnecessary`].
 /// - Asserted, and the plain read-only open fails: retried via
 ///   [`open_repository_read_only_immutable`] - the one case this assertion actually exists for.
-/// - Not asserted, and the plain read-only open fails: that failure is returned unchanged, exactly
-///   as a bare [`open_repository_read_only`] call would.
+/// - Not asserted, and the plain read-only open fails: that failure is returned. If it is one that
+///   the assertion can solve, it is wrapped as [`Error::ReadOnlyMediumNotAsserted`], which names
+///   the option.
 pub fn open_repository_read_only_with_medium_assertion(
     repo_root: &Path,
     assume_read_only_medium: bool,
@@ -2048,6 +2067,9 @@ pub fn open_repository_read_only_with_medium_assertion(
         )),
         Ok(repo) => Ok(repo),
         Err(_) if assume_read_only_medium => open_repository_read_only_immutable(repo_root),
+        Err(err) if err.is_missing_write_access() => {
+            Err(Error::ReadOnlyMediumNotAsserted(Box::new(err)))
+        }
         Err(err) => Err(err),
     }
 }

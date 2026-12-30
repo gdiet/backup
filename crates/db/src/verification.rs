@@ -120,22 +120,15 @@ pub(crate) fn clear_damage(
     intact_chunk_ids: &[i64],
     time_millis: i64,
 ) -> Result<ClearedDamage, Error> {
-    let known = known_damaged_contents(conn)?;
+    let contents = intact_again(conn, intact_chunk_ids)?;
     let mut result = ClearedDamage::default();
-    let mut contents = BTreeSet::new();
     for &chunk_id in intact_chunk_ids {
         let unmarked = unmark(conn, "chunks", chunk_id)?;
-        let users = contents_using(conn, &[chunk_id])?;
-        if unmarked && users.is_empty() {
+        if unmarked && contents_using(conn, &[chunk_id])?.is_empty() {
             result.chunks_without_content += 1;
         }
-        contents.extend(users.into_iter().map(|(_, content_id)| content_id));
     }
-    let intact: BTreeSet<i64> = intact_chunk_ids.iter().copied().collect();
-    for &content_id in contents.intersection(&known) {
-        if !is_intact(conn, content_id, &intact)? {
-            continue;
-        }
+    for content_id in contents {
         unmark(conn, "contents", content_id)?;
         push_events(conn, content_id, time_millis, &mut result.events, |_| {
             DamageAction::NoLongerDamaged
@@ -143,6 +136,23 @@ pub(crate) fn clear_damage(
     }
     store_events(conn, &mut result.events)?;
     Ok(result)
+}
+
+/// The contents known to be damaged that have no damage left if the data of `intact_chunk_ids` is
+/// intact.
+pub(crate) fn intact_again(
+    conn: &Connection,
+    intact_chunk_ids: &[i64],
+) -> Result<BTreeSet<i64>, Error> {
+    let known = known_damaged_contents(conn)?;
+    let intact: BTreeSet<i64> = intact_chunk_ids.iter().copied().collect();
+    let mut contents = BTreeSet::new();
+    for (_, content_id) in contents_using(conn, intact_chunk_ids)? {
+        if known.contains(&content_id) && is_intact(conn, content_id, &intact)? {
+            contents.insert(content_id);
+        }
+    }
+    Ok(contents)
 }
 
 /// Whether every marked chunk of `content_id` is in `intact`, and its length is the sum of its

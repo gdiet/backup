@@ -52,10 +52,6 @@ pub(crate) fn chunk_state(store: &store::ByteStore, chunk: &db::ChunkLocation) -
 
 /// Like [`chunk_state`], but only looks at the data files and reads no data, so it never returns
 /// [`ChunkState::WrongData`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the integrity check command")
-)]
 pub(crate) fn quick_chunk_state(store: &store::ByteStore, chunk: &db::ChunkLocation) -> ChunkState {
     if !lengths_match(chunk) {
         return ChunkState::WrongLength;
