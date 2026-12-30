@@ -39,9 +39,9 @@ Status: draft
 6. **A clear message for a repository of a newer version.** A read-only command currently says that
    the repository needs a migration, although it is newer than the software.
 
-### To decide
+### The promise between versions
 
-7. **The promise between versions.** Proposal:
+7. The first release makes this promise, and every later release keeps it:
    - Every version of a major release opens the repositories of all earlier versions of the same
      major release.
    - The next major release opens the repositories of the previous one directly or migrates them.
@@ -49,7 +49,10 @@ Status: draft
      same holds for the metadata backups. To skip a major release, the user migrates step by step.
    - An older version is not promised to open the repository of a newer one. It refuses it with a
      clear message.
-   - Incompatible changes of the command line only come with a major release.
+   - The command line can change incompatibly in a major or minor release, but not in a patch
+     release. The release notes name every incompatible change.
+   - A patch release does not change the repository format either. The user can always go back to
+     an earlier patch release.
 
    From the release on, the database schema changes only through a new migration step, no longer by
    editing `V1` in `crates/db/src/migrations.rs`.

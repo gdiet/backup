@@ -4,10 +4,10 @@
 proven themselves during the design work. That work is done. The review needs the developer.
 **Size**: medium/large (confirm with the user first)
 **Opened**: 2026-12-04, by the Windows desktop session on julius, from the points collected in
-[`done/implement-durable-group-commit.md`](done/implement-durable-group-commit.md)
-**Context**: [`../requirements/non-functional/reliability.md`](../requirements/non-functional/reliability.md),
-[`../requirements/functional/maintenance.md`](../requirements/functional/maintenance.md),
-[`../requirements/functional/integrity.md`](../requirements/functional/integrity.md)
+[`implement-durable-group-commit.md`](implement-durable-group-commit.md)
+**Context**: [`../../requirements/non-functional/reliability.md`](../../requirements/non-functional/reliability.md),
+[`../../requirements/functional/maintenance.md`](../../requirements/functional/maintenance.md),
+[`../../requirements/functional/integrity.md`](../../requirements/functional/integrity.md)
 
 The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to
 -011 are implemented. Their statuses are the developer's call. Points for the review:
@@ -17,7 +17,7 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
 3. REQ-RELIABILITY-001 says that, to the best of the project's knowledge, no sequence of abrupt
    terminations destroys the metadata database. The unplug test found a device for which this
    cannot hold: an SD card that destroys data it confirmed long before the pull, see
-   [`../performance/notes/2026-12-04-julius-unplug-test.md`](../performance/notes/2026-12-04-julius-unplug-test.md).
+   [`../../performance/notes/2026-12-04-julius-unplug-test.md`](../../performance/notes/2026-12-04-julius-unplug-test.md).
    The requirement could state its premise, a device that keeps what it confirmed as written, in
    the way DESIGN-DURABILITY-001 does. The manual now warns about such devices.
 
@@ -52,5 +52,10 @@ The draft requirements REQ-RELIABILITY-003 to -006, REQ-INTEGRITY-004 and REQ-MA
   unread moved from -011 (`should`) to -009 (`must`). -009 no longer calls a valid backup "safe",
   because the answer does not cover other damage. -011 says that deleted files do not count.
   REQ-INTEGRITY-004 is `agreed` as well: the developer decided that the integrity check of
-  REQ-INTEGRITY-001 records the damage it finds. Only the status of DESIGN-MAINTENANCE-008 is still
-  open.
+  REQ-INTEGRITY-001 records the damage it finds. DESIGN-MAINTENANCE-008 is `implemented`.
+
+## Done
+
+2026-12-30, by a WSL session (Desktop app): every point is settled and every status is decided. The
+review found gaps in the code, which are listed in
+[`../../docs/first-release.md`](../../docs/first-release.md).

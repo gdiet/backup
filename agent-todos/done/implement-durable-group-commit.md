@@ -28,7 +28,7 @@ The developer approved the design on 2026-12-02. All decisions below are `Status
 The requirements behind them are draft requirements REQ-RELIABILITY-003 to -006,
 REQ-INTEGRITY-004 and REQ-MAINTENANCE-009 to -011. The developer wants to review and agree them
 later, once they have proven themselves during the design work. The points for that review are in
-[`../review-crash-safety-requirements.md`](../review-crash-safety-requirements.md). REQ-RELIABILITY-006
+[`review-crash-safety-requirements.md`](review-crash-safety-requirements.md). REQ-RELIABILITY-006
 was narrowed on 2026-12-02, with the developer's agreement: a failed write leaves the repository
 consistent, and only a failed sync makes it possibly damaged, as DESIGN-DURABILITY-006 already
 decided.
@@ -109,7 +109,7 @@ The measurements behind the design are in
 2026-12-04, Windows desktop session on julius: all five plans are done, on branch
 `crash-recovery-requirements`. What is left is parked in tasks of its own:
 
-- [`../review-crash-safety-requirements.md`](../review-crash-safety-requirements.md): the developer's
+- [`review-crash-safety-requirements.md`](review-crash-safety-requirements.md): the developer's
   review of the draft requirements.
 - [`../error-output-after-a-lost-device.md`](../error-output-after-a-lost-device.md): the error
   output after a lost device.

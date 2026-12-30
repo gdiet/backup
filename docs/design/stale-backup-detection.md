@@ -350,7 +350,7 @@ The affected chunks stay referenced by the soft-deleted originals, so the alloca
 out their ranges again until a purge frees them.
 
 ## DESIGN-MAINTENANCE-008: Verifying a backup whose validity is unknown
-Status: draft
+Status: implemented
 
 When the overwrite record cannot answer, a restore reads the data of the backup and compares it
 with its hashes. `dfs db-restore` takes the option `--verify` for this. The verification runs only
