@@ -7,6 +7,18 @@ where the core or the parity with the predecessor needs them.
 
 Status: draft
 
+## The bar
+
+To the best of the project's knowledge, the release is at least as stable, as safe and as fast as
+the predecessor. Better is desired. A feature of the predecessor is missing only if the developer
+has confirmed that explicitly.
+
+### Missing features
+
+The developer confirmed on 2026-12-30 which features of the predecessor the release does not have.
+They are listed under "Later" and "Not planned", and per feature in
+[`../migration/feature-comparison.md`](../migration/feature-comparison.md).
+
 ## In the release
 
 ### To build
@@ -27,13 +39,14 @@ Status: draft
 2. **A release build** (DESIGN-CLI-008 in [`design/distribution.md`](design/distribution.md)). One
    download with the Linux and the Windows binary, the manual with its version line, the licenses
    and the WinFSP notice.
-3. **Wildcards in the source paths of `dfs ingest` on Windows.** The Windows shells do not expand
-   `*` and `?` for a program. `dfs ingest C:\notes\* /notes` therefore imports nothing. On Linux,
-   the shell expands them. The matching itself exists in `crates/cli/src/ignore_rules.rs`.
+3. **Wildcards in the reference of an ingest.** The predecessor accepts a pattern such as
+   `/backup/????/*` and takes the alphabetically last match at every level. `--reference` takes one
+   literal path, so a script has to find the latest backup itself.
+4. **A quick start guide in German.** It is part of the download, next to the manual.
 
 ### The promise between versions
 
-4. The first release makes this promise, and every later release keeps it:
+5. The first release makes this promise, and every later release keeps it:
    - Every version of a major release opens the repositories of all earlier versions of the same
      major release.
    - The next major release opens the repositories of the previous one directly or migrates them.
@@ -51,20 +64,31 @@ Status: draft
 
 ### To finish
 
-5. **The version number.** The release is 7.0.0. The predecessor is at 6.2.0, and its repositories
-   can be migrated, so the promise of point 4 already holds for the step from 6 to 7.
-6. **The feature comparison.** Every row of
-   [`../migration/feature-comparison.md`](../migration/feature-comparison.md) needs a deliberate
-   state. The rows that this document moves to "Later" or "Not planned" are updated accordingly.
-7. **The README.** It drops "Alpha" and states the promise of point 4.
-8. **The merge.** The branch `goals` contains the crash-safety work and goes to `rust`.
+6. **The version number.** The release is 7.0.0. The predecessor is at 6.2.0, and its repositories
+   can be migrated, so the promise of point 5 already holds for the step from 6 to 7.
+7. **The feature comparison.** Every row of
+   [`../migration/feature-comparison.md`](../migration/feature-comparison.md) has a confirmed state.
+   The rows of points 1, 3 and 4 become `implemented`.
+8. **The README.** It drops "Alpha" and states the promise of point 5.
+9. **The merge.** The branch `goals` contains the crash-safety work and goes to `rust`.
 
 ### To verify before the release
 
-9. The full test suite passes on Linux and on a real Windows machine with WinFSP.
-10. A new user can follow the manual from the downloaded files alone, on Linux and on Windows.
-11. A real repository of the predecessor is migrated, checked with `dfs check`, and used for some
+10. The full test suite passes on Linux and on a real Windows machine with WinFSP.
+11. A new user can follow the manual from the downloaded files alone, on Linux and on Windows.
+12. A real repository of the predecessor is migrated, checked with `dfs check`, and used for some
     time.
+13. **Performance against the predecessor.** Both versions run the same workloads on the same
+    devices, on Linux and on Windows: a first ingest, a repeated ingest with a reference, writing
+    and reading through the mount, browsing, and a restore. The devices include a slow external
+    one. No such comparison exists yet.
+14. **Stability and safety against the predecessor.** A list compares how both versions behave
+    after a kill, a power loss, a full device, a lost device and missing data, and which known
+    problems of the predecessor exist here. The power-loss and unplug tests of this version exist
+    in `performance/`. Known problems of this version are either solved or accepted explicitly.
+15. **A copy without the data files.** The predecessor documents a copy of the repository without
+    `data/`. It can be browsed, and its files read as zeros. A test shows whether such a copy can be
+    browsed here, and read with `--best-effort`.
 
 ## Later
 
@@ -75,9 +99,8 @@ Status: draft
 | Waiting for a lock instead of refusing (REQ-MAINTENANCE-006) | running the command again is an acceptable workaround |
 | Clean stop of `dfs restore` on Ctrl+C | an abrupt stop leaves no damaged output, only an incomplete run |
 | Clearer errors after a lost storage device | does not affect the data |
-| Automatic metadata backup before a write session | `dfs db-backup` exists, and an abrupt end no longer endangers the metadata |
-| Graphical interface | a convenience; the command line and the mount cover the functions |
-| Content blacklisting | not in active use |
+| Automatic metadata backup before a read-write mount, and as an option of an ingest | `dfs db-backup` exists, and an abrupt end no longer endangers the metadata |
+| Graphical interface, and starting by double-click | a convenience; the command line and the mount cover the functions |
 | Built-in encryption | an encrypted volume can provide it |
 | More measurements on real devices, and the comparison with other storage designs | neither blocks the release |
 | Shortening the requirement texts | does not change the product |
@@ -90,5 +113,16 @@ release.
 
 - **"Copy when moving".** It is a throughput trick for one workflow. `dfs ingest --reference`
   serves the same purpose: a repeated backup does not read unchanged files again (REQ-INGEST-003).
+  A sync tool that writes through the mount does not benefit from it.
 - **A default mountpoint.** A mountpoint has no natural relationship to the location of the
   software.
+- **Content blacklisting.** It is not in active use.
+- **`db-restore` without a file name.** It returned to the state before the last write operation. It
+  needs the automatic metadata backup.
+- **Log files with all messages.** The usage log, the log of failed writes and `--debug-log` of the
+  mount cover the known needs.
+- **A question before `dfs db-restore` replaces the metadata.** An invalid backup is refused
+  instead.
+- **Switches for investigation.** The predecessor can suppress certain internal errors and give
+  access to its database over TCP.
+- **Compaction of the metadata at the end of `dfs reclaim`.** `dfs db-compact` does it separately.
