@@ -92,7 +92,10 @@ failed as soon as it was needed. libfuse changes the working directory to `/`. T
 
 ### Ideas
 
-- **Considered and rejected: an effective `fsync` through the mount** (G2, DESIGN-DURABILITY-009).
+- **Considered and rejected: an effective `fsync` through the mount** (G2). Its costs are out of
+  proportion for a backup archive. DESIGN-DURABILITY-009 in
+  [`../../docs/design/durable-group-commit.md`](../../docs/design/durable-group-commit.md) holds the
+  reasons, and says when to reconsider.
 - **Worth a decision: an automatic metadata backup.** The idea is already in
   [`../../requirements/open-questions.md`](../../requirements/open-questions.md). The comparison
   adds an argument: restic, borg and Kopia can rebuild their index from the data files, and ZFS and
