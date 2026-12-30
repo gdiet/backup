@@ -8,9 +8,12 @@ the predecessor? The procedure, the versions and the limits of the comparison ar
 ## Answer
 
 - **Internal SSD:** `dfs` is not slower in any workflow, and clearly faster in most of them.
-- **Slow USB drive, FAT:** `dfs` is clearly slower in one case, **writing many small files**. An
-  import takes 52 s instead of 32 s, and writing through the mount 51 s instead of 31 s. In all
-  other workflows it is as fast or faster.
+- **Slow USB drive, FAT:** the result for **writing many small files** is not settled. In a first
+  session, `dfs` was clearly slower: 52 s instead of 32 s for an import, and 51 s instead of 31 s
+  through the mount. A repetition a few hours later with the same script and the same version of
+  `dfs` gave the opposite: 17 s instead of 33 s, and 27 s instead of 31 s. The cause of the
+  difference is unknown, and the drive itself turned out to be unreliable. In the other workflows,
+  `dfs` was as fast or faster.
 
 ## Setup
 
@@ -53,7 +56,7 @@ overlap. `*` marks a mean without run 1, which was discarded by the rule of the 
 | large: browse, first time | 0.03 (0.02-0.04) | 0.32 (0.31-0.32) | **faster** |
 | large: restore | 11.71 (8.37-15.74) | 13.99 (11.15-16.98) | no clear difference |
 
-### Slow USB drive, 3 rounds
+### Slow USB drive, 3 rounds, first session
 
 500 small files of 30 KB (15 MB), 4 large files of 10 MB (40 MB).
 
@@ -81,7 +84,9 @@ first import of large files and for a restore of small ones.
 Reading small files through the mount takes both programs about 10 ms per file on the SSD. This was
 not investigated.
 
-## Why `dfs` is slower with small files on the USB drive
+## Writing small files to the USB drive: two sessions, two results
+
+### First session
 
 Measured with the disk counters of Windows, 300 files of 30 KB into the same USB drive, one run
 each:
@@ -93,21 +98,49 @@ each:
 | Test script, one file that stays open | 15.7 s | 313 | 31 KB |
 | Test script, the file is opened again for every block | 46.2 s | 1,269 | 9 KB |
 
-- **Measured:** the drive needs about 35 to 60 ms per write, however small it is. `dfs` causes about
-  one additional write of 4 KB per file. The last two rows write the same bytes. Only opening and
-  closing the file for every block makes the difference.
-- **Read in the code:** `ByteStore::write` opens and closes the data file for every chunk. The
-  predecessor keeps up to five data files open.
-- **Conclusion, not proven:** closing a file that has grown makes FAT write its directory entry.
-  This causes most of the additional writes of `dfs`. The proof would be a `dfs` that keeps the
-  file open.
-- **Not measured:** the same with NTFS or exFAT on a slow drive. An earlier
-  [measurement on an NTFS stick](2026-12-02-julius-ingest-group-commit-with-store-sync.md) took
-  about 5 ms per small file, so the effect may be limited to FAT.
+The drive needed about 35 to 60 ms per write, however small it was. The last two rows write the same
+bytes. This suggested that `dfs` was slow because it opened and closed the data file for every
+chunk.
 
-DESIGN-STORE-004 in [`../../docs/design/byte-store.md`](../../docs/design/byte-store.md) rejects a
-cache of write handles for lack of evidence, and asks to revisit that once a bottleneck shows up.
-This measurement is such evidence.
+### Second session
+
+The USB drive had been disconnected and connected again in between. The following runs repeat the
+comparison with the same script and the same commit `3144abaf`, one round, 500 files:
+
+| Workflow | `dfs` | Predecessor |
+|---|---|---|
+| small: first import | 17.1 s | 33.3 s |
+| small: write through the mount, with unmount | 27.2 s | 31.2 s |
+
+The time of the predecessor and of a raw write test did not change (15 s with the file kept open,
+44 s with reopening). Only `dfs` was faster. For comparison, a changed `dfs` kept the data file open
+until its flush (DESIGN-STORE-010 in
+[`../../docs/design/byte-store.md`](../../docs/design/byte-store.md)). Imports with otherwise equal
+conditions:
+
+| Import | File reopened for every chunk | File kept open |
+|---|---|---|
+| 300 files | 25 runs of 11.1 to 11.5 s, 2 runs of 18.0 s | 15 runs of 11.2 to 11.5 s |
+| 500 files | 17.2 s, 28.2 s, 28.1 s | 17.0 s, 17.1 s |
+| 150 files, one or two processor cores | 7.0 s, 7.0 s, 7.0 s, 10.3 s | 6.9 s, 11.1 s, 6.9 s, 6.9 s |
+| 150 files, all cores | 10.3 s, 6.9 s | 7.0 s, 7.1 s |
+
+- **Measured:** an import is either fast or slow, with little in between. Fast imports of 300 files
+  cause about 110 writes of 85 KB at the device, slow ones about 400. In the fast case, Windows
+  combines the data of several files into one write.
+- **Measured:** both variants can be slow. Reopening the file is therefore not the only cause, and
+  the first conclusion was wrong. The slow case was rarer with the file kept open, but the number
+  of runs is too small to prove a difference.
+- **Measured:** the drive itself has slow phases. Four consecutive imports of 150 files took 31 to
+  64 s, with both variants, for only 114 to 260 writes. That is up to 0.4 s per write. A load on the
+  processor ran only during the first 60 s of them.
+- **Recorded by Windows:** a controller error of this drive at 16:49, shortly before the first
+  session. The drive had also reported "no medium" twice on that day.
+- **Ruled out as the trigger:** the process priority, a `dfs list` before the import, a source that
+  is not in the cache, and the changes of `dfs` between the two sessions.
+- **Unknown:** why every import of the first session was slow, and even slower than the slow case of
+  the second session. The state of the drive is a possible explanation, but it is not proven. This
+  drive is not reliable enough to compare two programs. The comparison needs another slow drive.
 
 The flush before every group commit is not the cause. With large files on the same drive, both
 programs take the same time.
