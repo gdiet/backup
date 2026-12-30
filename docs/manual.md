@@ -193,6 +193,13 @@ So a repository is safe from such damage if:
 On a memory card or a USB stick, keep a recent metadata backup (`dfs db-backup`) on another device.
 `dfs db-restore` brings the repository back from it if its metadata is ever lost.
 
+### Repositories on a network drive
+
+Many network drives, for example Windows network shares, do not let a program make sure that a new
+file is stored permanently. `dfs ingest` and `dfs mount --read-write` work there, but they print a
+warning when they start. If the power fails at the device that holds the repository, data that was
+already stored can be missing afterwards. Prefer a local disk where this matters.
+
 ### Backup validity
 
 Write sessions reuse the space of deleted data. A metadata backup taken before such a reuse can

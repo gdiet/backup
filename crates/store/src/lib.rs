@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const FILE_SIZE: u64 = 100_000_000;
 
@@ -124,6 +124,9 @@ pub struct ByteStore {
     /// flush has finished. Always taken before the list lock, never while holding it.
     flush_state: Mutex<Option<FlushFailure>>,
     flush_file: FlushFn,
+    flush_dir: FlushFn,
+    /// The answer of [`ByteStore::can_flush_directories`], once it is known.
+    dir_flush_possible: OnceLock<bool>,
 }
 
 impl ByteStore {
@@ -143,13 +146,16 @@ impl ByteStore {
             dirty: Mutex::new(VecDeque::with_capacity(DIRTY_FILE_CAPACITY)),
             flush_state: Mutex::new(None),
             flush_file,
+            flush_dir: Box::new(sync_dir),
+            dir_flush_possible: OnceLock::new(),
         }
     }
 
     /// Writes `data` starting at `position`, creating backing files/directories as needed.
     ///
     /// Every backing file or directory this call creates has its parent directory flushed to
-    /// the storage device before the call returns. The written bytes become durable through
+    /// the storage device before the call returns, unless the file system cannot do that (see
+    /// [`ByteStore::can_flush_directories`]). The written bytes become durable through
     /// [`ByteStore::sync`]. A write into a data file that would make more than 5 files with
     /// unflushed writes first flushes the least recently written one, and a failure of that
     /// flush is the error of this call.
@@ -164,7 +170,7 @@ impl ByteStore {
         while !data.is_empty() {
             let (path, _, offset_in_file, room) = self.locate(position);
             let n = (data.len() as u64).min(room) as usize;
-            let mut file = open_for_write(&path)?;
+            let mut file = self.open_for_write(&path)?;
             file.seek(SeekFrom::Start(offset_in_file))?;
             file.write_all(&data[..n])?;
             self.note_written(&path)?;
@@ -172,6 +178,80 @@ impl ByteStore {
             position += n as u64;
         }
         Ok(())
+    }
+
+    /// Opens the backing file at `path` (`<data>/<dir1>/<dir2>/<file-start>`, as returned by
+    /// [`ByteStore::locate`]) for writing, creating it and its directories if missing.
+    /// Every entry this call creates has its parent directory flushed (DESIGN-STORE-007 in
+    /// `docs/design/byte-store.md`).
+    fn open_for_write(&self, path: &Path) -> io::Result<File> {
+        // Fast path (DESIGN-STORE-005): once a file exists, every later write into it needs only
+        // this one open. A NotFound does not tell whether the file or one of its directories is
+        // what is missing.
+        match OpenOptions::new().write(true).open(path) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Most new files go into a dir2 that already exists, so try the file alone first.
+        let created = match create_new_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.create_parent_dirs(path)?;
+                create_new_file(path)
+            }
+            other => other,
+        };
+        match created {
+            Ok(file) => {
+                self.flush_new_entry(parent_of(path))?;
+                Ok(file)
+            }
+            // Another write call created the file since the fast path above. That call flushes
+            // the parent directory, so there is nothing left to flush here.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                OpenOptions::new().write(true).open(path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Creates the data directory, `dir1`, and `dir2` above the backing file at `path` where
+    /// missing, one level at a time, and flushes the parent of each level this call actually
+    /// created.
+    fn create_parent_dirs(&self, path: &Path) -> io::Result<()> {
+        let dir2 = parent_of(path);
+        let dir1 = parent_of(dir2);
+        let data_dir = parent_of(dir1);
+        for dir in [data_dir, dir1, dir2] {
+            match fs::create_dir(dir) {
+                Ok(()) => self.flush_new_entry(parent_of(dir))?,
+                // It already exists. If a concurrent write call created it, that call flushes the
+                // parent directory.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes `dir` after a new entry was created in it. Succeeds without a flush if the file
+    /// system cannot flush directories at all.
+    fn flush_new_entry(&self, dir: &Path) -> io::Result<()> {
+        match (self.flush_dir)(dir) {
+            Err(err) if is_not_possible(&err) && !self.can_flush_directories() => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Whether the file system can flush directories, tested once per store on the parent of the
+    /// data directory. Where it cannot, for example on a Windows network share,
+    /// [`ByteStore::write`] works without these flushes. A power loss can then remove whole data
+    /// files, including files that were passed to [`ByteStore::sync`].
+    pub fn can_flush_directories(&self) -> bool {
+        // Any other failure does not answer the question. The next flush meets and reports it.
+        *self.dir_flush_possible.get_or_init(|| {
+            !matches!((self.flush_dir)(parent_of(&self.data_dir)), Err(err) if is_not_possible(&err))
+        })
     }
 
     /// Makes every [`ByteStore::write`] call that returned before this call durable
@@ -370,41 +450,6 @@ impl ByteStore {
     }
 }
 
-/// Opens the backing file at `path` (`<data>/<dir1>/<dir2>/<file-start>`, as returned by
-/// [`ByteStore::locate`]) for writing, creating it and its directories if missing.
-/// Every entry this call creates has its parent directory flushed (DESIGN-STORE-007 in
-/// `docs/design/byte-store.md`).
-fn open_for_write(path: &Path) -> io::Result<File> {
-    // Fast path (DESIGN-STORE-005): once a file exists, every later write into it needs only
-    // this one open. A NotFound does not tell whether the file or one of its directories is
-    // what is missing.
-    match OpenOptions::new().write(true).open(path) {
-        Ok(file) => return Ok(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    // Most new files go into a dir2 that already exists, so try the file alone first.
-    let created = match create_new_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_parent_dirs(path)?;
-            create_new_file(path)
-        }
-        other => other,
-    };
-    match created {
-        Ok(file) => {
-            sync_dir(parent_of(path))?;
-            Ok(file)
-        }
-        // Another write call created the file since the fast path above. That call flushes
-        // the parent directory, so there is nothing left to flush here.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            OpenOptions::new().write(true).open(path)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Moves `path` to the front of `dirty` if it is listed, and reports whether it was.
 fn move_to_front(dirty: &mut VecDeque<PathBuf>, path: &Path) -> bool {
     match dirty.iter().position(|listed| listed == path) {
@@ -436,37 +481,15 @@ fn create_new_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// Creates the data directory, `dir1`, and `dir2` above the backing file at `path` where
-/// missing, one level at a time, and flushes the parent of each level this call actually
-/// created.
-fn create_parent_dirs(path: &Path) -> io::Result<()> {
-    let dir2 = parent_of(path);
-    let dir1 = parent_of(dir2);
-    let data_dir = parent_of(dir1);
-    for dir in [data_dir, dir1, dir2] {
-        match fs::create_dir(dir) {
-            Ok(()) => sync_dir(parent_of(dir))?,
-            // It already exists. If a concurrent write call created it, that call flushes the
-            // parent directory.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 /// The parent directory of `path`, which is a backing file, a `dir1`/`dir2` directory, or the
 /// data directory. Only the data directory can have an empty parent (a bare relative path such
 /// as `data`), which means the current directory.
 fn parent_of(path: &Path) -> &Path {
-    let parent = path.parent().expect(
-        "only a file system root has no parent, and the data directory's parent is only asked \
-         for right after create_dir created it, which a root cannot be",
-    );
-    if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        // A file system root holds its own entries.
+        None => path,
     }
 }
 
@@ -491,6 +514,20 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)?
         .sync_all()
+}
+
+/// Whether `err` says that a directory cannot be flushed at all, as opposed to a flush that was
+/// tried and failed.
+fn is_not_possible(err: &io::Error) -> bool {
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED, which have no `ErrorKind` of their own.
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    )
 }
 
 fn dir_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -824,6 +861,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("new")).unwrap();
         sync_dir(dir.path()).unwrap();
+    }
+
+    fn store_with_dir_flush(
+        flush_dir: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, ByteStore) {
+        let (dir, mut store) = store();
+        store.flush_dir = Box::new(flush_dir);
+        (dir, store)
+    }
+
+    #[test]
+    fn a_file_system_that_cannot_flush_directories_still_takes_writes() {
+        let (_dir, store) = store_with_dir_flush(|_| Err(io::ErrorKind::Unsupported.into()));
+        assert!(!store.can_flush_directories());
+        store.write(0, b"data").unwrap();
+        store.sync().unwrap();
+        let mut buf = [0u8; 4];
+        store.read(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"data");
+    }
+
+    #[test]
+    fn a_failed_directory_flush_is_an_error() {
+        let (_dir, store) = store_with_dir_flush(|_| Err(io::Error::other("the device failed")));
+        assert!(store.can_flush_directories());
+        store.write(0, b"data").unwrap_err();
+    }
+
+    #[test]
+    fn a_single_directory_that_refuses_a_flush_is_an_error() {
+        let refused = PathBuf::from("00");
+        let (_dir, store) = store_with_dir_flush(move |dir| {
+            if dir.ends_with(&refused) {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(store.can_flush_directories());
+        store.write(0, b"data").unwrap_err();
     }
 
     #[test]

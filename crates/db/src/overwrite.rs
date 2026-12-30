@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Error;
-use crate::dir_sync::sync_dir;
+use crate::dir_sync::sync_dir_where_possible;
 
 /// The file name of the record, in the repository root.
 pub(crate) const RECORD_FILE: &str = "overwrite-record";
@@ -257,7 +257,7 @@ impl OverwriteRecord {
         }
         fs::rename(&temp_path, &self.path)?;
         if let Some(dir) = self.path.parent() {
-            sync_dir(dir)?;
+            sync_dir_where_possible(dir)?;
         }
         self.entries = lines.len();
         self.valid_len = content.len() as u64;

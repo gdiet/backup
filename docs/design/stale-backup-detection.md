@@ -222,7 +222,8 @@ entry, and so does every other line. Counting lines instead would let a file of 
 announcements grow far beyond twice its necessary size. The factor keeps the file at most about twice
 the necessary size. The constant keeps a small file from being rewritten at every session. The
 rewrite goes into a new file, which is synced, renamed over the old one, and followed by a sync of
-the directory.
+the directory. Storage that does not allow the last step is handled as in DESIGN-STORE-007 in
+[`byte-store.md`](byte-store.md).
 
 **Freed space must be durable before it is announced.** The checkpoint of DESIGN-DURABILITY-004
 runs before the free space is built, so every commit that freed the space is durable before an

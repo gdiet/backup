@@ -286,6 +286,7 @@ fn try_run(
         ((caching_budget_bytes / max_chunk_size).max(1) as usize).min(available_parallelism);
 
     let store = store::ByteStore::new(db::data_dir(repo_path), false);
+    crate::session_state::warn_if_directories_cannot_be_flushed(&store);
     let repo = Arc::new(repo);
     let store = Arc::new(store);
     // Every change of this run enters a group that is committed only after a store sync

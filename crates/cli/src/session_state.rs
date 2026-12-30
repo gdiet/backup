@@ -49,9 +49,37 @@ pub(crate) fn load_free_space(repo: &db::Repository) -> Result<(), db::Error> {
     Ok(())
 }
 
+/// The warning for a write session on a file system that cannot flush directories
+/// (DESIGN-STORE-007 in `docs/design/byte-store.md`), `None` where it can.
+fn directory_flush_warning(can_flush_directories: bool) -> Option<&'static str> {
+    (!can_flush_directories).then_some(
+        "warning: the storage of this repository does not allow flushing directories, as on many \
+         network drives. After a power loss there, data that was already stored can be missing.",
+    )
+}
+
+/// Prints [`directory_flush_warning`] to stderr. Call it once per write session.
+pub(crate) fn warn_if_directories_cannot_be_flushed(store: &store::ByteStore) {
+    if let Some(warning) = directory_flush_warning(store.can_flush_directories()) {
+        eprintln!("{warning}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_flush_warning_names_the_risk() {
+        assert_eq!(directory_flush_warning(true), None);
+        assert_eq!(
+            directory_flush_warning(false),
+            Some(
+                "warning: the storage of this repository does not allow flushing directories, as on many \
+         network drives. After a power loss there, data that was already stored can be missing."
+            )
+        );
+    }
 
     #[test]
     fn open_session_warning_names_both_possibilities() {

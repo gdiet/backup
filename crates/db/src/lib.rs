@@ -2523,6 +2523,21 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_works_where_directories_cannot_be_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        let backup = dir.path().join("backup.sqlite3");
+        dir_sync::recorder::refuse(std::io::ErrorKind::Unsupported);
+        init_repository(&repo_root, settings()).unwrap();
+        let repo = open_repository(&repo_root).unwrap();
+        // Creates the overwrite record.
+        repo.load_free_space().unwrap();
+        repo.backup_metadata(&backup).unwrap();
+        drop(repo);
+        restore_metadata(&repo_root, &backup, &restore_options(), None).unwrap();
+    }
+
+    #[test]
     fn a_failed_directory_flush_fails_the_overwrite_record_and_the_new_repository() {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = dir.path().join("repo");

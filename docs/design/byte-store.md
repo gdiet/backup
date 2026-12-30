@@ -286,6 +286,26 @@ created. A recursive creation function cannot report that. A failed flush is ret
 of `write` and is not retried. After a failed `fsync`, Linux may drop the affected dirty pages, so a
 retry can report success although the data is lost.
 
+### Where a directory cannot be flushed
+
+Some storage does not allow the flush at all. Windows refuses it for a directory on a network share,
+and a directory can lack the necessary permission. The store tells this apart from a flush that was
+tried and failed. It tests once per store whether the parent of the data directory can be flushed:
+
+- If that directory refuses the flush as well, writes work without the flush. `dfs ingest` and
+  `dfs mount --read-write` print a warning when they start.
+- If only a single directory refuses it, the write fails.
+- A flush that fails for any other reason is always an error.
+
+The overwrite record lies in the same directory as the data directory, so the warning covers the
+sync after its rewrite as well (DESIGN-MAINTENANCE-004 in
+[`stale-backup-detection.md`](stale-backup-detection.md)).
+
+Refusing to write was considered and rejected. A repository on a network drive is useful, and
+without a power loss at the storage nothing is lost. The user learns about the risk and can choose
+another place. Continuing without a warning was rejected as well, because the promise that stored
+data survives a power loss does not hold there.
+
 ### Concurrent writes
 
 The store is shared between threads, and two writes can race to create the same directory or file.

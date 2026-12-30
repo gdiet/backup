@@ -224,6 +224,9 @@ fn try_run(
     let warnings =
         dangerous_option_warnings(read_write, tuning.allow_purge, zero_fill_report.is_some());
     let store = Arc::new(store::ByteStore::new(db::data_dir(repo_path), !read_write));
+    if read_write {
+        crate::session_state::warn_if_directories_cannot_be_flushed(&store);
+    }
     let fs = DedupFs::new(
         repo,
         Arc::clone(&store),
