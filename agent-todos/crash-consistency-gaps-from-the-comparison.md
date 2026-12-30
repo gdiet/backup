@@ -21,25 +21,13 @@ fix. DESIGN-DURABILITY-008 in
 the way, a further defect was found and fixed: a journal left behind by an interrupted restore
 damaged the metadata in the next restore.
 
-## G2. `fsync` through a mount reports success without making anything durable
+## G2: decided and documented on 2026-12-30
 
-`fsync` is not implemented in `crates/mountfs`, neither on Linux nor on Windows. On Linux, the
-kernel then reports success to the application. The data becomes durable with the next group commit,
-so after up to 5 s without further changes, or up to 30 s otherwise (DESIGN-DURABILITY-002).
-
-Tested on Linux with a real mount: a file that was written, synced with `fsync` and closed was gone
-when the mount process was killed 1 s later. It was present when the process was killed 8 s later.
-What `FlushFileBuffers` returns to an application on Windows is not checked.
-
-A database, an editor or a copy tool that deletes its source after an `fsync` relies on that answer.
-Neither the manual nor `docs/design/` mentions it.
-
-Two steps are possible. The first is small: document the behavior in `docs/manual.md`. The second
-needs a design document: let `fsync` settle the file and end the current group. Open questions for
-it are the cost of many small `fsync` calls (REQ-RELIABILITY-002), how calls that arrive together
-share one group end, and what `fsync` does while a file is still open for writing. ZFS and btrfs
-keep a separate log for this case. That is only worth considering if ending the group turns out to
-be too slow.
+`fsync` through a mount reports success without making anything durable. Tested on Linux and on
+Windows: a file that was synced with `fsync` was gone when the mount process was killed 1 s later.
+The developer decided to leave it that way and to document it. DESIGN-DURABILITY-009 in
+[`../docs/design/durable-group-commit.md`](../docs/design/durable-group-commit.md) holds the reasons,
+and `docs/manual.md` describes the consequence for the user.
 
 ## G5. `dfs restore` does not sync the restored files
 

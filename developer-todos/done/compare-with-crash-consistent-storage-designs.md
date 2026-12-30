@@ -82,7 +82,8 @@ as G1 to G8.
 
 G1, G3 and G4 were fixed on the same day (DESIGN-DURABILITY-008). Testing that fix showed one more
 gap, G9: a repository on a Windows network share could not be written to. It was fixed as well
-(DESIGN-STORE-007).
+(DESIGN-STORE-007). For G2, the developer decided to leave `fsync` without effect and to document it
+(DESIGN-DURABILITY-009).
 
 One more defect turned up in a control run and is fixed: on Linux, a mount with a relative
 `--repository` path lost everything that was written through it, and a relative `--spill-directory`
@@ -91,7 +92,7 @@ failed as soon as it was needed. libfuse changes the working directory to `/`. T
 
 ### Ideas
 
-- **Worth a design document: `fsync` through the mount** (G2).
+- **Considered and rejected: an effective `fsync` through the mount** (G2, DESIGN-DURABILITY-009).
 - **Worth a decision: an automatic metadata backup.** The idea is already in
   [`../../requirements/open-questions.md`](../../requirements/open-questions.md). The comparison
   adds an argument: restic, borg and Kopia can rebuild their index from the data files, and ZFS and

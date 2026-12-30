@@ -84,6 +84,17 @@ Windows, the mount point does not need to exist.
 
 Mounting needs libfuse3 on Linux and WinFSP on Windows. All other commands need neither.
 
+Files written through a mount are stored permanently with a delay. After a crash or a power loss,
+the files written last can be missing. Usually this concerns the last 5 seconds, and up to 30
+seconds or somewhat more while a lot is being written. Older files are not affected.
+
+- Everything is stored permanently once the mount has ended regularly and without an error message.
+  Delete the originals of moved files only after that.
+- A program cannot shorten the delay. A request to store a file permanently (`fsync` on Linux,
+  `FlushFileBuffers` on Windows) reports success, but has no effect.
+- Do not run databases or virtual machines from files in a read-write mount. They rely on such
+  requests.
+
 ### Restore files
 
 ```

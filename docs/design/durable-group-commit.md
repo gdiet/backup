@@ -403,6 +403,44 @@ With this setting, SQLite syncs the directory after it has deleted the journal. 
 only after the sync, not before it, and not where the directory cannot be synced. The temporary name
 covers these cases as well.
 
+## DESIGN-DURABILITY-009: `fsync` through a mount has no effect
+Status: implemented
+
+A program that calls `fsync` on a file in a read-write mount, or `FlushFileBuffers` on Windows, gets
+success as the answer. The data becomes durable only with the end of the group
+(DESIGN-DURABILITY-002) or of the session. The manual says so.
+
+This is acceptable for a backup archive. After an abrupt end, the files written last can be missing,
+but the repository and all older files are intact. When files are copied or imported, their source
+still exists, and the copy can be repeated. Programs that depend on `fsync` during normal work, such
+as databases and virtual machines, are not what a mount is for. Block-level access is a non-goal
+([`../../requirements/goals-non-goals.md`](../../requirements/goals-non-goals.md)).
+
+The remaining risk is a program that deletes its source after a successful `fsync`. The manual
+therefore advises to delete originals only after a regular end of the mount.
+
+### Alternative considered and rejected: an `fsync` that makes the file durable
+
+Such an `fsync` would store the current state of the file, end the group, and wait for both. It
+would protect the case above, but its costs are out of proportion for a backup archive:
+
+- Storing a file reads and chunks its whole content. For a large file with frequent `fsync` calls,
+  every call would take as long as storing the file anew.
+- Every stored state becomes a history entry (DESIGN-MOUNT-011 in
+  [`mount-write-path.md`](mount-write-path.md)). States that only exist because of an `fsync` would
+  need a rule of their own.
+- The end of a group covers all changes, so an `fsync` would also wait for the data of every other
+  file that is being written.
+
+This should be reconsidered if moving files into a mount with programs that rely on `fsync` becomes
+a common use.
+
+### Alternative considered and rejected: reporting an error
+
+An error would be the more honest answer. However, programs that call `fsync` when they save a file,
+such as many editors, would then report that saving failed, although the file is stored shortly
+afterwards.
+
 ## Left to the implementation
 
 This point does not change the design:
